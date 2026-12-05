@@ -1,0 +1,30 @@
+"""fastview demo server: python3 demo_server.py, then open http://localhost:3000/"""
+import os
+
+import fastview
+from demo_ui import ui
+from fastframe2 import Hono
+
+ROWS = [{"id": i, "name": f"item{i}", "price": i} for i in range(1, 21)]
+app = Hono()
+
+
+@ui.loader("/items")
+def items(params, query):
+    return {"title": "Items", "rows": ROWS}
+
+
+ui.loader("/items-isr")(items)
+
+
+@ui.loader("/items/:id")
+def item(params, query):
+    i = int(params["id"])
+    return next(r for r in ROWS if r["id"] == i) if 1 <= i <= len(ROWS) else {"name": "missing", "price": 0}
+
+
+fastview.mount(app, ui, "demo_ui", client=os.environ.get("CLIENT", "1") == "1")
+app.get("/text", lambda c: c.text("Hello, World!"))
+
+if __name__ == "__main__":
+    app.listen(port=int(os.environ.get("PORT", 3000)), workers=int(os.environ.get("WORKERS", 2)))

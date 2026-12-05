@@ -1,0 +1,7 @@
+# Runtime needs nothing beyond Python 3.10+. These are only for tests and benchmarks.
+h11          # fuzz_parser.py differential oracle
+jinja2       # bench_ff2.py /html-jinja
+starlette    # comparison servers
+uvicorn
+# Optional database drivers for orm.py (Postgres and SQLite need none):
+# pymysql  pyodbc  oracledb

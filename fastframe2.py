@@ -1,0 +1,1709 @@
+"""fastframe2: a fast synchronous web framework for Python with a Hono-style API.
+
+    from fastframe2 import Hono, HTTPException
+
+    app = Hono()
+
+    @app.get("/")
+    def index(c):
+        return c.text("Hello Hono-style!")
+
+    @app.get("/users/:id{[0-9]+}")
+    def user(c):
+        return c.json({"id": int(c.req.param("id")), "q": c.req.query("q")})
+
+    @app.use("/api/*")
+    def auth(c, next):
+        if c.req.header("authorization") != "Bearer secret":
+            raise HTTPException(401, "unauthorized")
+        c.set("user", "admin")
+        res = next()
+        c.header("X-Served-By", "fastframe2")
+        return res
+
+    app.get("/ping", lambda c: c.text("pong"))
+
+    if __name__ == "__main__":
+        app.listen(port=3000)
+
+Server: pre-forked workers (spawned on Windows) sharing one listening socket, each running a
+non-blocking selector loop (epoll on Linux, kqueue on macOS, select on Windows). Handlers are
+plain sync functions. Production guards: request size and header limits, strict request
+parsing (rejects request smuggling patterns), chunked request bodies, Expect: 100-continue,
+idle / request / write timeouts, connection cap, graceful shutdown on SIGTERM/SIGINT,
+automatic restart of crashed workers, buffered access log.
+
+Put TLS in front (nginx, a load balancer, or a TLS-terminating proxy); this server speaks HTTP/1.1 only.
+"""
+import json as _jsonlib
+import logging
+import os
+import re
+import selectors
+import signal
+import socket
+import sys
+import time
+from urllib.parse import unquote, unquote_to_bytes
+
+__all__ = ["Hono", "Context", "HTTPException", "UploadFile", "serve", "upgradeWebSocket", "WebSocket", "WSEvent"]
+
+def _json_default(o):
+    """JSON for values the ORM returns: datetime/date/time -> ISO 8601, Decimal -> string (exact), UUID -> string,
+    bytes -> base64, model instances -> their fields"""
+    import datetime, decimal, uuid, base64
+    if isinstance(o, (datetime.datetime, datetime.date, datetime.time)):
+        return o.isoformat()
+    if isinstance(o, (decimal.Decimal, uuid.UUID)):
+        return str(o)
+    if isinstance(o, (bytes, bytearray, memoryview)):
+        return base64.b64encode(bytes(o)).decode()
+    if hasattr(o, "to_dict"):
+        return o.to_dict()
+    raise TypeError("Object of type %s is not JSON serializable" % type(o).__name__)
+
+
+try:
+    import orjson as _orjson
+
+    def _dumps(o):
+        return _orjson.dumps(o, default=_json_default)
+except ImportError:
+    _enc = _jsonlib.JSONEncoder(separators=(",", ":"), ensure_ascii=False, default=_json_default).encode
+
+    def _dumps(o):
+        return _enc(o).encode()
+
+log = logging.getLogger("fastframe2")
+if not log.handlers:
+    _h = logging.StreamHandler(sys.stderr)
+    _h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s [%(process)d] %(message)s"))
+    log.addHandler(_h)
+    log.setLevel(logging.INFO)
+
+_REASON = {100: b"Continue", 200: b"OK", 201: b"Created", 202: b"Accepted", 204: b"No Content",
+           301: b"Moved Permanently", 302: b"Found", 303: b"See Other", 304: b"Not Modified",
+           307: b"Temporary Redirect", 308: b"Permanent Redirect", 400: b"Bad Request",
+           401: b"Unauthorized", 403: b"Forbidden", 404: b"Not Found", 405: b"Method Not Allowed",
+           408: b"Request Timeout", 409: b"Conflict", 413: b"Content Too Large", 415: b"Unsupported Media Type",
+           422: b"Unprocessable Content", 429: b"Too Many Requests", 431: b"Request Header Fields Too Large",
+           500: b"Internal Server Error", 501: b"Not Implemented", 503: b"Service Unavailable",
+           505: b"HTTP Version Not Supported"}
+
+_TEXT = b"text/plain; charset=UTF-8"
+_JSON = b"application/json"
+_HTML = b"text/html; charset=UTF-8"
+_BIN = b"application/octet-stream"
+
+_BAD_TARGET = re.compile(rb"[\x00-\x20\x7f-\xff]").search  # request targets are ASCII (RFC 3986)
+_HEX = re.compile(rb"[0-9a-fA-F]{1,16}").fullmatch
+_BAD_HEADER_LINE = re.compile(rb"\r\n(?![!#$%&'*+.^_`|~0-9A-Za-z-]+:)").search  # name must be a token, then ':' at once
+_CTL = re.compile(rb"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]").search  # NUL and other controls (CR/LF are checked separately)
+_TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+").fullmatch  # header names (RFC 9110 token)
+_BAD_VALUE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]").search    # CR/LF/controls: header injection
+
+
+class HTTPException(Exception):
+    """raise HTTPException(404, "no such user") from a handler or middleware."""
+
+    def __init__(self, status=500, message=None):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+# ---- response head helpers -------------------------------------------------
+_PREFIX = {}
+_date = [0, b""]
+
+
+def _prefix(status, ctype):
+    key = (status, ctype)
+    p = _PREFIX.get(key)
+    if p is None:
+        p = b"HTTP/1.1 %d %s" % (status, _REASON.get(status, b"Unknown"))
+        if ctype:
+            p += b"\r\nContent-Type: " + ctype
+        if len(_PREFIX) < 1024:
+            _PREFIX[key] = p
+    return p
+
+
+def _date_hdr():
+    now = int(time.time())
+    if now != _date[0]:
+        _date[0] = now
+        _date[1] = b"\r\nDate: " + time.strftime("%a, %d %b %Y %H:%M:%S GMT", time.gmtime(now)).encode() + b"\r\n\r\n"
+    return _date[1]
+
+
+def _error(status, close=True):
+    body = _REASON.get(status, b"Error")
+    return b"%s\r\nContent-Length: %d%s%s%s" % (
+        _prefix(status, _TEXT), len(body), b"\r\nConnection: close" if close else b"", _date_hdr(), body)
+
+
+# ---- request / context -------------------------------------------------------
+class Req:
+    __slots__ = ("method", "path", "raw_query", "_head", "body", "_params", "_headers", "_q")
+
+    def __init__(self, method, path, raw_query, head, body, params):
+        self.method = method
+        self.path = path
+        self.raw_query = raw_query
+        self._head = head
+        self.body = body
+        self._params = params
+        self._headers = None
+        self._q = None
+
+    def param(self, name=None):
+        """c.req.param("id") -> str or None; c.req.param() -> dict of all path params"""
+        return self._params if name is None else self._params.get(name)
+
+    def _queries(self):
+        q = self._q
+        if q is None:
+            q = {}
+            if self.raw_query:
+                for pair in self.raw_query.split("&"):
+                    if pair:
+                        k, _, v = pair.partition("=")
+                        q.setdefault(unquote(k.replace("+", " ")), []).append(unquote(v.replace("+", " ")))
+            self._q = q
+        return q
+
+    def query(self, name=None):
+        """c.req.query("q") -> first value or None; c.req.query() -> dict of first values"""
+        q = self._queries()
+        if name is None:
+            return {k: v[0] for k, v in q.items()}
+        v = q.get(name)
+        return v[0] if v else None
+
+    def queries(self, name):
+        return self._queries().get(name, [])
+
+    def header(self, name=None):
+        """c.req.header("Content-Type") -> str or None (case-insensitive); c.req.header() -> dict"""
+        h = self._headers
+        if h is None:
+            h = {}
+            for line in self._head.split(b"\r\n")[1:]:
+                k, _, v = line.partition(b":")
+                k = k.strip().lower().decode("latin-1")
+                v = v.strip().decode("latin-1")
+                h[k] = h[k] + ", " + v if k in h else v
+            self._headers = h
+        return h if name is None else h.get(name.lower())
+
+    def text(self):
+        return self.body.decode("utf-8", "replace")
+
+    def json(self):
+        try:
+            return _jsonlib.loads(self.body)
+        except ValueError:
+            raise HTTPException(400, "invalid JSON body") from None
+
+    def parseBody(self):
+        """form body -> dict. urlencoded fields are str; multipart files are UploadFile
+        (filename is reduced to its base name; still treat it as untrusted)."""
+        ct = self.header("content-type") or ""
+        if ct.startswith("multipart/form-data"):
+            return _parse_multipart(ct, self.body)
+        if not ct.startswith("application/x-www-form-urlencoded"):
+            raise HTTPException(415, "expected a form body")
+        out = {}
+        for pair in self.body.decode("latin-1").split("&"):
+            if pair:
+                k, _, v = pair.partition("=")
+                out[unquote(k.replace("+", " "))] = unquote(v.replace("+", " "))
+        return out
+
+
+class UploadFile:
+    __slots__ = ("filename", "content_type", "data")
+
+    def __init__(self, filename, content_type, data):
+        self.filename, self.content_type, self.data = filename, content_type, data
+
+    def __repr__(self):
+        return "UploadFile(%r, %r, %d bytes)" % (self.filename, self.content_type, len(self.data))
+
+
+def _parse_multipart(ct, body, max_parts=1000):
+    from email import policy
+    from email.parser import BytesParser
+    if "boundary=" not in ct:
+        raise HTTPException(400, "multipart body without boundary")
+    msg = BytesParser(policy=policy.HTTP).parsebytes(b"Content-Type: " + ct.encode("latin-1") + b"\r\n\r\n" + body)
+    if not msg.is_multipart() or msg.defects:
+        raise HTTPException(400, "malformed multipart body")
+    out = {}
+    for i, part in enumerate(msg.iter_parts()):
+        if i >= max_parts:
+            raise HTTPException(413, "too many multipart parts")
+        name = part.get_param("name", header="content-disposition")
+        if not name:
+            continue
+        data = part.get_payload(decode=True) or b""
+        filename = part.get_filename()
+        if filename is not None:
+            out[name] = UploadFile(filename.replace("\\", "/").rsplit("/", 1)[-1], part.get_content_type(), data)
+        else:
+            out[name] = data.decode(part.get_content_charset() or "utf-8", "replace")
+    return out
+
+
+class Context:
+    __slots__ = ("req", "_status", "_hdrs", "_vars", "_res", "error")
+
+    def __init__(self, req):
+        self.req = req
+        self._status = 200
+        self._hdrs = None
+        self._vars = None
+        self._res = None
+        self.error = None
+
+    def status(self, code):
+        self._status = code
+
+    def header(self, name, value):
+        """add a response header; also works from middleware after next()"""
+        value = str(value)
+        if not _TOKEN(name) or _BAD_VALUE(value):
+            raise ValueError("invalid response header %r" % name)
+        line = b"\r\n%s: %s" % (name.encode(), value.encode("latin-1"))
+        if self._hdrs is None:
+            self._hdrs = [line]
+        else:
+            self._hdrs.append(line)
+
+    def set(self, key, value):
+        if self._vars is None:
+            self._vars = {}
+        self._vars[key] = value
+
+    def get(self, key, default=None):
+        return self._vars.get(key, default) if self._vars else default
+
+    @property
+    def var(self):
+        return self._vars or {}
+
+    def _out(self, body, ctype, status, headers):
+        if headers:
+            for k, v in headers.items():
+                self.header(k, v)
+        return (status or self._status, body, ctype)
+
+    def text(self, s, status=None, headers=None):
+        return self._out(s.encode(), _TEXT, status, headers)
+
+    def json(self, obj, status=None, headers=None):
+        return self._out(_dumps(obj), _JSON, status, headers)
+
+    def html(self, s, status=None, headers=None):
+        return self._out(s.encode(), _HTML, status, headers)
+
+    def body(self, data, status=None, headers=None, content_type="application/octet-stream"):
+        return self._out(data, content_type.encode(), status, headers)
+
+    def stream(self, iterable, content_type="text/plain; charset=UTF-8", status=None, headers=None):
+        """stream a generator of str/bytes chunks (chunked transfer encoding).
+        Chunks are pulled on a per-worker thread pool (stream_threads, default 64), so a generator may
+        wait (sleep, poll, block on I/O) without stalling other requests. Code inside it runs on a
+        thread: use thread-safe resources (fastdb gives each thread its own connection)."""
+        return self._out(iterable, content_type.encode(), status, headers)
+
+    def redirect(self, location, status=302):
+        self.header("Location", location)
+        return (status, b"", None)
+
+    def notFound(self):
+        raise HTTPException(404)
+
+    def newResponse(self, body, status=None, headers=None):
+        if type(body) is str:
+            body = body.encode()
+        return self._out(body or b"", None if body == b"" else _BIN, status, headers)
+
+
+def _norm(r):
+    """handler/middleware return value -> (status, body bytes, content type bytes)"""
+    t = type(r)
+    if t is tuple:
+        return r
+    if t is str:
+        return (200, r.encode(), _TEXT)
+    if t is dict or t is list:
+        return (200, _dumps(r), _JSON)
+    if t is bytes:
+        return (200, r, _BIN)
+    raise TypeError("handler must return c.text()/c.json()/c.html()/c.body(), got %s" % t.__name__)
+
+
+# ---- routing -------------------------------------------------------------------
+_PARAM = re.compile(r":(\w+)(\{(?:[^{}]|\{[^{}]*\})+\})?|\*")  # constraints may hold {m,n} quantifiers
+
+
+def _compile(path):
+    """'/users/:id{[0-9]+}/files/*' -> regex with named groups; None for static paths"""
+    if ":" not in path and "*" not in path:
+        return None
+    out, pos = ["^"], 0
+    for m in _PARAM.finditer(path):
+        out.append(re.escape(path[pos:m.start()]))
+        if m.group(0) == "*":
+            out.append("(?:.*)")
+        else:
+            out.append("(?P<%s>%s)" % (m.group(1), m.group(2)[1:-1] if m.group(2) else "[^/]+"))
+        pos = m.end()
+    out.append(re.escape(path[pos:]) + "$")
+    return re.compile("".join(out))
+
+
+def _mw_matches(pat, path):
+    if pat is None or pat == "*" or pat == path:
+        return True
+    if pat.endswith("/*"):
+        base = pat[:-2]
+        return path == base or path.startswith(base + "/")
+    return False
+
+
+class Hono:
+    def __init__(self):
+        self._routes = []   # (METHOD, path, handler)
+        self._mws = []      # (pattern or None, fn)
+        self._not_found = _default_not_found
+        self._on_error = _default_on_error
+        self._frozen = None
+        self.access_log = False
+        self._stop_flag = [False]
+
+    # -- registration (Hono style: app.get(path, handler) or @app.get(path)) --
+    def on(self, methods, path, handler=None):
+        if isinstance(methods, str):
+            methods = [methods]
+
+        def add(fn):
+            for m in methods:
+                self._routes.append((m.upper(), path, fn))
+            self._frozen = None
+            return fn
+        return add(handler) if handler is not None else add
+
+    def get(self, path, handler=None): return self.on("GET", path, handler)
+    def post(self, path, handler=None): return self.on("POST", path, handler)
+    def put(self, path, handler=None): return self.on("PUT", path, handler)
+    def patch(self, path, handler=None): return self.on("PATCH", path, handler)
+    def delete(self, path, handler=None): return self.on("DELETE", path, handler)
+    def options(self, path, handler=None): return self.on("OPTIONS", path, handler)
+    def all(self, path, handler=None): return self.on("ALL", path, handler)
+
+    def use(self, path_or_mw=None, mw=None):
+        """app.use(mw), app.use("/api/*", mw), or as decorator: @app.use / @app.use("/api/*")"""
+        if callable(path_or_mw) and mw is None:
+            self._mws.append((None, path_or_mw))
+            self._frozen = None
+            return path_or_mw
+        path = path_or_mw
+
+        def add(fn):
+            self._mws.append((path, fn))
+            self._frozen = None
+            return fn
+        return add(mw) if mw is not None else add
+
+    def route(self, prefix, sub):
+        """mount a sub-app: app.route("/api", api). Register the sub-app's routes first."""
+        prefix = prefix.rstrip("/")
+        for pat, fn in sub._mws:
+            self._mws.append((prefix + "/*" if pat in (None, "*") else prefix + pat, fn))
+        for m, p, fn in sub._routes:
+            self._routes.append((m, prefix + p if p != "/" else (prefix or "/"), fn))
+        self._frozen = None
+        return self
+
+    def publish(self, topic, data):
+        """send a WebSocket message to every socket subscribed to topic, in every worker. Thread-safe."""
+        hub = getattr(self, "_hub", None)
+        if hub is None:
+            raise RuntimeError("publish() works inside a running server")
+        hub.publish(topic, data)
+
+    def notFound(self, fn):
+        self._not_found = fn
+        return fn
+
+    def onError(self, fn):
+        """fn(err, c) -> response"""
+        self._on_error = fn
+        return fn
+
+    # -- dispatch --------------------------------------------------------------
+    def _freeze(self):
+        static, dynamic = {}, {}
+        for m, p, fn in self._routes:
+            rx = _compile(p)
+            for mm in ([m] if m != "ALL" else ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]):
+                mb = mm.encode()
+                if rx is None:
+                    static.setdefault((mb, p.encode()), (fn, self._mws_for(p)))
+                else:
+                    dynamic.setdefault(mb, []).append((rx, fn))
+        self._frozen = (static, dynamic, bool(self._mws))
+        return self._frozen
+
+    def _mws_for(self, path):
+        return tuple(fn for pat, fn in self._mws if _mw_matches(pat, path))
+
+    def _chain(self, c, mws, i, handler):
+        if i == len(mws):
+            return _norm(handler(c))
+
+        def next():
+            c._res = self._chain(c, mws, i + 1, handler)
+            return c._res
+        r = mws[i](c, next)
+        if r is None:
+            if c._res is None:
+                raise RuntimeError("middleware returned nothing and did not call next()")
+            return c._res
+        r = _norm(r)
+        c._res = r
+        return r
+
+    def _dispatch(self, method, target):
+        """-> (handler, middleware tuple, path str, raw query str, params dict)"""
+        static, dynamic, has_mw = self._frozen or self._freeze()
+        q = target.find(b"?")
+        if q >= 0:
+            raw, query = target[:q], target[q + 1:].decode("latin-1")
+        else:
+            raw, query = target, ""
+        if b"%" in raw:
+            raw = unquote_to_bytes(raw)
+        hit = static.get((method, raw))
+        if hit is not None:
+            return hit[0], hit[1], raw.decode("utf-8", "replace"), query, {}
+        path = raw.decode("utf-8", "replace")
+        for rx, fn in dynamic.get(method, ()):
+            m = rx.match(path)
+            if m:
+                return fn, (self._mws_for(path) if has_mw else ()), path, query, m.groupdict()
+        return self._not_found, (self._mws_for(path) if has_mw else ()), path, query, {}
+
+    def _handle(self, method, target, head, body):
+        """-> (status, body, ctype, extra header bytes)"""
+        fn, mws, path, query, params = self._dispatch(b"GET" if method == b"HEAD" else method, target)
+        c = Context(Req(method.decode(), path, query, head, body, params))
+        try:
+            res = self._chain(c, mws, 0, fn) if mws else _norm(fn(c))
+        except HTTPException as e:
+            msg = e.message if e.message is not None else _REASON.get(e.status, b"Error").decode()
+            res = (e.status, msg.encode(), _TEXT)
+        except Exception as e:
+            c.error = e
+            try:
+                res = _norm(self._on_error(e, c))
+            except Exception:
+                log.exception("onError handler failed")
+                res = (500, b"Internal Server Error", _TEXT)
+        return res[0], res[1], res[2], b"".join(c._hdrs) if c._hdrs else b""
+
+    # -- HTTP/1.1 parsing ----------------------------------------------------
+    max_body = 10 * 1024 * 1024
+    max_header = 16 * 1024
+    max_headers = 100
+
+    def _process(self, st, force_close=False):
+        """consume complete requests from st.buf -> (response bytes, close?)"""
+        out = []
+        buf = st.buf
+        while buf:
+            if buf[:2] == b"\r\n":  # RFC 9112 2.2: ignore empty lines before a request (whole CRLF pairs only:
+                buf = buf[2:]           # a packet may split a pair, and a stray LF must not be eaten)
+                continue
+            i = buf.find(b"\r\n\r\n")
+            if i < 0 or i > self.max_header:
+                if i > self.max_header or len(buf) > self.max_header:
+                    out.append(_error(431))
+                    st.buf = b""
+                    return b"".join(out), True
+                break
+            head = buf[:i]
+            le = head.find(b"\r\n")
+            parts = (head if le < 0 else head[:le]).split(b" ")
+            if len(parts) != 3:
+                return self._fail(st, out, 400)
+            method, target, ver = parts
+            if ver != b"HTTP/1.1" and ver != b"HTTP/1.0":
+                return self._fail(st, out, 505 if ver.startswith(b"HTTP/") else 400)
+            if not method.isalpha() or not method.isupper() or target[:1] != b"/" or _BAD_TARGET(target):
+                return self._fail(st, out, 400)
+            nl = head.count(b"\n")
+            if nl > self.max_headers:
+                return self._fail(st, out, 431)
+            if nl != head.count(b"\r\n") or nl != head.count(b"\r") or _BAD_HEADER_LINE(head) or _CTL(head):
+                return self._fail(st, out, 400)  # bare CR/LF, folding, "Name :", bad names, NUL: smuggling vectors
+            lh = head.lower()
+            nhost = lh.count(b"\r\nhost:")
+            if nhost > 1 or (nhost == 0 and ver == b"HTTP/1.1"):
+                return self._fail(st, out, 400)  # RFC 9112 3.2: exactly one Host header (at most one on 1.0)
+            end = i + 4
+            body = b""
+            close = ver == b"HTTP/1.0" and b"\r\nconnection: keep-alive" not in lh
+            if b"\r\nconnection:" in lh and b"close" in lh:
+                close = close or bool(re.search(rb"\r\nconnection:[^\r]*\bclose\b", lh))
+            te = lh.find(b"\r\ntransfer-encoding:")
+            ncl = lh.count(b"\r\ncontent-length:")
+            if te >= 0:
+                e = lh.find(b"\r\n", te + 2)
+                if ncl or lh.count(b"\r\ntransfer-encoding:") > 1:
+                    return self._fail(st, out, 400)
+                if lh[te + 20:e if e >= 0 else None].strip() != b"chunked":
+                    return self._fail(st, out, 501)
+                try:
+                    r = _dechunk(buf, end, self.max_body)
+                except OverflowError:
+                    return self._fail(st, out, 413)
+                except ValueError:
+                    return self._fail(st, out, 400)
+                if r is None:
+                    self._maybe_continue(st, out, lh)
+                    break
+                body, end = r
+            elif ncl:
+                if ncl > 1:
+                    return self._fail(st, out, 400)
+                cl = lh.find(b"\r\ncontent-length:")
+                e = lh.find(b"\r\n", cl + 2)
+                v = lh[cl + 17:e if e >= 0 else None].strip()
+                if not v.isdigit() or len(v) > 12:
+                    return self._fail(st, out, 400)
+                n = int(v)
+                if n > self.max_body:
+                    return self._fail(st, out, 413)
+                if len(buf) < end + n:
+                    self._maybe_continue(st, out, lh)
+                    st.need = end + n  # the loop collects the rest in pieces, then calls us once
+                    break
+                body = buf[end:end + n]
+                end += n
+            buf = buf[end:]
+            st.cont = False
+            status, rbody, ctype, extra = self._handle(method, target, head, body)
+            close = close or force_close or self._stop_flag[0]  # checked after the handler: shutdown may begin mid-request
+            if self.access_log:
+                self._logbuf.append(b"%s %s %d %d\n" % (method, target, status, len(rbody) if type(rbody) is bytes else 0))
+            if status == 101 and type(rbody) is _WSAccept:  # WebSocket upgrade: from here on the bytes are frames
+                out.append(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                           b"Sec-WebSocket-Accept: %s%s%s\r\n\r\n" % (
+                               rbody.accept, b"\r\nSec-WebSocket-Protocol: " + rbody.protocol.encode() if rbody.protocol else b"",
+                               extra))
+                st.ws_accept = rbody
+                st.buf = buf
+                return b"".join(out), False
+            if type(rbody) is not bytes:  # c.stream(): send the head now, the body from the event loop
+                chunked = ver == b"HTTP/1.1"
+                close = close or not chunked  # HTTP/1.0 has no chunked encoding: end of body = close
+                out.append(b"%s%s%s%s%s" % (_prefix(status, ctype), b"\r\nTransfer-Encoding: chunked" if chunked else b"",
+                                            extra, b"\r\nConnection: close" if close else b"", _date_hdr()))
+                it = iter(rbody)
+                if method == b"HEAD":
+                    if hasattr(it, "close"):
+                        it.close()
+                else:
+                    st.stream, st.chunked = it, chunked
+                st.buf = buf
+                return b"".join(out), close
+            if status < 200 or status == 204 or status == 304:
+                out.append(b"%s%s%s%s" % (_prefix(status, None), extra,
+                                          b"\r\nConnection: close" if close else b"", _date_hdr()))
+            else:
+                out.append(b"%s\r\nContent-Length: %d%s%s%s" % (
+                    _prefix(status, ctype), len(rbody), extra,
+                    b"\r\nConnection: close" if close else b"", _date_hdr()))
+                if method != b"HEAD":
+                    out.append(rbody)
+            if close:
+                st.buf = b""
+                return b"".join(out), True
+        st.buf = buf
+        return b"".join(out), False
+
+    @staticmethod
+    def _frame(st, kind, val):
+        """frame one pulled stream result; kind 0 = chunk, 1 = end of stream"""
+        if kind == 1:
+            st.stream = None
+            return b"0\r\n\r\n" if st.chunked else b""
+        if type(val) is str:
+            val = val.encode()
+        if not val:
+            return b""
+        return b"%x\r\n%s\r\n" % (len(val), val) if st.chunked else val
+
+    @staticmethod
+    def _pump(st):
+        """pull and frame one stream chunk inline (used by app.request(); the server pulls on threads)"""
+        try:
+            return Hono._frame(st, 0, next(st.stream))
+        except StopIteration:
+            return Hono._frame(st, 1, None)
+
+    @staticmethod
+    def _fail(st, out, status):
+        out.append(_error(status))
+        st.buf = b""
+        st.linger = True  # the client may still be sending: let it read the error before we close
+        return b"".join(out), True
+
+    @staticmethod
+    def _maybe_continue(st, out, lh):
+        if not st.cont and b"\r\nexpect: 100-continue" in lh:
+            out.append(b"HTTP/1.1 100 Continue\r\n\r\n")
+            st.cont = True
+
+    # -- testing helper, like Hono's app.request() ------------------------------
+    def request(self, path, method="GET", headers=None, body=b""):
+        """run one request in-process -> (status int, headers dict, body bytes)"""
+        if isinstance(body, str):
+            body = body.encode()
+        lines = ["%s %s HTTP/1.1" % (method, path), "Host: test"]
+        lines += ["%s: %s" % kv for kv in (headers or {}).items()]
+        if body:
+            lines.append("Content-Length: %d" % len(body))
+        st = _Conn()
+        st.buf = ("\r\n".join(lines) + "\r\n\r\n").encode() + body
+        self._logbuf = []
+        raw, _ = self._process(st)
+        while st.stream is not None:
+            raw += self._pump(st)
+        h, _, b = raw.partition(b"\r\n\r\n")
+        hl = h.decode("latin-1").split("\r\n")
+        hdrs = {}
+        for line in hl[1:]:
+            k, _, v = line.partition(":")
+            hdrs[k.strip().lower()] = v.strip()
+        return int(hl[0].split(" ")[1]), hdrs, b
+
+    # -- server ------------------------------------------------------------------
+    def listen(self, port=3000, host="0.0.0.0", workers=None, **opts):
+        serve(self, port=port, host=host, workers=workers, **opts)
+
+    def _loop(self, ls, idle_timeout=15.0, request_timeout=30.0, write_timeout=30.0,
+              max_conn=None, grace=10.0, stop_event=None, access_log=False, stream_threads=64,
+              max_buffered=16 * 1024 * 1024, ws_ping=20.0, ws_max_pending=4 * 1024 * 1024, pubsub=None):
+        """one worker: serve until told to stop, then drain in-flight requests (up to `grace` seconds).
+        max_buffered caps the request-body bytes one worker holds at once (large bodies beyond it get 503);
+        peak memory per worker is about 2 x max_buffered plus ~20 MB, so size containers for that.
+        Stream generators run on a per-worker thread pool, so a generator that waits never blocks the loop."""
+        self._freeze()
+        self.access_log = access_log
+        self._logbuf = []
+        max_conn = max_conn or (500 if os.name == "nt" else 10000)  # Windows select() caps near 512 sockets
+        stop = self._stop_flag
+        if os.name != "nt":
+            def on_signal(*_):
+                stop[0] = True
+            signal.signal(signal.SIGTERM, on_signal)
+            signal.signal(signal.SIGINT, on_signal)
+        sel = selectors.DefaultSelector()
+        ls.setblocking(False)
+        sel.register(ls, selectors.EVENT_READ, None)
+        R, W = selectors.EVENT_READ, selectors.EVENT_WRITE
+        # stream pulls finish on pool threads; they queue results and poke the loop through a socketpair
+        import collections
+        from concurrent.futures import ThreadPoolExecutor
+        pool = ThreadPoolExecutor(stream_threads, thread_name_prefix="ff2-stream")
+        done = collections.deque()
+        wake_r, wake_w = socket.socketpair()
+        wake_r.setblocking(False)
+        wake_w.setblocking(False)
+        WAKE = object()
+        sel.register(wake_r, R, WAKE)
+        hub = self._hub = _Hub(sel, wake_w, pubsub, ws_max_pending)
+        for p in hub.peers:
+            sel.register(p.s, R, p)
+
+        def fire(ws, name, evt):
+            fn = ws.events.get(name)
+            if fn is not None:
+                try:
+                    fn(evt, ws)
+                except Exception:
+                    log.exception("WebSocket %s handler failed", name)
+                    if name != "onClose":
+                        ws.close(1011, "internal error")
+
+        def ws_input(st):
+            ws = st.ws
+            try:
+                evts = ws._feed(st)
+            except _WSError as e:
+                ws._close_code = e.code
+                if not ws._close_sent:
+                    ws._close_sent = True
+                    hub.write(st, _ws_frame(8, e.code.to_bytes(2, "big") + e.reason.encode()[:123]))
+                ws.readyState = 3
+                st.close = True
+                if not st.pend:
+                    hub.dead.append(st)
+                return
+            for ev in evts:
+                if ev[0] == "close":
+                    _, code, reason = ev
+                    ws._close_code, ws._close_reason = code, reason
+                    if not ws._close_sent:  # echo the close, then hang up
+                        ws._close_sent = True
+                        hub.write(st, _ws_frame(8, b"" if code == 1005 else code.to_bytes(2, "big")))
+                    ws.readyState = 3
+                    st.close = True
+                    if not st.pend:
+                        hub.dead.append(st)
+                    return
+                if ws.readyState == 1:
+                    fire(ws, ev[0], ev[1])
+
+        def pull(st):  # runs on a pool thread; st.stream is touched by no one else meanwhile
+            try:
+                res = (0, next(st.stream))
+            except StopIteration:
+                res = (1, None)
+            except BaseException as e:
+                res = (2, e)
+            done.append((st, res))
+            try:
+                wake_w.send(b"\0")
+            except OSError:  # buffer full: the loop is already due to wake
+                pass
+
+        def start_pull(st):
+            st.pulling = True
+            try:
+                sel.unregister(st.s)  # nothing to send until the chunk arrives; pipelined input waits in the kernel
+            except (KeyError, ValueError):
+                pass
+            pool.submit(pull, st)
+        conns = set()
+        process = self._process
+        stopping = False
+        deadline = 0.0
+        next_sweep = time.monotonic() + 1
+
+        def linger_close(st, data=b""):
+            """send a final reply, stop writing, and read-and-discard input for up to 2 s before closing.
+            Closing while the client is still uploading would reset the connection and lose the reply."""
+            try:
+                if data:
+                    st.s.send(data)
+                st.s.shutdown(socket.SHUT_WR)
+            except OSError:
+                drop(st)
+                return
+            st.parts, st.need, st.size, st.buf, st.pend = [], 0, 0, b"", b""
+            st.linger, st.last = True, now
+            if st.stream is None:
+                try:
+                    sel.modify(st.s, R, st)
+                except (KeyError, ValueError):
+                    sel.register(st.s, R, st)
+
+        def drop(st):
+            conns.discard(st)
+            st.parts, st.need, st.size = [], 0, 0
+            ws = st.ws
+            if ws is not None and not getattr(ws, "_gone", False):
+                ws._gone = True
+                for t in tuple(ws.topics):
+                    ws.unsubscribe(t)
+                ws.readyState = 3
+                fire(ws, "onClose", WSEvent(code=ws._close_code, reason=ws._close_reason))
+            if st.pulling:
+                st.dead = True  # generator is running on a thread; close it when its pull returns
+            elif st.stream is not None and hasattr(st.stream, "close"):
+                st.stream.close()  # run the generator's finally blocks
+                st.stream = None
+            try:
+                sel.unregister(st.s)
+            except (KeyError, ValueError, OSError):
+                pass
+            try:
+                st.s.close()
+            except OSError:
+                pass
+
+        while True:
+            if not stopping and (stop[0] or (stop_event is not None and stop_event.is_set())):
+                stopping = stop[0] = True
+                deadline = time.monotonic() + grace
+                sel.unregister(ls)
+                ls.close()
+                for st in tuple(conns):
+                    if st.ws is not None:
+                        st.ws.close(1001, "server shutting down")  # clients reply, or `grace` ends it
+                    elif not st.buf and not st.pend and st.stream is None:  # idle; in-flight streams get `grace`
+                        drop(st)
+            if stopping and (not conns or time.monotonic() > deadline):
+                for st in tuple(conns):
+                    drop(st)
+                pool.shutdown(wait=False, cancel_futures=True)
+                self._flush_log()
+                return
+            events = sel.select(0.25 if stopping else 1.0)
+            now = time.monotonic()
+            for key, ev in events:
+                st = key.data
+                if type(st) is _Peer:
+                    if ev & W:
+                        hub.flush(st)
+                    if ev & R:
+                        hub.receive(st)
+                    continue
+                if st is WAKE:
+                    try:
+                        while wake_r.recv(4096):
+                            pass
+                    except OSError:
+                        pass
+                    while hub.outq:  # sends and publishes requested from other threads
+                        item, data = hub.outq.popleft()
+                        if data is None:
+                            hub.publish(item[1], item[2], item[3])
+                        else:
+                            hub.write(item, data)
+                    while done:
+                        st, (kind, val) = done.popleft()
+                        st.pulling = False
+                        if st.dead:
+                            if kind == 0 and hasattr(st.stream, "close"):
+                                st.stream.close()
+                            st.stream = None
+                            continue
+                        if kind == 2:
+                            log.error("stream generator failed", exc_info=val)
+                            st.stream = None
+                            drop(st)  # status already sent: closing is the only honest signal left
+                            continue
+                        st.pend = self._frame(st, kind, val)
+                        st.last = now
+                        sel.register(st.s, W, st)
+                    continue
+                if st is None:
+                    while True:
+                        try:
+                            s, _ = ls.accept()
+                        except OSError:  # BlockingIOError: another worker took it
+                            break
+                        if len(conns) >= max_conn:
+                            s.close()
+                            continue
+                        s.setblocking(False)
+                        try:
+                            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        except OSError:
+                            pass
+                        st = _Conn()
+                        st.s, st.last = s, now
+                        conns.add(st)
+                        sel.register(s, R, st)
+                    continue
+                s = st.s
+                if ev & W:
+                    try:
+                        n = s.send(st.pend)
+                    except (BlockingIOError, InterruptedError):
+                        continue
+                    except OSError:
+                        drop(st)
+                        continue
+                    st.last = now
+                    if n < len(st.pend):
+                        st.pend = st.pend[n:]
+                        continue
+                    st.pend = b""
+                    if st.ws is not None:
+                        if st.close:
+                            drop(st)
+                        else:
+                            sel.modify(s, R, st)
+                        continue
+                    if st.stream is not None:
+                        start_pull(st)
+                        continue
+                    if st.close:
+                        if st.linger:
+                            linger_close(st)
+                        else:
+                            drop(st)
+                        continue
+                    sel.modify(s, R, st)
+                    if not st.buf:
+                        if stopping:
+                            drop(st)
+                        continue
+                else:
+                    try:
+                        data = s.recv(65536)
+                    except (BlockingIOError, InterruptedError):
+                        continue
+                    except OSError:
+                        drop(st)
+                        continue
+                    if not data:
+                        drop(st)
+                        continue
+                    if st.linger and st.close:
+                        continue  # discarding the rest of a rejected upload
+                    if st.ws is not None:
+                        st.buf += data
+                        st.ws._rx, st.ws._ping_sent = now, 0.0
+                        ws_input(st)
+                        continue
+                    if not st.buf:
+                        st.t0 = now
+                    if st.need:  # large body in progress: collect pieces (no quadratic re-copying)
+                        if not st.parts:
+                            st.size = len(st.buf)
+                        st.parts.append(data)
+                        st.size += len(data)
+                        st.last = now
+                        if st.size > 1024 * 1024 and sum(c.size if c.need else len(c.buf) for c in conns) > max_buffered:
+                            st.close = True  # this worker holds too many request bodies: shed load, don't get OOM-killed
+                            linger_close(st, _error(503))
+                            continue
+                        if st.size < st.need:
+                            continue
+                        st.buf = b"".join([st.buf] + st.parts)  # one copy
+                        st.parts, st.need, st.size = [], 0, 0
+                    else:
+                        st.buf += data
+                st.last = now
+                out, st.close = process(st, stopping)
+                if st.ws_accept is not None:  # upgraded: send the 101, open the socket, read any early frames
+                    st.ws = WebSocket(st, hub, st.ws_accept)
+                    st.ws_accept = None
+                    st.ws._rx = now
+                    st.close = False
+                    hub.write(st, out)
+                    fire(st.ws, "onOpen", WSEvent())
+                    if st.buf and st.ws.readyState == 1:
+                        ws_input(st)
+                    continue
+                if st.need > 1024 * 1024 and sum(c.need for c in conns) > max_buffered:
+                    st.close = True  # declared bodies would exceed this worker's memory budget: refuse before reading
+                    linger_close(st, out + _error(503))
+                    continue
+                if out:
+                    try:
+                        n = s.send(out)
+                    except (BlockingIOError, InterruptedError):
+                        n = 0
+                    except OSError:
+                        drop(st)
+                        continue
+                    if n < len(out) or st.stream is not None:
+                        st.pend = out[n:]
+                        sel.modify(s, W, st)
+                        continue
+                if st.close and st.linger:
+                    linger_close(st)
+                elif st.close or (stopping and not st.buf):
+                    drop(st)
+                elif st.buf and not out:
+                    pass  # partial request: keep its start time for the request timeout
+                elif st.buf:
+                    st.t0 = now  # pipelined leftovers start a new request
+            if hub.dead:
+                for st in hub.dead:
+                    drop(st)
+                hub.dead.clear()
+            if now >= next_sweep:
+                next_sweep = now + 1
+                for st in tuple(conns):
+                    ws = st.ws
+                    if ws is not None:
+                        if st.pend and now - st.last > write_timeout:
+                            drop(st)
+                        elif ws.readyState == 2 and now - ws._closing_since > 5:
+                            drop(st)  # we said goodbye; the client never answered
+                        elif ws._ping_sent and now - ws._ping_sent > ws_ping:
+                            drop(st)  # no pong, no data: the connection is dead
+                        elif not ws._ping_sent and now - ws._rx > ws_ping:
+                            ws._ping_sent = now
+                            hub.write(st, _ws_frame(9, b""))
+                    elif st.linger and st.close:
+                        if now - st.last > 2:
+                            drop(st)
+                    elif st.pend:
+                        if now - st.last > write_timeout:
+                            drop(st)
+                    elif st.stream is not None:
+                        pass  # waiting on the generator: it sets the pace (server-sent events may idle)
+                    elif st.buf:
+                        if now - st.t0 > request_timeout:
+                            try:
+                                st.s.send(_error(408))
+                            except OSError:
+                                pass
+                            drop(st)
+                    elif now - st.last > idle_timeout:
+                        drop(st)
+                self._flush_log()
+
+    def _flush_log(self):
+        if self._logbuf:
+            try:
+                sys.stdout.buffer.write(b"".join(self._logbuf))
+                sys.stdout.flush()
+            except OSError:
+                pass
+            self._logbuf.clear()
+
+
+# ===================================================================================================
+# WebSockets (RFC 6455) and pub/sub
+# ===================================================================================================
+_WS_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+_WS_CLOSE_OK = set(range(1000, 1004)) | set(range(1007, 1012)) | set(range(3000, 5000))
+
+
+class WSEvent:
+    """onMessage: evt.data (str for text, bytes for binary); onClose: evt.code, evt.reason; onError: evt.error"""
+    __slots__ = ("data", "code", "reason", "error")
+
+    def __init__(self, data=None, code=None, reason="", error=None):
+        self.data, self.code, self.reason, self.error = data, code, reason, error
+
+
+class _WSAccept:
+    __slots__ = ("events", "accept", "protocol", "max_message")
+
+    def __init__(self, events, accept, protocol, max_message):
+        self.events, self.accept, self.protocol, self.max_message = events, accept, protocol, max_message
+
+
+def upgradeWebSocket(factory=None, *, origins=None, protocols=None, max_message=1 << 20):
+    """app.get("/ws/:room", upgradeWebSocket(lambda c: {"onOpen": ..., "onMessage": ..., "onClose": ...}))
+    Callbacks get (event, ws) and run on the event loop: keep them quick; do slow work on a thread and call
+    ws.send() from there (thread-safe).
+    origins: None = browsers must be same-origin (blocks cross-site WebSocket hijacking); a list of allowed
+    origins such as ["https://app.example.com"]; or "*" to allow any (only for public, cookie-less endpoints)."""
+    def wrap(make):
+        def handler(c):
+            h = c.req.header
+            if c.req.method != "GET":
+                raise HTTPException(405)
+            if "websocket" not in (h("upgrade") or "").lower() or "upgrade" not in (h("connection") or "").lower():
+                return c.text("expected a WebSocket upgrade", 426, headers={"Upgrade": "websocket"})
+            if (h("sec-websocket-version") or "").strip() != "13":
+                return c.text("unsupported WebSocket version", 426, headers={"Sec-WebSocket-Version": "13"})
+            key = (h("sec-websocket-key") or "").strip()
+            try:
+                raw = __import__("base64").b64decode(key, validate=True)
+            except ValueError:
+                raw = b""
+            if len(raw) != 16:
+                raise HTTPException(400, "bad Sec-WebSocket-Key")
+            origin = h("origin")
+            if origin is not None and origins != "*":
+                if origins is None:
+                    from urllib.parse import urlsplit
+                    ok = urlsplit(origin).netloc.lower() == (h("host") or "").lower()
+                else:
+                    ok = origin in origins
+                if not ok:
+                    raise HTTPException(403, "origin not allowed")
+            offered = [p.strip() for p in (h("sec-websocket-protocol") or "").split(",") if p.strip()]
+            proto = next((p for p in offered if p in protocols), None) if protocols else None
+            import hashlib, base64
+            acc = base64.b64encode(hashlib.sha1(key.encode() + _WS_GUID).digest())
+            return (101, _WSAccept(make(c) or {}, acc, proto, max_message), None)
+        return handler
+    return wrap(factory) if factory is not None else wrap
+
+
+def _ws_frame(op, payload):
+    n = len(payload)
+    if n < 126:
+        return bytes((0x80 | op, n)) + payload
+    if n < 65536:
+        return bytes((0x80 | op, 126)) + n.to_bytes(2, "big") + payload
+    return bytes((0x80 | op, 127)) + n.to_bytes(8, "big") + payload
+
+
+def _unmask(mask, data):
+    if not data:
+        return data
+    n = len(data)  # XOR as one big integer: ~100x faster than a Python byte loop
+    m = (mask * (n // 4 + 1))[:n]
+    return (int.from_bytes(data, "little") ^ int.from_bytes(m, "little")).to_bytes(n, "little")
+
+
+class _WSError(Exception):
+    def __init__(self, code, reason):
+        self.code, self.reason = code, reason
+
+
+class WebSocket:
+    """the `ws` passed to callbacks: send(), close(), subscribe(), unsubscribe(), publish(); `data` is yours"""
+
+    def __init__(self, st, hub, acc):
+        self._st, self._hub = st, hub
+        self.events = acc.events
+        self.protocol = acc.protocol
+        self.max_message = acc.max_message
+        self.data = {}
+        self.topics = set()
+        self.readyState = 1  # 1 open, 2 closing, 3 closed
+        self._frag, self._fragop = [], 0
+        self._fragsize = 0
+        self._close_code, self._close_reason = 1006, ""
+        self._close_sent = False
+        self._ping_sent = 0.0
+
+    def send(self, data):
+        if self.readyState != 1:
+            return False
+        if isinstance(data, str):
+            frame = _ws_frame(1, data.encode())
+        else:
+            frame = _ws_frame(2, bytes(data))
+        self._hub.write(self._st, frame)
+        return True
+
+    def close(self, code=1000, reason=""):
+        if self.readyState != 1:
+            return
+        self.readyState = 2
+        self._close_sent = True
+        self._closing_since = time.monotonic()
+        self._hub.write(self._st, _ws_frame(8, code.to_bytes(2, "big") + reason.encode()[:123]))
+
+    def subscribe(self, topic):
+        self.topics.add(topic)
+        self._hub.topics.setdefault(topic, set()).add(self)
+
+    def unsubscribe(self, topic):
+        self.topics.discard(topic)
+        subs = self._hub.topics.get(topic)
+        if subs is not None:
+            subs.discard(self)
+            if not subs:
+                del self._hub.topics[topic]
+
+    def publish(self, topic, data):
+        """send to every subscriber of topic in every worker, except this socket"""
+        self._hub.publish(topic, data, exclude=self)
+
+    # -- incoming frames (event loop) --
+    def _feed(self, st):
+        """parse complete frames from st.buf -> list of (callback name, WSEvent)"""
+        buf, p, out = st.buf, 0, []
+        n = len(buf)
+        while n - p >= 2:
+            b0, b1 = buf[p], buf[p + 1]
+            if b0 & 0x70:
+                raise _WSError(1002, "reserved bits set (no extensions negotiated)")
+            if not b1 & 0x80:
+                raise _WSError(1002, "client frames must be masked")
+            op, fin, ln, h = b0 & 0x0F, b0 & 0x80, b1 & 0x7F, 2
+            if ln == 126:
+                if n - p < 4:
+                    break
+                ln, h = int.from_bytes(buf[p + 2:p + 4], "big"), 4
+            elif ln == 127:
+                if n - p < 10:
+                    break
+                ln, h = int.from_bytes(buf[p + 2:p + 10], "big"), 10
+                if ln >> 63:
+                    raise _WSError(1002, "bad length")
+            if op >= 8 and (not fin or ln > 125):
+                raise _WSError(1002, "bad control frame")
+            if op < 8 and self._fragsize + ln > self.max_message:
+                raise _WSError(1009, "message too big")
+            if n - p < h + 4 + ln:
+                break
+            payload = _unmask(buf[p + h:p + h + 4], buf[p + h + 4:p + h + 4 + ln])
+            p += h + 4 + ln
+            if op == 0:
+                if not self._fragop:
+                    raise _WSError(1002, "continuation without a start frame")
+                self._frag.append(payload)
+                self._fragsize += ln
+                if fin:
+                    out.append(self._message(self._fragop, b"".join(self._frag)))
+                    self._frag, self._fragop, self._fragsize = [], 0, 0
+            elif op in (1, 2):
+                if self._fragop:
+                    raise _WSError(1002, "new message before the previous one finished")
+                if fin:
+                    out.append(self._message(op, payload))
+                else:
+                    self._frag, self._fragop, self._fragsize = [payload], op, ln
+            elif op == 8:
+                code, reason = 1005, ""
+                if len(payload) == 1:
+                    raise _WSError(1002, "bad close frame")
+                if payload:
+                    code = int.from_bytes(payload[:2], "big")
+                    if code not in _WS_CLOSE_OK:
+                        raise _WSError(1002, "bad close code")
+                    try:
+                        reason = payload[2:].decode()
+                    except UnicodeDecodeError:
+                        raise _WSError(1007, "close reason is not UTF-8") from None
+                out.append(("close", code, reason))
+                break  # nothing after a close frame counts
+            elif op == 9:
+                self._hub.write(st, _ws_frame(10, payload))
+            elif op == 10:
+                pass
+            else:
+                raise _WSError(1002, "unknown opcode")
+        st.buf = buf[p:] if p else buf
+        return out
+
+    @staticmethod
+    def _message(op, payload):
+        if op == 1:
+            try:
+                return ("onMessage", WSEvent(payload.decode()))
+            except UnicodeDecodeError:
+                raise _WSError(1007, "text message is not UTF-8") from None
+        return ("onMessage", WSEvent(payload))
+
+
+class _Peer:
+    """a channel to one other worker: messages out (queued when the peer is busy) and in"""
+    __slots__ = ("s", "out", "outsize", "inbuf")
+
+    def __init__(self, s):
+        self.s, self.out, self.outsize, self.inbuf = s, __import__("collections").deque(), 0, b""
+
+
+class _Hub:
+    """per-worker WebSocket state: topic subscriptions, output queue for other threads, relay to other workers"""
+    RELAY_MAX = 512 * 1024          # largest message published across workers
+    RELAY_QUEUE_MAX = 64 << 20      # per peer; beyond this the peer is hopelessly behind and messages are dropped
+
+    def __init__(self, sel, wake_w, pubsub, max_pending):
+        self.sel, self.wake_w = sel, wake_w
+        self.topics = {}
+        self.outq = __import__("collections").deque()
+        self.tid = __import__("threading").get_ident()
+        self.dead = []
+        self.max_pending = max_pending
+        self.peers = []
+        self.seq = False
+        self.relay_dropped = 0
+        if pubsub:
+            socks, self.seq = pubsub
+            for x in socks:
+                x.setblocking(False)
+                self.peers.append(_Peer(x))
+
+    def write(self, st, data):
+        if __import__("threading").get_ident() != self.tid:  # from another thread: hand it to the loop
+            self.outq.append((st, data))
+            try:
+                self.wake_w.send(b"\0")
+            except OSError:
+                pass
+            return
+        if st.s is None or st in self.dead:
+            return
+        if not st.pend:
+            try:
+                n = st.s.send(data)
+            except (BlockingIOError, InterruptedError):
+                n = 0
+            except OSError:
+                self.dead.append(st)
+                return
+            if n == len(data):
+                return
+            st.pend = data[n:]
+            try:
+                self.sel.modify(st.s, selectors.EVENT_READ | selectors.EVENT_WRITE, st)
+            except (KeyError, ValueError):
+                pass
+        else:
+            st.pend += data
+            if len(st.pend) > self.max_pending:  # client not reading: drop it rather than buffer without limit
+                self.dead.append(st)
+
+    def publish(self, topic, data, exclude=None, relay=True):
+        if __import__("threading").get_ident() != self.tid:
+            self.outq.append((("pub", topic, data, exclude), None))
+            try:
+                self.wake_w.send(b"\0")
+            except OSError:
+                pass
+            return
+        binary = not isinstance(data, str)
+        payload = bytes(data) if binary else data.encode()
+        frame = _ws_frame(2 if binary else 1, payload)
+        for ws in tuple(self.topics.get(topic, ())):
+            if ws is not exclude and ws.readyState == 1:
+                self.write(ws._st, frame)
+        if relay and self.peers:
+            t = topic.encode()
+            msg = bytes((binary,)) + len(t).to_bytes(2, "big") + t + payload
+            if len(msg) > self.RELAY_MAX:
+                raise ValueError("published message too large to relay between workers (max 512 KB)")
+            if not self.seq:
+                msg = len(msg).to_bytes(4, "big") + msg  # stream channel: length-prefix framing
+            for p in self.peers:
+                self._send(p, msg)
+
+    def _send(self, p, msg):
+        if p.out:  # keep order: queue behind what is already waiting
+            if p.outsize + len(msg) > self.RELAY_QUEUE_MAX:
+                self.relay_dropped += 1
+                if self.relay_dropped % 1000 == 1:
+                    log.error("pub/sub relay to a worker is %d MB behind: dropped %d messages",
+                              p.outsize >> 20, self.relay_dropped)
+                return
+            p.out.append(msg)
+            p.outsize += len(msg)
+            return
+        try:
+            n = p.s.send(msg)
+        except (BlockingIOError, InterruptedError):
+            n = 0
+        except OSError:
+            return  # peer gone (restarting); it re-reads its socket when back
+        if n < len(msg):  # SOCK_SEQPACKET sends whole messages or nothing; a stream may send part
+            p.out.append(msg[n:] if (n and not self.seq) else msg)
+            p.outsize += len(msg) - n
+            self.sel.modify(p.s, selectors.EVENT_READ | selectors.EVENT_WRITE, p)
+
+    def flush(self, p):
+        while p.out:
+            msg = p.out[0]
+            try:
+                n = p.s.send(msg)
+            except (BlockingIOError, InterruptedError):
+                return
+            except OSError:
+                p.out.clear()
+                p.outsize = 0
+                break
+            if n < len(msg):
+                if not self.seq:
+                    p.out[0] = msg[n:]
+                    p.outsize -= n
+                return
+            p.out.popleft()
+            p.outsize -= n
+        self.sel.modify(p.s, selectors.EVENT_READ, p)
+
+    def receive(self, p):
+        while True:
+            try:
+                d = p.s.recv(self.RELAY_MAX + 8 if self.seq else 262144)
+            except (BlockingIOError, InterruptedError):
+                return
+            except OSError:
+                return
+            if not d:
+                return
+            if self.seq:
+                self._deliver(d)
+                continue
+            buf = p.inbuf + d
+            i = 0
+            while len(buf) - i >= 4:
+                n = int.from_bytes(buf[i:i + 4], "big")
+                if len(buf) - i - 4 < n:
+                    break
+                self._deliver(buf[i + 4:i + 4 + n])
+                i += 4 + n
+            p.inbuf = buf[i:]
+
+    def _deliver(self, msg):
+        binary = msg[0]
+        tl = int.from_bytes(msg[1:3], "big")
+        topic = msg[3:3 + tl].decode("utf-8", "replace")
+        payload = msg[3 + tl:]
+        self.publish(topic, payload if binary else payload.decode("utf-8", "replace"), relay=False)
+
+
+class _Conn:
+    __slots__ = ("s", "buf", "pend", "close", "last", "t0", "cont", "stream", "chunked", "pulling", "dead",
+                 "need", "parts", "size", "linger", "ws", "ws_accept")
+
+    def __init__(self):
+        self.s = None
+        self.buf = b""
+        self.pend = b""
+        self.close = False
+        self.last = self.t0 = 0.0
+        self.cont = False
+        self.stream = None
+        self.chunked = False
+        self.pulling = False
+        self.dead = False
+        self.need = 0     # bytes a pending Content-Length request needs in total (0 = unknown)
+        self.parts = []   # body pieces received since `need` was set
+        self.size = 0     # len(buf) + bytes in parts
+        self.linger = False  # closing after an error: discard input briefly so the client sees the reply
+        self.ws = None         # WebSocket once upgraded
+        self.ws_accept = None  # set by _process when a handler accepted an upgrade
+
+
+def _dechunk(buf, p, limit):
+    """decode a chunked body starting at p -> (body, end offset), or None if incomplete.
+    shortcut: re-parses from the start as data arrives (quadratic for huge chunked uploads); fine under max_body"""
+    parts, total = [], 0
+    while True:
+        e = buf.find(b"\r\n", p)
+        if e < 0:
+            if len(buf) - p > 1024:
+                raise ValueError("chunk size line too long")
+            return None
+        line = buf[p:e]
+        if b"\n" in line or b"\r" in line or _CTL(line):
+            raise ValueError("bad chunk size line")
+        size, semi, _ = line.partition(b";")
+        if semi:
+            size = size.rstrip(b" \t")  # BWS before a chunk extension is allowed
+        if not _HEX(size):
+            raise ValueError("bad chunk size")
+        n = int(size, 16)
+        p = e + 2
+        if n == 0:
+            while True:  # optional trailer fields, then an empty line
+                e = buf.find(b"\r\n", p)
+                if e < 0:
+                    if len(buf) - p > 8192:
+                        raise ValueError("trailers too long")
+                    return None
+                if e == p:
+                    return b"".join(parts), e + 2
+                field = buf[p:e]
+                if (_BAD_HEADER_LINE(b"\r\n" + field) or b"\n" in field or b"\r" in field or _CTL(field)
+                        or field.split(b":", 1)[0].lower() in (b"content-length", b"transfer-encoding", b"host")):
+                    raise ValueError("bad trailer field")
+                p = e + 2
+        total += n
+        if total > limit:
+            raise OverflowError
+        if len(buf) < p + n + 2:
+            return None
+        if buf[p + n:p + n + 2] != b"\r\n":
+            raise ValueError("chunk missing CRLF")
+        parts.append(buf[p:p + n])
+        p += n + 2
+
+
+def _default_not_found(c):
+    return c.text("404 Not Found", 404)
+
+
+def _default_on_error(err, c):
+    log.error("unhandled error on %s %s", c.req.method, c.req.path, exc_info=err)
+    return c.text("Internal Server Error", 500)
+
+
+# ---- process management -------------------------------------------------------
+def _app_name(app):
+    main = sys.modules.get("__main__")
+    for k, v in vars(main).items():
+        if v is app:
+            return main.__name__, k
+    for modname, mod in list(sys.modules.items()):
+        for k, v in vars(mod).items() if mod else ():
+            if v is app:
+                return modname, k
+    raise RuntimeError("app must be a module-level variable to run on Windows")
+
+
+def _spawn_target(modname, attr, ls, opts, ev, pubsub=None):
+    signal.signal(signal.SIGINT, signal.SIG_IGN)  # console Ctrl-C hits every process; only the master reacts
+    if hasattr(signal, "SIGBREAK"):
+        signal.signal(signal.SIGBREAK, signal.SIG_IGN)
+    _apply_selector_override()
+    mod = sys.modules.get("__mp_main__") if modname == "__main__" else None
+    if mod is None:
+        import importlib
+        mod = importlib.import_module(modname)
+    getattr(mod, attr)._loop(ls, stop_event=ev, pubsub=pubsub, **opts)
+    os._exit(0)  # don't wait for stream threads still inside a generator
+
+
+def _cgroup_cpu_limit():
+    """CPU quota of this container in CPUs (cgroup v2 or v1), or None when unlimited"""
+    try:
+        quota, period = open("/sys/fs/cgroup/cpu.max").read().split()[:2]
+        return None if quota == "max" else int(quota) / int(period)
+    except (OSError, ValueError):
+        pass
+    try:
+        quota = int(open("/sys/fs/cgroup/cpu/cpu.cfs_quota_us").read())
+        period = int(open("/sys/fs/cgroup/cpu/cpu.cfs_period_us").read())
+        return quota / period if quota > 0 else None
+    except (OSError, ValueError):
+        return None
+
+
+def default_workers():
+    """CPUs this process may really use: affinity mask, capped by a container CPU quota.
+    Under a quota, measured best is 2 workers up to 1 CPU (one overlaps the other's I/O waits)."""
+    n = os.process_cpu_count() if hasattr(os, "process_cpu_count") else (
+        len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()) or 1
+    quota = _cgroup_cpu_limit()
+    if quota is not None:
+        import math
+        n = min(n, max(2, math.ceil(quota)))
+    return n
+
+
+def serve(app, port=3000, host="0.0.0.0", workers=None, backlog=2048, **opts):
+    """opts: idle_timeout, request_timeout, write_timeout, max_conn, grace, access_log, stream_threads"""
+    workers = workers or int(os.environ.get("WEB_CONCURRENCY", 0)) or default_workers()
+    fork = hasattr(os, "fork") and os.environ.get("FASTFRAME_SPAWN") != "1"
+    # Linux: one SO_REUSEPORT socket per worker so the kernel spreads connections evenly (a shared
+    # socket lets one worker win most accepts). All are opened here, so a busy port fails fast and a
+    # restarting worker's queue is kept by the master.
+    per_worker = fork and sys.platform.startswith("linux") and hasattr(socket, "SO_REUSEPORT")
+    socks = []
+    for _ in range(workers if per_worker else 1):
+        ls = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET)
+        if os.name == "nt":  # stop another process from binding the same port (Windows allows it by default)
+            ls.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if per_worker:
+            ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        try:
+            ls.bind((host, port))
+        except OSError:
+            for x in socks:
+                x.close()
+            raise
+        ls.listen(backlog)
+        socks.append(ls)
+    log.info("listening on http://%s:%d with %d workers", host, port, workers)
+    _apply_selector_override()
+    relay = None
+    if workers > 1:  # a private channel between every pair of workers relays pub/sub messages
+        seq = hasattr(socket, "SOCK_SEQPACKET") and os.name != "nt"  # reliable + keeps message boundaries
+        mesh = [[None] * workers for _ in range(workers)]
+        for i in range(workers):
+            for j in range(i + 1, workers):
+                a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET) if seq else socket.socketpair()
+                for x in (a, b):
+                    with __import__("contextlib").suppress(OSError):
+                        x.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 20)
+                        x.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
+                mesh[i][j], mesh[j][i] = a, b
+        relay = (mesh, seq)
+    if fork:
+        _serve_fork(app, socks, workers, opts, relay)
+    else:
+        _serve_spawn(app, socks[0], workers, opts, relay)
+
+
+def _apply_selector_override():
+    """FASTFRAME_SELECTOR=select forces select(), the only selector on Windows, for testing elsewhere"""
+    if os.environ.get("FASTFRAME_SELECTOR") == "select":
+        selectors.DefaultSelector = selectors.SelectSelector
+
+
+def _serve_fork(app, socks, workers, opts, relay=None):
+    kids = {}  # pid -> (start time, worker index)
+    stopping = [False]
+
+    def spawn(i):
+        ls = socks[i % len(socks)]
+        pid = os.fork()
+        if pid == 0:
+            for j, other in enumerate(socks):  # each worker keeps only its own socket
+                if other is not ls:
+                    other.close()
+            code = 0
+            try:
+                pubsub = None
+                if relay:
+                    mesh, seq = relay
+                    mine = [mesh[i][j] for j in range(len(mesh)) if j != i]
+                    for row in mesh:  # keep only this worker's channel ends
+                        for x in row:
+                            if x is not None and x not in mine:
+                                x.close()
+                    pubsub = (mine, seq)
+                app._loop(ls, pubsub=pubsub, **opts)
+            except BaseException:
+                log.exception("worker crashed")
+                code = 1
+            finally:
+                os._exit(code)
+        kids[pid] = (time.monotonic(), i)
+
+    def stop(*_):
+        if not stopping[0]:
+            stopping[0] = True
+            log.info("shutting down: draining workers")
+        for pid in kids:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    for i in range(workers):
+        spawn(i)
+    while kids:
+        try:
+            pid, status = os.wait()
+        except ChildProcessError:
+            break
+        info = kids.pop(pid, None)
+        if info is not None and not stopping[0]:
+            log.warning("worker %d exited (status %d); restarting", pid, status)
+            if time.monotonic() - info[0] < 1:
+                time.sleep(1)  # crash loop: don't spin
+            spawn(info[1])
+    for ls in socks:
+        ls.close()
+
+
+def _serve_spawn(app, ls, workers, opts, relay=None):
+    import multiprocessing as mp
+    ctx = mp.get_context("spawn")
+    ev = ctx.Event()
+    modname, attr = _app_name(app)
+
+    def start(i):
+        pubsub = ([relay[0][i][j] for j in range(workers) if j != i], relay[1]) if relay else None
+        p = ctx.Process(target=_spawn_target, args=(modname, attr, ls, opts, ev, pubsub), daemon=True)
+        p.start()
+        return p
+    def on_stop(*_):
+        raise KeyboardInterrupt
+    if hasattr(signal, "SIGBREAK"):  # Windows Ctrl-Break / CTRL_BREAK_EVENT
+        signal.signal(signal.SIGBREAK, on_stop)
+    signal.signal(signal.SIGTERM, on_stop)  # service managers and `docker stop`: drain like Ctrl-C
+    procs = [start(i) for i in range(workers)]
+    try:
+        while True:
+            time.sleep(1)
+            for i, p in enumerate(procs):
+                if not p.is_alive():
+                    log.warning("worker %d exited (code %s); restarting", p.pid, p.exitcode)
+                    procs[i] = start(i)
+    except KeyboardInterrupt:
+        log.info("shutting down: draining workers")
+        ev.set()
+        for p in procs:
+            p.join(opts.get("grace", 10.0) + 2)
+            if p.is_alive():
+                p.terminate()

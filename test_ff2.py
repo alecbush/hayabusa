@@ -1,0 +1,629 @@
+"""fastframe2 test suite: python3 test_ff2.py   (Postgres tests need the local server on :5433)"""
+import os
+import signal
+import socket
+import time
+import unittest
+
+import fastdb
+from fastframe2 import Hono, HTTPException, serve
+
+PORT = 8020
+
+# ---- the app under test ---------------------------------------------------------
+app = Hono()
+order = []
+
+
+@app.use
+def timing(c, next):
+    order.append("outer-in")
+    res = next()
+    order.append("outer-out")
+    c.header("X-Timing", "1")
+    return res
+
+
+@app.use("/api/*")
+def auth(c, next):
+    if c.req.header("Authorization") != "Bearer ok":
+        raise HTTPException(401, "unauthorized")
+    c.set("user", "alice")
+    return next()
+
+
+@app.get("/")
+def index(c):
+    return c.text("hello")
+
+
+app.get("/lambda", lambda c: c.json({"ok": True}))
+
+
+@app.get("/users/:id{[0-9]+}")
+def user(c):
+    return c.json({"id": int(c.req.param("id")), "q": c.req.query("q"), "tags": c.req.queries("t")})
+
+
+@app.get("/users/:name")
+def user_by_name(c):
+    return c.text("name=" + c.req.param("name"))
+
+
+@app.get("/files/*")
+def files(c):
+    return c.text("file:" + c.req.path)
+
+
+@app.get("/api/me")
+def me(c):
+    return c.json({"user": c.get("user")})
+
+
+@app.post("/echo")
+def echo(c):
+    return c.json({"got": c.req.json(), "ct": c.req.header("content-type")})
+
+
+@app.post("/raw")
+def raw(c):
+    return c.body(c.req.body)
+
+
+@app.post("/form")
+def form(c):
+    return c.json(c.req.parseBody())
+
+
+@app.get("/boom")
+def boom(c):
+    raise RuntimeError("kaboom")
+
+
+@app.get("/inject")
+def inject(c):
+    c.header("X-Bad", "a\r\nSet-Cookie: pwned=1")
+    return c.text("no")
+
+
+@app.get("/nocontent")
+def nocontent(c):
+    return c.newResponse(b"", 204)
+
+
+@app.get("/go")
+def go(c):
+    return c.redirect("/")
+
+
+@app.get("/html")
+def html(c):
+    return c.html("<b>hi</b>", headers={"X-Extra": "y"})
+
+
+@app.get("/slow")
+def slow(c):
+    time.sleep(1.5)
+    return c.text("slow done")
+
+
+@app.get("/pid")
+def pid(c):
+    return c.text(str(os.getpid()))
+
+
+@app.get("/crash")
+def crash(c):
+    os._exit(3)
+
+
+@app.get("/db")
+def db(c):
+    return c.json(fastdb.conn().query("select count(*) from items")[1][0][0])
+
+
+STREAM_MARK = "/tmp/ff2_stream_closed"
+
+
+@app.get("/stream")
+def stream(c):
+    def gen():
+        try:
+            for i in range(3):
+                yield "part%d;" % i
+                time.sleep(0.05)
+        finally:
+            open(STREAM_MARK, "w").write("closed")
+    return c.stream(gen())
+
+
+@app.get("/longstream")
+def longstream(c):
+    def gen():
+        try:
+            for i in range(100):  # 5 seconds unless the client goes away
+                yield "x" * 1000
+                time.sleep(0.05)
+        finally:
+            open(STREAM_MARK, "w").write("closed")
+    return c.stream(gen())
+
+
+@app.get("/sse")
+def sse(c):
+    def gen():
+        for i in range(int(c.req.query("n") or 3)):
+            yield "data: %d\n\n" % i
+            time.sleep(float(c.req.query("delay") or 0))
+    return c.stream(gen(), content_type="text/event-stream")
+
+
+@app.get("/badstream")
+def badstream(c):
+    def gen():
+        yield "ok;"
+        raise RuntimeError("generator blew up")
+    return c.stream(gen())
+
+
+@app.post("/upload")
+def upload(c):
+    form = c.req.parseBody()
+    return c.json({k: (v.filename, v.content_type, len(v.data)) if hasattr(v, "data") else v for k, v in form.items()})
+
+
+api = Hono()
+api.get("/ping", lambda c: c.text("pong"))
+
+
+@api.use
+def tag(c, next):
+    res = next()
+    c.header("X-Sub", "1")
+    return res
+
+
+app.route("/v1", api)
+
+
+@app.notFound
+def nf(c):
+    return c.json({"error": "nope", "path": c.req.path}, 404)
+
+
+@app.onError
+def err(e, c):
+    return c.json({"error": str(e)}, 500)
+
+
+# ---- helpers ---------------------------------------------------------------------
+def raw_request(data, port=PORT, read_timeout=3.0, until_close=False):
+    s = socket.create_connection(("127.0.0.1", port))
+    s.settimeout(read_timeout)
+    s.sendall(data)
+    out = b""
+    try:
+        while True:
+            d = s.recv(65536)
+            if not d:
+                break
+            out += d
+            if not until_close and out.count(b"\r\n\r\n") and _complete(out):
+                break
+    except socket.timeout:
+        pass
+    s.close()
+    return out
+
+
+def _complete(out):
+    h, _, b = out.partition(b"\r\n\r\n")
+    for line in h.split(b"\r\n"):
+        if line.lower().startswith(b"content-length:"):
+            return len(b) >= int(line.split(b":")[1])
+    return True
+
+
+def status_of(resp):
+    return int(resp.split(b" ", 2)[1]) if resp else None
+
+
+class InProcess(unittest.TestCase):
+    def test_routes_and_types(self):
+        self.assertEqual(app.request("/")[::2], (200, b"hello"))
+        st, h, b = app.request("/lambda")
+        self.assertEqual((st, h["content-type"], b), (200, "application/json", b'{"ok":true}'))
+
+    def test_params_query_regex(self):
+        st, _, b = app.request("/users/42?q=a+b&t=x&t=y")
+        self.assertEqual(b, b'{"id":42,"q":"a b","tags":["x","y"]}')
+        self.assertEqual(app.request("/users/bob")[2], b"name=bob")  # regex constraint falls through
+        self.assertEqual(app.request("/files/a/b.txt")[2], b"file:/files/a/b.txt")
+        self.assertEqual(app.request("/users/caf%C3%A9")[2], "name=café".encode())
+        sub = Hono()
+        sub.get("/r/:room{[a-z0-9]{1,5}}", lambda c: c.text(c.req.param("room")))  # quantifier braces in constraint
+        self.assertEqual(sub.request("/r/ab12")[::2], (200, b"ab12"))
+        self.assertEqual(sub.request("/r/abcdef")[0], 404)
+
+    def test_middleware_order_and_after_next_header(self):
+        order.clear()
+        st, h, _ = app.request("/")
+        self.assertEqual(order, ["outer-in", "outer-out"])
+        self.assertEqual(h["x-timing"], "1")
+
+    def test_scoped_middleware_and_vars(self):
+        self.assertEqual(app.request("/api/me")[0], 401)
+        self.assertEqual(app.request("/api/me", headers={"Authorization": "Bearer ok"})[2], b'{"user":"alice"}')
+        self.assertEqual(app.request("/")[0], 200)  # /api/* middleware must not touch other paths
+
+    def test_sub_app(self):
+        st, h, b = app.request("/v1/ping")
+        self.assertEqual((st, b, h.get("x-sub")), (200, b"pong", "1"))
+        self.assertNotIn("x-sub", app.request("/")[1])
+
+    def test_not_found_and_errors(self):
+        st, h, b = app.request("/missing")
+        self.assertEqual((st, b), (404, b'{"error":"nope","path":"/missing"}'))
+        self.assertEqual(app.request("/missing")[1]["x-timing"], "1")  # middleware runs for 404 too
+        self.assertEqual(app.request("/boom")[::2], (500, b'{"error":"kaboom"}'))
+        self.assertEqual(app.request("/", method="POST")[0], 404)
+
+    def test_body_handling(self):
+        st, _, b = app.request("/echo", "POST", {"Content-Type": "application/json"}, '{"a":[1,2]}')
+        self.assertEqual(b, b'{"got":{"a":[1,2]},"ct":"application/json"}')
+        self.assertEqual(app.request("/echo", "POST", {}, "{bad")[0], 400)
+        self.assertEqual(app.request("/form", "POST", {"Content-Type": "application/x-www-form-urlencoded"},
+                                     "a=1&b=x+y%21")[2], b'{"a":"1","b":"x y!"}')
+        self.assertEqual(app.request("/form", "POST", {}, "a=1")[0], 415)
+
+    def test_stream_in_process(self):
+        st, h, b = app.request("/stream")
+        self.assertEqual((st, h["transfer-encoding"]), (200, "chunked"))
+        self.assertEqual(b, b"6\r\npart0;\r\n6\r\npart1;\r\n6\r\npart2;\r\n0\r\n\r\n")
+        self.assertEqual(app.request("/stream", method="HEAD")[2], b"")
+
+    def test_multipart(self):
+        bnd = "XyZ"
+        body = ("--XyZ\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nhello wörld\r\n"
+                "--XyZ\r\nContent-Disposition: form-data; name=\"file\"; filename=\"../../etc/passwd\"\r\n"
+                "Content-Type: text/plain\r\n\r\nroot:x:0:0\r\n--XyZ--\r\n").encode()
+        st, _, b = app.request("/upload", "POST", {"Content-Type": "multipart/form-data; boundary=" + bnd}, body)
+        self.assertEqual((st, b), (200, '{"title":"hello wörld","file":["passwd","text/plain",10]}'.encode()))
+        self.assertEqual(app.request("/upload", "POST", {"Content-Type": "multipart/form-data"}, body)[0], 400)
+        self.assertEqual(app.request("/upload", "POST", {"Content-Type": "multipart/form-data; boundary=nope"},
+                                     b"garbage")[0], 400)
+
+    def test_header_injection_blocked(self):
+        st, h, _ = app.request("/inject")
+        self.assertEqual(st, 500)
+        self.assertNotIn("set-cookie", h)
+
+    def test_special_responses(self):
+        st, h, b = app.request("/nocontent")
+        self.assertEqual((st, b), (204, b""))
+        self.assertNotIn("content-length", h)
+        st, h, _ = app.request("/go")
+        self.assertEqual((st, h["location"]), (302, "/"))
+        st, h, b = app.request("/html")
+        self.assertEqual((h["content-type"], h["x-extra"], b), ("text/html; charset=UTF-8", "y", b"<b>hi</b>"))
+        st, h, b = app.request("/", method="HEAD")
+        self.assertEqual((st, h["content-length"], b), (200, "5", b""))
+
+
+class Server(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        fastdb.configure(port=5433, user="bench_scram", password="s3cret-scram", sslmode="require")
+        cls.pid = os.fork()
+        if cls.pid == 0:
+            os.setsid()
+            import logging
+            logging.getLogger("fastframe2").setLevel(logging.CRITICAL)
+            serve(app, port=PORT, workers=2, request_timeout=1, idle_timeout=1, grace=5, max_buffered=4 * 1024 * 1024)
+            os._exit(0)
+        for _ in range(50):
+            try:
+                socket.create_connection(("127.0.0.1", PORT)).close()
+                return
+            except OSError:
+                time.sleep(0.1)
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            os.kill(cls.pid, signal.SIGTERM)
+            os.waitpid(cls.pid, 0)
+        except (ProcessLookupError, ChildProcessError):
+            pass
+
+    def test_keepalive_and_pipelining(self):
+        r = raw_request(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n" * 3 + b"GET /lambda HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+                        until_close=True)
+        self.assertEqual(r.count(b"HTTP/1.1 200"), 4)
+        self.assertTrue(r.endswith(b'{"ok":true}'))
+        self.assertIn(b"Connection: close", r)
+
+    def test_http10_closes(self):
+        r = raw_request(b"GET / HTTP/1.0\r\n\r\n", until_close=True)
+        self.assertTrue(r.startswith(b"HTTP/1.1 200") and r.endswith(b"hello"))
+
+    def test_chunked(self):
+        body = b"4\r\n{\"a\"\r\n3;ext=1\r\n:1}\r\n0\r\nX-Trailer: t\r\n\r\n"
+        r = raw_request(b"POST /raw HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n" + body)
+        self.assertTrue(r.endswith(b'{"a":1}'), r)
+        for bad in (b"zz\r\nab\r\n0\r\n\r\n", b"2\r\nabc\r\n0\r\n\r\n", b"+2\r\nab\r\n0\r\n\r\n"):
+            r = raw_request(b"POST /raw HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n" + bad)
+            self.assertEqual(status_of(r), 400, bad)
+
+    def test_smuggling_and_malformed(self):
+        cases = {
+            b"POST /raw HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n": 400,
+            b"POST /raw HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nabcd": 400,
+            b"POST /raw HTTP/1.1\r\nHost: x\r\nContent-Length: -1\r\n\r\n": 400,
+            b"POST /raw HTTP/1.1\r\nHost: x\r\nContent-Length: 0x10\r\n\r\n": 400,
+            b"POST /raw HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\n\r\n": 501,
+            b"POST /raw HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n": 400,
+            b"GET / HTTP/1.1\r\nHost: x\r\nX-A: 1\r\n folded\r\n\r\n": 400,
+            b"GET / HTTP/1.1\r\nHost: x\nX-A: 1\r\n\r\n": 400,
+            b"GET / HTTP/2.0\r\n\r\n": 505,
+            b"get / HTTP/1.1\r\n\r\n": 400,
+            b"GET http://evil/ HTTP/1.1\r\n\r\n": 400,
+            b"GET /a\x01b HTTP/1.1\r\n\r\n": 400,
+            b"GET /caf\xc3\xa9 HTTP/1.1\r\nHost: x\r\n\r\n": 400,
+            b"GET / HTTP/1.1\r\n\r\n": 400,
+            b"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n": 400,
+            b"GET / HTTP/1.1\r\nHost: x\r\nContent-Length : 5\r\n\r\nhello": 400,
+            b"GET / HTTP/1.1\r\nHost: x\r\nX-A: a\x00b\r\n\r\n": 400,
+            b"POST /raw HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nContent-Length: 5\r\n\r\n": 400,
+            b"POST /raw HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\nT: 1\n\r\n": 400,
+            b"GET  / HTTP/1.1\r\n\r\n": 400,
+        }
+        for req, want in cases.items():
+            self.assertEqual(status_of(raw_request(req)), want, req)
+
+    def test_limits(self):
+        big_head = b"GET / HTTP/1.1\r\nHost: x\r\nX-Big: " + b"a" * 20000 + b"\r\n\r\n"
+        self.assertEqual(status_of(raw_request(big_head)), 431)
+        many = b"GET / HTTP/1.1\r\n" + b"".join(b"X-%d: 1\r\n" % i for i in range(150)) + b"\r\n"
+        self.assertEqual(status_of(raw_request(many)), 431)
+        self.assertEqual(status_of(raw_request(b"POST /raw HTTP/1.1\r\nHost: x\r\nContent-Length: 99999999999\r\n\r\n")), 413)
+
+    def test_expect_continue(self):
+        s = socket.create_connection(("127.0.0.1", PORT))
+        s.settimeout(2)
+        s.sendall(b"POST /raw HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n")
+        self.assertEqual(s.recv(100), b"HTTP/1.1 100 Continue\r\n\r\n")
+        s.sendall(b"hello")
+        r = s.recv(1000)
+        s.close()
+        self.assertTrue(r.startswith(b"HTTP/1.1 200") and r.endswith(b"hello"))
+
+    def test_request_timeout_slowloris(self):
+        s = socket.create_connection(("127.0.0.1", PORT))
+        s.settimeout(5)
+        s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n")
+        t = time.time()
+        for _ in range(4):  # keep dripping bytes: activity must not extend the request deadline
+            time.sleep(0.5)
+            try:
+                s.sendall(b"X-Drip: 1\r\n")
+            except OSError:
+                break
+        r = s.recv(1000)
+        s.close()
+        self.assertEqual(status_of(r), 408)
+        self.assertLess(time.time() - t, 3.5)
+
+    def test_idle_timeout(self):
+        s = socket.create_connection(("127.0.0.1", PORT))
+        s.settimeout(5)
+        t = time.time()
+        self.assertEqual(s.recv(10), b"")  # server closes the idle connection
+        self.assertLess(time.time() - t, 3.5)
+        s.close()
+
+    def test_streaming_live(self):
+        r = raw_request(b"GET /stream HTTP/1.1\r\nHost: x\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+                        until_close=True)
+        self.assertIn(b"6\r\npart2;\r\n0\r\n\r\nHTTP/1.1 200 OK", r)  # pipelined request served after the stream
+        self.assertTrue(r.endswith(b"hello"))
+        r = raw_request(b"GET /stream HTTP/1.0\r\n\r\n", until_close=True)
+        self.assertTrue(r.endswith(b"\r\n\r\npart0;part1;part2;"), r)  # HTTP/1.0: raw body, end = close
+        t0 = time.time()
+        r = raw_request(b"GET /sse?n=4&delay=0.3 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", read_timeout=5,
+                        until_close=True)
+        self.assertEqual(r.count(b"data: "), 4)
+        self.assertGreater(time.time() - t0, 0.9)
+        self.assertEqual(status_of(raw_request(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")), 200)
+
+    def test_slow_streams_do_not_block_other_requests(self):
+        import threading
+        results = []
+
+        def sse_client():
+            r = raw_request(b"GET /sse?n=8&delay=0.25 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+                            read_timeout=10, until_close=True)
+            results.append(r.count(b"data: "))
+        ts = [threading.Thread(target=sse_client) for _ in range(30)]  # 30 streams x 2 s each on 2 workers
+        for th in ts:
+            th.start()
+        time.sleep(0.3)
+        worst = 0.0
+        for _ in range(20):
+            t0 = time.time()
+            self.assertEqual(status_of(raw_request(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")), 200)
+            worst = max(worst, time.time() - t0)
+            time.sleep(0.05)
+        for th in ts:
+            th.join()
+        self.assertEqual(results, [8] * 30)
+        self.assertLess(worst, 0.2)  # a blocking design would wait ~2 s behind the streams
+
+    def test_failing_generator_closes_only_its_connection(self):
+        r = raw_request(b"GET /badstream HTTP/1.1\r\nHost: x\r\n\r\n", until_close=True)
+        self.assertIn(b"3\r\nok;\r\n", r)
+        self.assertFalse(r.endswith(b"0\r\n\r\n"))  # no clean terminator: client can tell it was cut
+        self.assertEqual(status_of(raw_request(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")), 200)
+
+    def test_stream_client_disconnect_runs_finally(self):
+        try:
+            os.remove(STREAM_MARK)
+        except FileNotFoundError:
+            pass
+        s = socket.create_connection(("127.0.0.1", PORT))
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\x01\x00\x00\x00\x00\x00\x00\x00")  # RST on close
+        s.sendall(b"GET /longstream HTTP/1.1\r\nHost: x\r\n\r\n")
+        got = b""
+        while b"xxxx" not in got:  # generator must have started: an unstarted one has no finally to run
+            got += s.recv(4096)
+        s.close()
+        time.sleep(1)
+        self.assertTrue(os.path.exists(STREAM_MARK))  # generator closed long before its 5 s natural end
+
+    def test_large_body_in_small_pieces(self):
+        import hashlib
+        body = bytes(range(256)) * (3 * 4096)  # 3 MiB
+        s = socket.create_connection(("127.0.0.1", PORT))
+        s.settimeout(10)
+        s.sendall(b"POST /raw HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % len(body))
+        for i in range(0, len(body), 4096):
+            s.sendall(body[i:i + 4096])
+        r = b""
+        while len(r) < len(body) or b"\r\n\r\n" not in r:
+            d = s.recv(1 << 20)
+            if not d:
+                break
+            r += d
+        s.close()
+        head, _, got = r.partition(b"\r\n\r\n")
+        self.assertEqual(status_of(head), 200)
+        self.assertEqual(hashlib.sha256(got).hexdigest(), hashlib.sha256(body).hexdigest())
+
+    def test_buffer_budget_sheds_load(self):
+        socks, statuses = [], []
+        for _ in range(6):  # 6 x 2 MiB partial bodies against a 4 MiB per-worker budget
+            s = socket.create_connection(("127.0.0.1", PORT))
+            s.settimeout(3)
+            s.sendall(b"POST /raw HTTP/1.1\r\nHost: x\r\nContent-Length: 3000000\r\n\r\n" + b"a" * 2000000)
+            socks.append(s)
+        time.sleep(0.5)
+        for s in socks:
+            try:
+                statuses.append(status_of(s.recv(200)))
+            except (socket.timeout, OSError):
+                statuses.append(None)
+            s.close()
+        self.assertIn(503, statuses)
+        self.assertEqual(status_of(raw_request(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")), 200)
+
+    def test_worker_restart(self):
+        raw_request(b"GET /crash HTTP/1.1\r\nHost: x\r\n\r\n", read_timeout=1)
+        time.sleep(1.5)
+        for _ in range(4):  # both workers answer again
+            self.assertEqual(status_of(raw_request(b"GET /pid HTTP/1.1\r\nHost: x\r\n\r\n")), 200)
+
+    def test_db_scram_tls_and_reconnect(self):
+        r = raw_request(b"GET /db HTTP/1.1\r\nHost: x\r\n\r\n")
+        self.assertEqual(status_of(r), 200, r)
+        admin = fastdb.PG(port=5433)
+        admin.query("select pg_terminate_backend(pid) from pg_stat_activity where usename = 'bench_scram'")
+        r = raw_request(b"GET /db HTTP/1.1\r\nHost: x\r\n\r\n")  # may fail once per worker: never retried
+        oks = sum(status_of(raw_request(b"GET /db HTTP/1.1\r\nHost: x\r\n\r\n")) == 200 for _ in range(6))
+        self.assertGreaterEqual(oks, 4)  # every worker reconnects on its next request
+
+
+class Database(unittest.TestCase):
+    def test_query_timeout_marks_connection_broken(self):
+        c = fastdb.PG(port=5433, query_timeout=0.5)
+        t0 = time.time()
+        with self.assertRaises(TimeoutError):
+            c.query("select pg_sleep(3)")
+        self.assertLess(time.time() - t0, 1.5)
+        self.assertTrue(c.broken)  # conn() will replace it on next use
+
+    def test_fail_fast_after_connect_failure(self):
+        saved = dict(fastdb._cfg)
+        try:
+            fastdb._tl.c = None
+            fastdb._down_until[0] = 0
+            fastdb.configure(port=1, host="127.0.0.1")  # nothing listens on port 1
+            with self.assertRaises(OSError):
+                fastdb.conn()
+            t0 = time.time()
+            with self.assertRaises(fastdb.PGError):
+                fastdb.conn()  # within the fail-fast window: no new connect attempt
+            self.assertLess(time.time() - t0, 0.05)
+        finally:
+            fastdb._cfg.clear()
+            fastdb._cfg.update(saved)
+            fastdb._down_until[0] = 0
+            fastdb._tl.c = None
+
+    def test_default_workers_respects_cpu_quota(self):
+        import fastframe2
+        orig = fastframe2._cgroup_cpu_limit
+        try:
+            fastframe2._cgroup_cpu_limit = lambda: 0.5
+            self.assertEqual(fastframe2.default_workers(), min(2, os.process_cpu_count()))
+            fastframe2._cgroup_cpu_limit = lambda: 64.0
+            self.assertEqual(fastframe2.default_workers(), os.process_cpu_count())  # quota above cores: cores win
+        finally:
+            fastframe2._cgroup_cpu_limit = orig
+
+
+class GracefulShutdown(unittest.TestCase):
+    def test_inflight_stream_finishes(self):
+        port = PORT + 2
+        pid = os.fork()
+        if pid == 0:
+            os.setsid()
+            import logging
+            logging.getLogger("fastframe2").setLevel(logging.CRITICAL)
+            serve(app, port=port, workers=1, grace=5)
+            os._exit(0)
+        time.sleep(0.8)
+        s = socket.create_connection(("127.0.0.1", port))
+        s.settimeout(5)
+        s.sendall(b"GET /sse?n=6&delay=0.2 HTTP/1.1\r\nHost: x\r\n\r\n")
+        time.sleep(0.3)
+        os.kill(pid, signal.SIGTERM)
+        r = b""
+        while True:
+            d = s.recv(1000)
+            if not d:
+                break
+            r += d
+        s.close()
+        os.waitpid(pid, 0)
+        self.assertEqual(r.count(b"data: "), 6)
+        self.assertTrue(r.endswith(b"0\r\n\r\n"))
+
+    def test_inflight_request_finishes(self):
+        port = PORT + 1
+        pid = os.fork()
+        if pid == 0:
+            os.setsid()
+            serve(app, port=port, workers=1, grace=5)
+            os._exit(0)
+        time.sleep(0.8)
+        s = socket.create_connection(("127.0.0.1", port))
+        s.settimeout(5)
+        s.sendall(b"GET /slow HTTP/1.1\r\nHost: x\r\n\r\n")
+        time.sleep(0.3)
+        os.kill(pid, signal.SIGTERM)
+        r = b""
+        while True:
+            d = s.recv(1000)
+            if not d:
+                break
+            r += d
+        s.close()
+        self.assertTrue(r.endswith(b"slow done"), r)
+        self.assertIn(b"Connection: close", r)
+        os.waitpid(pid, 0)
+        with self.assertRaises(OSError):
+            socket.create_connection(("127.0.0.1", port), timeout=1)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)
