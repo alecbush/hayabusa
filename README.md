@@ -5,7 +5,8 @@
 <h1 align="center">Hayabusa</h1>
 
 <p align="center"><strong>The fast synchronous Python web framework.</strong><br>
-Hono-style routing, an ORM, templates, WebSockets and a production server, with no dependencies.</p>
+Hono-style routing, an ORM, templates, WebSockets and a production server.<br>
+Pure Python with no dependencies, and an optional Rust core.</p>
 
 ---
 
@@ -37,11 +38,11 @@ python app.py
 
 ## Why
 
-- **Fast.** The fastest Python framework measured at rendering templates (45,500 requests/s against 28,900 for the next best) and, with `orjson` installed, at JSON. On plain text it is second only to socketify, which wraps a C++ server. It is 7 to 14 times faster than Django. See [Benchmarks](#benchmarks).
+- **Fast.** With its optional [Rust core](docs/rust-core.md), the fastest of the 14 Python frameworks measured on plain text, JSON and templates: 219,000 requests/s on plain text against 166,000 for the next best. In pure Python it is still first on templates and second on plain text. See [Benchmarks](#benchmarks).
 - **Synchronous.** No `async`, no `await`, no coloured functions. Handlers are plain functions and any blocking library works.
 - **Complete.** Routing, middleware, templates, an ORM with migrations for five databases, sessions, CSRF protection, static files, WebSockets with publish/subscribe, and server-rendered components.
 - **One process to deploy.** `python app.py` starts the pre-fork server. There is no gunicorn or uvicorn to install, configure and keep in step.
-- **No dependencies.** Python 3.10+ on Linux, macOS or Windows. The PostgreSQL driver is built in.
+- **No dependencies.** Python 3.10+ on Linux, macOS or Windows. The PostgreSQL driver is built in. The Rust core is an extra you can add; nothing needs it.
 - **Built to stay up.** Crashed and hung workers are replaced, slow clients time out, memory use is bounded, shutdown drains in-flight requests, and the HTTP parser is fuzzed against a reference implementation.
 
 ## Benchmarks
@@ -50,22 +51,23 @@ Requests per second, 2 worker processes each, measured with `wrk` on one machine
 
 | Framework | Server | Plain text | JSON | HTML template |
 |---|---|---:|---:|---:|
-| **Hayabusa** | built in | **109,794** | **89,425** (108,770 with orjson) | **45,540** |
-| socketify | built in (C++) | 138,956 | 97,526 | 28,910 |
-| BlackSheep | uvicorn | 75,741 | 72,345 | 28,331 |
-| aiohttp | gunicorn + uvloop | 70,293 | 58,554 | 27,289 |
-| Starlette | uvicorn | 69,193 | 59,733 | 26,324 |
-| Sanic | built in | 60,666 | 56,922 | 27,255 |
-| Falcon | granian | 62,327 | 51,002 | 17,423 |
-| Bottle | granian | 53,110 | 51,232 | 17,274 |
-| Litestar | uvicorn | 39,518 | 37,462 | 20,098 |
-| Robyn | built in (Rust) | 38,614 | 38,635 | 20,089 |
-| FastAPI | uvicorn | 19,618 | 17,726 | 12,776 |
-| Django | granian | 15,001 | 13,098 | 3,106 |
-| Flask | granian | 13,517 | 12,858 | 9,575 |
-| Tornado | built in | 11,821 | 12,418 | 9,958 |
+| **Hayabusa + Rust core** | built in | **219,178** | **163,823** | **61,845** |
+| **Hayabusa** (pure Python) | built in | **136,101** | **102,584** | **51,868** |
+| socketify | built in (C++) | 165,933 | 111,722 | 35,081 |
+| BlackSheep | uvicorn | 100,882 | 84,893 | 36,850 |
+| Falcon | granian | 81,079 | 92,566 | 41,910 |
+| Bottle | granian | 91,426 | 79,918 | 28,093 |
+| Starlette | uvicorn | 86,387 | 72,808 | 33,464 |
+| aiohttp | gunicorn + uvloop | 80,594 | 71,413 | 33,250 |
+| Sanic | built in | 73,920 | 68,896 | 30,910 |
+| Litestar | uvicorn | 46,864 | 46,870 | 25,174 |
+| Robyn | built in (Rust) | 45,428 | 46,234 | 24,153 |
+| Django | granian | 28,235 | 25,492 | 5,229 |
+| FastAPI | uvicorn | 24,076 | 23,193 | 17,335 |
+| Flask | granian | 17,478 | 16,746 | 12,588 |
+| Tornado | built in | 15,315 | 14,656 | 11,591 |
 
-These are inline handlers, the fast path. Handlers marked `@threaded` (the ones that wait on a database) measured 38,835 / 43,428 / 30,318.
+These are inline handlers, the fast path. Handlers marked `@threaded` (the ones that wait on a database) measured 58,940 / 55,100 / 42,051. With `orjson` installed, JSON rises to 199,259 with the Rust core and 124,077 without.
 
 Each framework is shown on the server where it did best; the full table, the method and the caveats are in [docs/benchmarks.md](docs/benchmarks.md). Reproduce with `python bench/python/run.py`.
 
@@ -168,6 +170,7 @@ app.use(mw.session(os.environ["SECRET_KEY"], secure=True))
 
 ```bash
 pip install git+https://github.com/alecbush/fastsync
+pip install "git+https://github.com/alecbush/fastsync#subdirectory=core"   # optional Rust core; needs Rust
 hayabusa new mysite
 cd mysite
 hayabusa dev            # restarts on change; http://localhost:3000
@@ -197,6 +200,7 @@ mysite/
 | [Views](docs/views.md) | components rendered on the server and run in the browser |
 | [Testing](docs/testing.md) | in-process requests |
 | [Deployment](docs/deployment.md) | configuration, Docker, systemd, proxies, platforms |
+| [The Rust core](docs/rust-core.md) | the optional extension that makes the server faster |
 | [Benchmarks](docs/benchmarks.md) | results and method |
 | [Coming from Django](docs/from-django.md) | how the pieces map |
 
@@ -220,6 +224,7 @@ python examples/ssr/demo_server.py    # server-rendered components that hydrate 
 
 ```
 hayabusa/     the framework: server.py, orm.py, pg.py, templates.py, middleware.py, view.py, cli.py
+core/         the optional Rust core (hayabusa-core)
 docs/         documentation
 examples/     runnable apps
 tests/        test suites, the HTTP parser fuzzer and the soak test

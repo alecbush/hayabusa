@@ -72,6 +72,13 @@ except ImportError:
     def _dumps(o):
         return _enc(o).encode()
 
+try:  # optional Rust fast path (pip install hayabusa-core); HAYABUSA_CORE=0 turns it off
+    if os.environ.get("HAYABUSA_CORE") == "0":
+        raise ImportError
+    from hayabusa_core import Fast as _Fast
+except ImportError:
+    _Fast = None
+
 log = logging.getLogger("hayabusa")
 if not log.handlers:
     _h = logging.StreamHandler(sys.stderr)
@@ -666,6 +673,23 @@ class Hayabusa:
             _prefix(status, ctype), len(rbody), extra, b"\r\nConnection: close" if close else b"", _date_hdr())
         return (data if method == b"HEAD" else data + rbody), None, False, close
 
+    def _fast(self, method, target, head, body):
+        """what hayabusa_core.Fast calls with one plain keep-alive HTTP/1.1 request it has read and parsed.
+        -> the response bytes for it to send; None before anything ran, so _process handles the request;
+        or (bytes, body iterator, chunked?, close?) for the loop to finish (a stream, or closing)."""
+        try:
+            route = self._dispatch(method, target)
+            if route[0] in self._pooled:
+                return None
+            status, rbody, ctype, extra = self._run(route, method, head, body)
+            if self.access_log:
+                self._logbuf.append(b"%s %s %d %d\n" % (method, target, status, len(rbody) if type(rbody) is bytes else 0))
+            res = self._respond(method, b"HTTP/1.1", self._stop_flag[0], status, rbody, ctype, extra)
+            return res[0] if res[1] is None and not res[3] else res
+        except Exception:  # e.g. a handler returned a malformed response: lose this connection, not the worker
+            log.exception("request processing failed")
+            return _error(500), None, False, True
+
     # -- HTTP/1.1 parsing ----------------------------------------------------
     max_body = 10 * 1024 * 1024
     max_header = 16 * 1024
@@ -948,6 +972,7 @@ class Hayabusa:
             pool.submit(pull, st)
         conns = set()
         process = self._process
+        fast = _Fast(self._fast, self.max_header, self.max_headers, self.max_body) if _Fast is not None else None
         stopping = False
         deadline = 0.0
         next_sweep = time.monotonic() + 1
@@ -1070,7 +1095,7 @@ class Hayabusa:
                         except OSError:
                             pass
                         st = _Conn()
-                        st.s, st.last = s, now
+                        st.s, st.fd, st.last = s, s.fileno(), now
                         conns.add(st)
                         sel.register(s, R, st)
                     continue
@@ -1109,12 +1134,21 @@ class Hayabusa:
                             drop(st)
                         continue
                 else:
-                    try:
-                        data = s.recv(65536)
+                    try:  # an idle plain-HTTP connection may take the fast path, which reads for itself
+                        data = (fast(st.fd) if fast is not None and not st.buf and st.ws is None and not st.linger
+                                else s.recv(65536))
                     except (BlockingIOError, InterruptedError):
                         continue
                     except OSError:
                         drop(st)
+                        continue
+                    if data is None:  # the fast path answered the request
+                        st.last = now
+                        continue
+                    if type(data) is tuple:  # the fast path ran the handler; the response is ours to send
+                        st.pend, st.stream, st.chunked, st.close = data
+                        st.last = now
+                        sel.modify(s, W, st)
                         continue
                     if not data:
                         drop(st)
@@ -1615,11 +1649,12 @@ class _Hub:
 
 
 class _Conn:
-    __slots__ = ("s", "buf", "pend", "close", "last", "t0", "cont", "stream", "chunked", "pulling", "dead",
+    __slots__ = ("s", "fd", "buf", "pend", "close", "last", "t0", "cont", "stream", "chunked", "pulling", "dead",
                  "need", "parts", "size", "linger", "ws", "ws_accept")
 
     def __init__(self):
         self.s = None
+        self.fd = -1
         self.buf = b""
         self.pend = b""
         self.close = False

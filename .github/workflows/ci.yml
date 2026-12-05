@@ -36,3 +36,13 @@ jobs:
       - name: HTTP parser fuzz against h11 (30 s)
         if: runner.os == 'Linux'
         run: pip install h11 && python tests/fuzz_parser.py 30
+      - name: Build the Rust core, then repeat the server tests and the fuzz with it
+        if: runner.os == 'Linux'
+        run: |
+          pip install ./core
+          python -c "import hayabusa.server as s; assert s._Fast is not None"
+          (cd core && cargo test --release)
+          python tests/test_app.py
+          python tests/test_server.py
+          python tests/test_ws.py
+          python tests/fuzz_parser.py 30

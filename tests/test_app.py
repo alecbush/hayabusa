@@ -279,6 +279,10 @@ def tstream(c):
             yield part
     return c.stream(gen())
 
+app.get("/big", lambda c: c.body(b"x" * (8 << 20)))
+app.post("/iecho", lambda c: c.body(c.req.body))
+app.get("/istream", lambda c: c.stream(iter(("a", "b"))))
+
 @app.get("/malformed")
 def malformed(c):
     return (200, b"two-tuple")
@@ -366,6 +370,30 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(len(bodies), 5, got)
         self.assertEqual((bodies[0], bodies[1], bodies[2], bodies[4]), (b"slow", b"pong", b"abc", b"pong"))
         self.assertIn(b"1\r\na\r\n1\r\nb\r\n1\r\nc\r\n0\r\n\r\n", got)
+
+    def test_inline_big_response_post_and_stream_on_one_connection(self):
+        # inline routes: with hayabusa_core installed these requests take the Rust fast path
+        s = socket.create_connection(("127.0.0.1", self.port))
+        s.settimeout(10)
+
+        def read(until):
+            got = b""
+            while not until(got):
+                d = s.recv(1 << 20)
+                self.assertTrue(d, got[-200:])
+                got += d
+            return got
+        s.sendall(b"GET /big HTTP/1.1\r\nHost: x\r\n\r\n")
+        time.sleep(0.3)  # the server fills the socket buffer and has to finish the send later
+        got = read(lambda g: len(g) >= (8 << 20) + g.find(b"\r\n\r\n") + 4 > 3)
+        self.assertEqual(got.split(b"\r\n\r\n", 1)[1], b"x" * (8 << 20))
+        s.sendall(b"POST /iecho HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nabc")
+        self.assertTrue(read(lambda g: g.endswith(b"\r\n\r\nabc")).startswith(b"HTTP/1.1 200 OK"))
+        s.sendall(b"GET /istream HTTP/1.1\r\nHost: x\r\n\r\n")
+        self.assertIn(b"\r\n\r\n1\r\na\r\n1\r\nb\r\n0\r\n\r\n", read(lambda g: g.endswith(b"0\r\n\r\n")))
+        s.sendall(b"GET /ping HTTP/1.1\r\nHost: x\r\n\r\n")
+        self.assertTrue(read(lambda g: g.endswith(b"pong")).startswith(b"HTTP/1.1 200 OK"))
+        s.close()
 
     def test_malformed_response_costs_one_connection_not_the_worker(self):
         before, deadline = set(), time.time() + 20

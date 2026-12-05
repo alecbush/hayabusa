@@ -9,7 +9,8 @@ requests/second. Before measuring, each response body is checked, so a server th
 
 PY is the interpreter that has the other frameworks installed (default: this one). The plain "hayabusa"
 rows run under HAYABUSA_PY (default: this one), which should have no orjson, to show the no-dependency
-numbers; the "hayabusa + orjson" row uses PY.
+numbers; the "+ orjson" rows use PY. The "+ Rust core" rows need hayabusa-core (pip install ./core) in
+that interpreter; the other hayabusa rows switch it off.
 """
 import json
 import os
@@ -34,9 +35,11 @@ GRANIAN = [os.path.join(BIN, "granian"), "--workers", "2", "--host", "127.0.0.1"
 
 # (framework, server, command, extra environment)
 SERVERS = [
-    ("hayabusa", "built in", [HPY, "run_hayabusa.py"], {}),
-    ("hayabusa, @threaded handlers", "built in", [HPY, "run_hayabusa.py"], {"THREADED": "1"}),
-    ("hayabusa + orjson", "built in", [PY, "run_hayabusa.py"], {}),
+    ("hayabusa", "built in", [HPY, "run_hayabusa.py"], {"HAYABUSA_CORE": "0"}),
+    ("hayabusa + Rust core", "built in", [HPY, "run_hayabusa.py"], {}),
+    ("hayabusa, @threaded handlers", "built in", [HPY, "run_hayabusa.py"], {"THREADED": "1", "HAYABUSA_CORE": "0"}),
+    ("hayabusa + orjson", "built in", [PY, "run_hayabusa.py"], {"HAYABUSA_CORE": "0"}),
+    ("hayabusa + Rust core + orjson", "built in", [PY, "run_hayabusa.py"], {}),
     ("django", "gunicorn gthread", GUNICORN + ["-k", "gthread", "--threads", "8", "wsgi_django:app"], {}),
     ("django", "granian", GRANIAN + ["--interface", "wsgi", "wsgi_django:app"], {}),
     ("flask", "gunicorn gthread", GUNICORN + ["-k", "gthread", "--threads", "8", "wsgi_flask:app"], {}),
@@ -79,6 +82,9 @@ def wrk(path, seconds):
 
 def measure(name, server, cmd, env):
     row = {"framework": name, "server": server}
+    if "Rust core" in name and subprocess.run([cmd[0], "-c", "import hayabusa_core"], capture_output=True).returncode:
+        row["error"] = "hayabusa_core is not installed"
+        return row
     proc = subprocess.Popen(["taskset", "-c", "0,1"] + cmd, cwd=HERE, env=dict(os.environ, **env),
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     try:

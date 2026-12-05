@@ -1,0 +1,17 @@
+[package]
+name = "hayabusa_core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Optional Rust fast path for the Hayabusa web framework"
+
+[lib]
+name = "hayabusa_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.30", features = ["extension-module"] }
+
+[profile.release]
+lto = true
+codegen-units = 1

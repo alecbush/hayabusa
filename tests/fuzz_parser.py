@@ -7,9 +7,12 @@ Oracles, per generated input:
   3. Differential vs h11 (strict reference parser): when both accept a request, the request
      boundaries, method, target and body must match exactly. Any mismatch is a smuggling risk.
      Inputs we accept but h11 rejects are counted by h11's reason and must be benign.
+  4. With hayabusa_core installed: the same bytes through the Rust fast path and a real socket give
+     the same response, requests and close decision as the Python parser alone.
 """
 import random
 import re
+import socket
 import sys
 import time
 from collections import Counter
@@ -88,6 +91,29 @@ def ours(data, pieces):
     return b"".join(out), app.seen, closed
 
 
+def via_core(data):
+    """oracle 4: one read by hayabusa_core.Fast; whatever it hands back goes on through _process"""
+    app = Probe()
+    app._logbuf = []
+    a, b = socket.socketpair()
+    try:
+        a.sendall(data)
+        b.setblocking(False)
+        r = server._Fast(app._fast, app.max_header, app.max_headers, app.max_body)(b.fileno())
+        if r is None:  # answered by the fast path
+            a.setblocking(False)
+            return a.recv(1 << 16), app.seen, False, True
+        if type(r) is tuple:
+            return r[0], app.seen, r[3], True
+        st = _Conn()
+        st.buf = r
+        out, closed = app._process(st)
+        return out, app.seen, closed, False
+    finally:
+        a.close()
+        b.close()
+
+
 RESP = re.compile(rb"HTTP/1\.1 (\d{3}) [^\r\n]*\r\n((?:[^\r\n]+\r\n)*)\r\n")
 
 
@@ -163,13 +189,18 @@ def run(seconds=60, seed=1):
         n += 1
         data = mutate(rng, rng.choice(SEEDS)) if rng.random() < 0.95 else bytes(rng.randrange(256) for _ in range(rng.randint(0, 200)))
         try:
-            raw1, seen1, _ = ours(data, whole)
+            raw1, seen1, _closed1 = ours(data, whole)
             check_responses(raw1)
             raw2, seen2, _ = ours(data, frag)
             strip = lambda r: re.sub(rb"HTTP/1\.1 100 Continue\r\n\r\n", b"", r)
             d1 = re.sub(rb"Date: [^\r]+", b"", strip(raw1))
             d2 = re.sub(rb"Date: [^\r]+", b"", strip(raw2))
             assert d1 == d2 and seen1 == seen2, "fragmented feed differs"
+            if server._Fast is not None and 0 < len(data) < 60000:
+                raw3, seen3, closed3, took = via_core(data)
+                assert (re.sub(rb"Date: [^\r]+", b"", raw3), seen3, closed3) == (re.sub(rb"Date: [^\r]+", b"", raw1), seen1, _closed1), \
+                    "Rust fast path differs: %r" % raw3
+                stats["answered by the Rust fast path"] += took
         except Exception as e:
             print("FAIL (%s) on input %r" % (e, data))
             return 1
@@ -189,6 +220,8 @@ def run(seconds=60, seed=1):
         stats["requests seen"] += len(seen1)
         stats["inputs"] += 1
     print("%d inputs, %d requests parsed, 0 crashes, 0 framing mismatches vs h11" % (stats["inputs"], stats["requests seen"]))
+    if server._Fast is not None:
+        print("Rust fast path: answered %d inputs itself, 0 differences from the Python parser" % stats["answered by the Rust fast path"])
     if benign:
         print("accepted by us, rejected by h11 (review these):")
         for k, v in benign.most_common():
