@@ -1,12 +1,11 @@
-"""fastframe2 + orm example: authors and books with relations, filtering and pagination.
-    DATABASE_URL=sqlite:///app.db python example_orm.py
-    DATABASE_URL=postgresql://user:pass@localhost/app python example_orm.py
+"""REST API on the ORM: authors and books with relations, filtering and pagination.
+    DATABASE_URL=sqlite:///app.db python examples/api/app.py
+    DATABASE_URL=postgresql://user:pass@localhost/app python examples/api/app.py
     (mysql://..., mssql://..., oracle://... work too with their drivers installed)
 """
 import os
 
-import orm
-from fastframe2 import Hono, HTTPException
+from hayabusa import Hayabusa, HTTPException, orm
 
 orm.connect(os.environ.get("DATABASE_URL", "sqlite:///app.db"))
 
@@ -25,7 +24,7 @@ class Book(orm.Model):
     published = orm.Date(null=True)
 
 
-app = Hono()
+app = Hayabusa(threaded=True)   # every handler queries the database: run them on the thread pool
 
 
 @app.onError

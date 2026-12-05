@@ -1,9 +1,9 @@
-"""fastview: Next.js-style SSR + SPA components in pure Python.
+"""hayabusa.view: Next.js-style SSR + SPA components in pure Python.
 
 One file, standard library only (json, re, sys), no threads, sockets or C extensions, so the same
 module runs on the server (CPython) and in the browser (Pyodide / WebAssembly).
 
-    from fastview import App, el, Link, use_state
+    from hayabusa.view import App, el, Link, use_state
 
     ui = App()
 
@@ -13,7 +13,7 @@ module runs on the server (CPython) and in the browser (Pyodide / WebAssembly).
         return el.div(el.h1(data["name"]), el.button(f"clicked {n}", on_click=lambda e: set_n(n + 1)),
                       Link("home", href="/"))
 
-Server (fastframe2):   fastview.mount(hono_app, ui, "my_ui_module")   + ui.loader("/users/:id")(fn)
+Server:   view.mount(app, ui, "my_ui_module")   + ui.loader("/users/:id")(fn)
   - every page is server-rendered (SSR), with the loader's data embedded as JSON
   - revalidate=N on a page caches its HTML/data per worker for N seconds (ISR)
 Browser: the page boots Pyodide, hydrates the server HTML, and from then on <Link> navigation is
@@ -189,7 +189,7 @@ def flush():
             del _post[:]
             for f in post:
                 f()
-        raise RuntimeError("fastview: updates keep triggering updates (100 rounds)")
+        raise RuntimeError("hayabusa.view: updates keep triggering updates (100 rounds)")
     finally:
         _flushing = False
 
@@ -1031,11 +1031,13 @@ def _done(value):
     return f
 
 
-# ---- server: fastframe2 integration --------------------------------------------------------------
+# ---- server: hayabusa integration --------------------------------------------------------------
 PYODIDE = "https://cdn.jsdelivr.net/pyodide/v0.27.2/full/pyodide.js"
 _BOOT = """<script src="%s"></script><script>(async()=>{const py=await loadPyodide();
-for(const m of %s){py.FS.writeFile(m+".py",await (await fetch("/_fv/src/"+m+".py")).text())}
-await py.runPythonAsync("import fastview,%s as m;fastview.boot(m.%s)")})()</script>"""
+for(const m of %s){const p=m.split(".");for(let i=1;i<p.length;i++){const d=p.slice(0,i).join("/");
+try{py.FS.mkdir(d)}catch(e){}py.FS.writeFile(d+"/__init__.py","")}
+py.FS.writeFile(p.join("/")+".py",await (await fetch("/_fv/src/"+m+".py")).text())}
+await py.runPythonAsync("import hayabusa.view as v,%s as m;v.boot(m.%s)")})()</script>"""
 
 
 def _embed(obj):
@@ -1070,19 +1072,19 @@ def render_page(ui, path, query=None):
 
 
 def mount(app, ui, module, attr="ui", client=True, pyodide=PYODIDE, extra_modules=()):
-    """register every page of `ui` on a fastframe2 Hono app, plus:
+    """register every page of `ui` on a hayabusa Hayabusa app, plus:
       GET /_fv/data?p=/path  -> {"path", "title", "data"} for client navigation
-      GET /_fv/src/<m>.py    -> fastview + the shared UI module (only those) for Pyodide
+      GET /_fv/src/<m>.py    -> hayabusa.view + the shared UI module (only those) for Pyodide
     module: import name of the file that defines `ui` (it must import nothing server-only)."""
     import importlib
     import time
     from urllib.parse import parse_qsl
     srcs = {}
-    for m in ("fastview", module, *extra_modules):
+    for m in (__name__, module, *extra_modules):
         f = importlib.import_module(m).__file__
         with open(f, "rb") as fh:
             srcs[m] = fh.read()
-    boot_js = _BOOT % (pyodide, json.dumps(["fastview", module, *extra_modules]), module, attr) if client else ""
+    boot_js = _BOOT % (pyodide, json.dumps([__name__, module, *extra_modules]), module, attr) if client else ""
     head = ui.head
     cache = {}  # ISR: key -> (expires, bytes); per worker process
 

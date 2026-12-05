@@ -1,0 +1,456 @@
+"""Framework features above the HTTP core: templates, static files, cookies, middleware, @threaded
+handlers, the worker watchdog, fork-safe database connections, the project scaffold.
+Runs on Linux, macOS and Windows:   python tests/test_app.py"""
+import http.client
+import os
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+from hayabusa import Hayabusa, HTTPException, cli, orm, threaded
+from hayabusa import middleware as mw
+from hayabusa.templates import TemplateError, Templates, template
+
+WIN = os.name == "nt"
+
+
+def write(root, rel, text):
+    path = os.path.join(root, rel)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+    return path
+
+
+class TemplateTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        write(self.dir, "base.html", "<title>{% block title %}Site{% endblock %}</title>"
+                                     "<main>{% block main %}<p>{% block inner %}in{% endblock %}</p>{% endblock %}</main>")
+        write(self.dir, "nav.html", "<nav>{{ user }}</nav>")
+        write(self.dir, "page.html", '{% extends "base.html" %}{% block title %}{{ title }}{% endblock %}'
+                                     '{% block inner %}{% include "nav.html" %}{% for x in xs %}{{ x }},{% end %}{% endblock %}')
+        write(self.dir, "sub.html", '{% extends "page.html" %}{% block main %}replaced{% endblock %}')
+        self.t = Templates(self.dir)
+
+    def test_escaping_and_raw(self):
+        r = template("{{ a }}|{{! a }}|{{ n }}|{% if n > 1 %}big{% else %}small{% end %}")
+        self.assertEqual(r(a="<b>&\"'", n=2), "&lt;b&gt;&amp;&quot;&#x27;|<b>&\"'|2|big")
+
+    def test_inheritance_blocks_and_include(self):
+        self.assertEqual(self.t.render("base.html"), "<title>Site</title><main><p>in</p></main>")
+        self.assertEqual(self.t.render("page.html", title="T<", user="ann", xs=[1, 2]),
+                         "<title>T&lt;</title><main><p><nav>ann</nav>1,2,</p></main>")
+        self.assertEqual(self.t.render("sub.html", title="T"), "<title>T</title><main>replaced</main>")
+
+    def test_name_is_a_usable_variable(self):
+        write(self.dir, "n.html", "{{ name }}")
+        self.assertEqual(self.t.render("n.html", name="x"), "x")
+
+    def test_errors(self):
+        for src in ("{% if x %}", "{% end %}", "{% else %}", "{{ 1 + }}"):
+            with self.assertRaises(TemplateError, msg=src):
+                template(src)
+        write(self.dir, "loop.html", '{% include "loop.html" %}')
+        write(self.dir, "open.html", "{% block a %}")
+        write(self.dir, "esc.html", '{% include "../secret" %}')
+        for name in ("missing.html", "loop.html", "open.html", "esc.html", "../x"):
+            with self.assertRaises(TemplateError, msg=name):
+                self.t.render(name)
+
+    def test_reload_follows_parents(self):
+        t = Templates(self.dir, reload=True)
+        self.assertIn("<title>Site</title>", self.t.render("base.html"))
+        self.assertIn("<title>Site</title>", t.render("base.html"))
+        self.assertIn("<main>replaced</main>", t.render("sub.html", title="T"))
+        path = write(self.dir, "base.html", "<h1>{% block title %}{% endblock %}</h1>{% block main %}{% endblock %}")
+        os.utime(path, ns=(time.time_ns() + 10 ** 9,) * 2)
+        self.assertEqual(t.render("sub.html", title="T"), "<h1>T</h1>replaced")
+        self.assertIn("<title>Site</title>", self.t.render("base.html"))  # reload off: compiled once
+
+
+class AppTests(unittest.TestCase):
+    """in-process, through app.request()"""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        write(self.dir, "templates/hello.html", "<p>{{ name }} {{ status }}</p>")
+        write(self.dir, "static/app.css", "body{}")
+        write(self.dir, "static/sub/a.txt", "A")
+        write(self.dir, "static/.env", "SECRET")
+        write(self.dir, "static/big.bin", "x" * (5 << 20))
+        write(self.dir, "secret.txt", "TOP")
+        self.app = Hayabusa(root=self.dir)
+        self.app.static("/static", "static")
+
+    def test_render(self):
+        @self.app.get("/hello")
+        def hello(c):
+            c.status(201)
+            return c.render("hello.html", name="<x>", status="ok")
+        st, h, b = self.app.request("/hello")
+        self.assertEqual((st, h["content-type"], b), (201, "text/html; charset=UTF-8", b"<p>&lt;x&gt; ok</p>"))
+
+    def test_root_defaults_to_the_calling_file(self):
+        self.assertEqual(Hayabusa().root, os.path.dirname(os.path.abspath(__file__)))
+
+    def test_static(self):
+        st, h, b = self.app.request("/static/app.css")
+        self.assertEqual((st, b, h["content-type"]), (200, b"body{}", "text/css; charset=UTF-8"))
+        self.assertEqual(h["x-content-type-options"], "nosniff")
+        self.assertIn("max-age=3600", h["cache-control"])
+        st, _, b = self.app.request("/static/app.css", headers={"If-None-Match": h["etag"]})
+        self.assertEqual((st, b), (304, b""))
+        st, h2, b = self.app.request("/static/app.css", method="HEAD")
+        self.assertEqual((st, h2["content-length"], b), (200, "6", b""))
+        self.assertEqual(self.app.request("/static/sub/a.txt")[2], b"A")
+        st, h, b = self.app.request("/static/big.bin")  # above 4 MB: streamed in chunks
+        self.assertEqual((st, h.get("transfer-encoding")), (200, "chunked"))
+        self.assertEqual(b.count(b"x"), 5 << 20)
+        for bad in ("/static/", "/static/nope", "/static/sub", "/static/.env", "/static/../secret.txt",
+                    "/static/%2e%2e/secret.txt", "/static/sub/../../secret.txt", "/static/a%00b",
+                    "/static//etc/passwd", "/static/..%5csecret.txt"):
+            self.assertEqual(self.app.request(bad)[0], 404, bad)
+
+    def test_cookies(self):
+        @self.app.get("/c")
+        def c_(c):
+            c.cookie("a", "1", max_age=60, secure=True)
+            c.cookie("gone", "", max_age=0, http_only=False, same_site=None)
+            return c.json(c.req.cookie())
+        st, h, b = self.app.request("/c", headers={"Cookie": 'x=1; y="two"; bad; z=a=b'})
+        self.assertEqual(b, b'{"x":"1","y":"two","z":"a=b"}')
+        raw = self.app.request("/c")
+        self.assertEqual(raw[0], 200)
+
+        @self.app.get("/bad")
+        def bad(c):
+            c.cookie("a", "x; Path=/evil")
+            return c.text("no")
+        self.assertEqual(self.app.request("/bad")[0], 500)
+
+    def test_secure_headers_cover_errors(self):
+        self.app.use(mw.secure_headers(csp="default-src 'self'"))
+        st, h, _ = self.app.request("/nope")
+        self.assertEqual((st, h["x-frame-options"], h["content-security-policy"]), (404, "DENY", "default-src 'self'"))
+        self.assertIn("max-age", h["strict-transport-security"])
+
+    def test_cors(self):
+        self.app.use("/api/*", mw.cors(origins=["https://a.example"], credentials=True))
+        self.app.get("/api/x", lambda c: c.text("x"))
+        st, h, _ = self.app.request("/api/x", headers={"Origin": "https://a.example"})
+        self.assertEqual((st, h["access-control-allow-origin"], h["access-control-allow-credentials"], h["vary"]),
+                         (200, "https://a.example", "true", "Origin"))
+        st, h, _ = self.app.request("/api/x", headers={"Origin": "https://evil.example"})
+        self.assertEqual((st, "access-control-allow-origin" in h), (200, False))
+        st, h, b = self.app.request("/api/x", method="OPTIONS", headers={
+            "Origin": "https://a.example", "Access-Control-Request-Method": "PUT",
+            "Access-Control-Request-Headers": "x-token"})
+        self.assertEqual((st, b, h["access-control-allow-headers"]), (204, b"", "x-token"))
+        self.assertIn("PUT", h["access-control-allow-methods"])
+        with self.assertRaises(ValueError):
+            mw.cors(credentials=True)
+
+    def test_csrf(self):
+        self.app.use(mw.csrf(origins=["https://admin.example"]))
+        self.app.post("/p", lambda c: c.text("done"))
+        self.app.get("/p", lambda c: c.text("read"))
+        post = lambda **h: self.app.request("/p", method="POST", headers=h)[0]  # noqa: E731
+        self.assertEqual(post(), 200)                                          # curl, server-to-server
+        self.assertEqual(post(**{"Sec-Fetch-Site": "same-origin"}), 200)
+        self.assertEqual(post(**{"Sec-Fetch-Site": "none"}), 200)
+        self.assertEqual(post(**{"Sec-Fetch-Site": "cross-site"}), 403)
+        self.assertEqual(post(**{"Sec-Fetch-Site": "same-site"}), 403)       # a sibling subdomain is not us
+        self.assertEqual(post(Origin="http://test"), 200)                      # app.request() sends Host: test
+        self.assertEqual(post(Origin="https://evil.example"), 403)
+        self.assertEqual(post(Origin="null"), 403)
+        self.assertEqual(post(Origin="https://admin.example", **{"Sec-Fetch-Site": "cross-site"}), 200)
+        self.assertEqual(self.app.request("/p", headers={"Sec-Fetch-Site": "cross-site"})[0], 200)  # GET is safe
+
+    def test_session(self):
+        secret = "s" * 32
+        self.app.use(mw.session(secret))
+
+        @self.app.get("/login")
+        def login(c):
+            c.get("session")["uid"] = 7
+            return c.text("in")
+
+        @self.app.get("/me")
+        def me(c):
+            return c.json(c.get("session"))
+
+        @self.app.get("/logout")
+        def logout(c):
+            c.get("session").clear()
+            return c.text("out")
+        st, h, _ = self.app.request("/login")
+        cookie = h["set-cookie"].split(";")[0]
+        self.assertIn("HttpOnly", h["set-cookie"])
+        st, h, b = self.app.request("/me", headers={"Cookie": cookie})
+        self.assertEqual((b, "set-cookie" in h), (b'{"uid":7}', False))        # unchanged: not re-sent
+        name, _, token = cookie.partition("=")
+        forged = token[:-2] + ("AA" if token[-2:] != "AA" else "BB")
+        self.assertEqual(self.app.request("/me", headers={"Cookie": name + "=" + forged})[2], b"{}")
+        self.assertEqual(self.app.request("/me", headers={"Cookie": name + "=garbage"})[2], b"{}")
+        self.assertIn("Max-Age=0", self.app.request("/logout", headers={"Cookie": cookie})[1]["set-cookie"])
+        self.assertEqual(mw.unsign(secret.encode(), token), {"uid": 7})
+        self.assertIsNone(mw.unsign(b"other" * 8, token))
+        self.assertIsNone(mw.unsign(secret.encode(), token, max_age=-1))        # expired
+        with self.assertRaises(ValueError):
+            mw.session("short")
+
+    def test_threaded_in_process(self):
+        seen = []
+
+        @self.app.use
+        def tag(c, next):
+            seen.append(threading.current_thread().name)
+            return next()
+
+        @self.app.get("/t")
+        @threaded
+        def t(c):
+            return c.json({"q": c.req.query("q")})
+
+        @self.app.get("/ts")
+        @threaded
+        def ts(c):
+            return c.stream(iter(["a", "b"]))
+
+        @self.app.get("/terr")
+        @threaded
+        def terr(c):
+            raise HTTPException(418, "teapot")
+        self.assertEqual(self.app.request("/t?q=1")[::2], (200, b'{"q":"1"}'))
+        self.assertEqual(self.app.request("/ts")[2], b"1\r\na\r\n1\r\nb\r\n0\r\n\r\n")
+        self.assertEqual(self.app.request("/terr")[::2], (418, b"teapot"))
+        self.assertEqual(self.app.request("/t", method="HEAD")[2], b"")
+        every = Hayabusa(threaded=True)
+        every.get("/x", lambda c: c.text("x"))
+        self.assertEqual(every.request("/x")[2], b"x")
+        self.assertEqual(len(every._pooled), 1)
+
+
+SERVER = '''
+import os, sys, time
+from hayabusa import Hayabusa, threaded
+app = Hayabusa()
+app.get("/ping", lambda c: c.text("pong"))
+app.get("/pid", lambda c: c.text(str(os.getpid())))
+
+@app.get("/slow")
+@threaded
+def slow(c):
+    time.sleep(float(c.req.query("t")))
+    return c.text("slow")
+
+@app.post("/echo")
+@threaded
+def echo(c):
+    return c.body(c.req.body)
+
+@app.get("/tstream")
+@threaded
+def tstream(c):
+    def gen():
+        for part in ("a", "b", "c"):
+            time.sleep(0.05)
+            yield part
+    return c.stream(gen())
+
+@app.get("/block")
+def block(c):
+    with open(sys.argv[3], "w") as f:
+        f.write(str(os.getpid()))
+    time.sleep(600)
+
+if __name__ == "__main__":
+    app.listen(port=int(sys.argv[1]), host="127.0.0.1", workers=int(sys.argv[2]), worker_timeout=2, grace=3)
+'''
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class ServerTests(unittest.TestCase):
+    """a real server in a subprocess, started and stopped the way a deployment does it"""
+    env = {}
+    workers = 2
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.port = free_port()
+        self.mark = os.path.join(self.dir, "blocked.pid")
+        script = write(self.dir, "srv.py", SERVER)
+        self.proc = subprocess.Popen([sys.executable, script, str(self.port), str(self.workers), self.mark],
+                                     env=dict(os.environ, **self.env), stderr=subprocess.DEVNULL,
+                                     creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if WIN else 0)
+        for _ in range(100):
+            try:
+                if self.get("/ping")[1] == b"pong":
+                    return
+            except OSError:
+                time.sleep(0.1)
+        self.fail("server did not start")
+
+    def tearDown(self):
+        if self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait()
+
+    def get(self, path, timeout=5):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
+        try:
+            c.request("GET", path)
+            r = c.getresponse()
+            return r.status, r.read()
+        finally:
+            c.close()
+
+    def test_threaded_handlers_do_not_block_the_worker(self):
+        results, t0 = [], time.time()
+        ts = [threading.Thread(target=lambda: results.append(self.get("/slow?t=1"))) for _ in range(8)]
+        for t in ts:
+            t.start()
+        time.sleep(0.3)
+        t1 = time.time()
+        self.assertEqual(self.get("/ping"), (200, b"pong"))          # inline routes stay instant meanwhile
+        self.assertLess(time.time() - t1, 0.5)
+        for t in ts:
+            t.join()
+        self.assertEqual(results, [(200, b"slow")] * 8)
+        self.assertLess(time.time() - t0, 3)                         # 8 x 1 s of sleep, overlapped
+
+    def test_threaded_pipelining_keeps_order(self):
+        s = socket.create_connection(("127.0.0.1", self.port))
+        s.settimeout(5)
+        s.sendall(b"GET /slow?t=0.3 HTTP/1.1\r\nHost: x\r\n\r\nGET /ping HTTP/1.1\r\nHost: x\r\n\r\n"
+                  b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nabc"
+                  b"GET /tstream HTTP/1.1\r\nHost: x\r\n\r\nGET /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        got = b""
+        while True:
+            d = s.recv(65536)
+            if not d:
+                break
+            got += d
+        s.close()
+        bodies = [part.rsplit(b"\r\n\r\n", 1)[-1] for part in got.split(b"HTTP/1.1 200 OK")[1:]]
+        self.assertEqual(len(bodies), 5, got)
+        self.assertEqual((bodies[0], bodies[1], bodies[2], bodies[4]), (b"slow", b"pong", b"abc", b"pong"))
+        self.assertIn(b"1\r\na\r\n1\r\nb\r\n1\r\nc\r\n0\r\n\r\n", got)
+
+    def test_client_leaves_while_its_handler_runs(self):
+        for _ in range(20):
+            s = socket.create_connection(("127.0.0.1", self.port))
+            s.sendall(b"GET /slow?t=0.2 HTTP/1.1\r\nHost: x\r\n\r\n")
+            s.close()
+        time.sleep(0.5)
+        self.assertEqual(self.get("/ping"), (200, b"pong"))
+
+    def test_watchdog_replaces_a_hung_worker(self):
+        try:
+            self.get("/block", timeout=1)
+        except OSError:
+            pass
+        stuck = int(open(self.mark).read())
+        deadline = time.time() + (45 if self.env else 10)  # spawned workers re-import the app: slower restart
+        while time.time() < deadline:  # the watchdog kills it within worker_timeout (2 s) + a sweep
+            time.sleep(0.5)
+            try:
+                pids = {int(self.get("/pid", timeout=1)[1]) for _ in range(20)}
+            except OSError:
+                continue  # that connection landed on the stuck worker
+            if stuck not in pids and len(pids) == self.workers:
+                return
+        self.fail("worker %d was not replaced" % stuck)
+
+    def test_graceful_stop(self):
+        results = []
+        t = threading.Thread(target=lambda: results.append(self.get("/slow?t=1")))
+        t.start()
+        time.sleep(0.3)
+        self.proc.send_signal(signal.CTRL_BREAK_EVENT if WIN else signal.SIGTERM)
+        t.join()
+        self.assertEqual(results, [(200, b"slow")])                  # the in-flight request finished
+        self.assertEqual(self.proc.wait(10), 0)
+        with self.assertRaises(OSError):
+            self.get("/ping", timeout=1)
+
+    def test_workers_exit_when_the_master_dies(self):
+        self.proc.kill()
+        self.proc.wait()
+        deadline = time.time() + 8
+        while time.time() < deadline:
+            time.sleep(0.5)
+            try:
+                self.get("/ping", timeout=1)
+            except OSError:
+                return
+        self.fail("orphaned workers still serve the port")
+
+
+@unittest.skipIf(WIN, "Windows always runs this way")
+class SpawnSelectServerTests(ServerTests):
+    """the Windows code path (spawned workers sharing one socket, select()), exercised on POSIX"""
+    env = {"HAYABUSA_SPAWN": "1", "HAYABUSA_SELECTOR": "select"}
+
+
+class DatabaseForkTests(unittest.TestCase):
+    @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
+    def test_child_does_not_reuse_the_parents_connection(self):
+        path = os.path.join(tempfile.mkdtemp(), "t.db")
+        db = orm.Database("sqlite:///" + path)
+        db.execute("create table t (x integer)")
+        mine = db._conn()
+        r, w = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            ok = db._conn() is not mine and db._inherited is mine
+            db.execute("insert into t values (1)")
+            os.write(w, b"1" if ok else b"0")
+            os._exit(0)
+        os.waitpid(pid, 0)
+        self.assertEqual(os.read(r, 1), b"1")
+        self.assertIs(db._conn(), mine)
+        self.assertEqual(db.execute("select count(*) from t").rows, [[1]])
+
+    def test_fail_fast_while_the_database_is_down(self):
+        db = orm.Database("postgresql://u@127.0.0.1:1/x")  # nothing listens on port 1
+        with self.assertRaises(OSError):
+            db.execute("select 1")
+        t0 = time.time()
+        with self.assertRaises(orm.DatabaseError):
+            db.execute("select 1")
+        self.assertLess(time.time() - t0, 0.05)
+
+
+class ScaffoldTests(unittest.TestCase):
+    def test_new_project_runs(self):
+        root = os.path.join(tempfile.mkdtemp(), "mysite")
+        cli.new(root)
+        code = ("import app, models; from hayabusa import orm; orm.migrate(models.MODELS)\n"
+                "st, h, b = app.app.request('/notes', method='POST', body='text=hi+%3Cb%3E',"
+                " headers={'Content-Type': 'application/x-www-form-urlencoded'})\n"
+                "assert (st, h['location']) == (303, '/'), st\n"
+                "st, h, b = app.app.request('/')\n"
+                "assert st == 200 and b'<li>hi &lt;b&gt;</li>' in b and b'<title>mysite</title>' in b, b\n"
+                "assert app.app.request('/static/style.css')[0] == 200\n"
+                "assert app.app.request('/healthz')[2] == b'ok'\n"
+                "assert 'x-frame-options' in app.app.request('/')[1]\n")
+        out = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        with self.assertRaises(SystemExit):
+            cli.new(root)  # never overwrites
+
+
+if __name__ == "__main__":
+    unittest.main()

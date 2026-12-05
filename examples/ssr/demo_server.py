@@ -1,12 +1,12 @@
-"""fastview demo server: python3 demo_server.py, then open http://localhost:3000/"""
+"""hayabusa.view demo (SSR + SPA): python examples/ssr/demo_server.py, then open http://localhost:3000/"""
 import os
 
-import fastview
+from hayabusa import Hayabusa, view
+
 from demo_ui import ui
-from fastframe2 import Hono
 
 ROWS = [{"id": i, "name": f"item{i}", "price": i} for i in range(1, 21)]
-app = Hono()
+app = Hayabusa()
 
 
 @ui.loader("/items")
@@ -23,7 +23,7 @@ def item(params, query):
     return next(r for r in ROWS if r["id"] == i) if 1 <= i <= len(ROWS) else {"name": "missing", "price": 0}
 
 
-fastview.mount(app, ui, "demo_ui", client=os.environ.get("CLIENT", "1") == "1")
+view.mount(app, ui, "demo_ui", client=os.environ.get("CLIENT", "1") == "1")
 app.get("/text", lambda c: c.text("Hello, World!"))
 
 if __name__ == "__main__":

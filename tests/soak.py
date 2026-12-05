@@ -1,4 +1,4 @@
-"""Soak test: mixed traffic against bench_ff2's app (+ a streaming route), sampling worker health.
+"""Soak test: mixed traffic against app_hayabusa's app (+ a streaming route), sampling worker health.
     python3 soak.py [seconds]          (needs Postgres on :5433)
 
 Traffic: keep-alive JSON, authed Postgres reads and writes, connection-per-request, fuzzed malformed
@@ -14,12 +14,15 @@ import sys
 import threading
 import time
 
-import fuzz_parser
-import real
+HERE = os.path.dirname(os.path.abspath(__file__))
+BENCH = os.path.join(HERE, "..", "bench")
+sys.path.insert(0, BENCH)
+
+import fuzz_parser  # noqa: E402
+import real  # noqa: E402
 
 PORT = 8040
 DUR = float(sys.argv[1]) if len(sys.argv) > 1 else 480
-HERE = os.path.dirname(os.path.abspath(__file__))
 stop = threading.Event()
 counts = {"malformed_sent": 0, "malformed_bad_reply": 0, "sse_ok": 0, "sse_bad": 0, "slowloris_408": 0,
           "probe_ok": 0, "probe_fail": 0}
@@ -33,8 +36,8 @@ def bump(k, n=1):
 
 APP = '''
 import sys, time; sys.path.insert(0, %r)
-from bench_ff2 import app
-import logging; logging.getLogger("fastframe2").setLevel(logging.WARNING)
+from app_hayabusa import app
+import logging; logging.getLogger("hayabusa").setLevel(logging.WARNING)
 def sse(c):
     def gen():
         for i in range(20):
@@ -44,7 +47,7 @@ def sse(c):
 app.get("/sse", sse)
 if __name__ == "__main__":
     app.listen(port=%d, workers=2, request_timeout=5, idle_timeout=10)
-''' % (HERE, PORT)
+''' % (BENCH, PORT)
 
 
 def workers(master):
@@ -145,19 +148,19 @@ def probe():
 
 def main():
     open("/tmp/soak_app.py", "w").write(APP)
-    srv = subprocess.Popen([sys.executable, "/tmp/soak_app.py"], cwd=HERE, start_new_session=True)
+    srv = subprocess.Popen([sys.executable, "/tmp/soak_app.py"], cwd=BENCH, start_new_session=True)
     time.sleep(3)
     env = dict(os.environ, HDR="Authorization: Bearer " + real.make_token())
     secs = str(int(DUR))
     loads = [
-        subprocess.Popen([sys.executable, "load.py", str(PORT), "32", secs, "1"], cwd=HERE,
+        subprocess.Popen([sys.executable, "load.py", str(PORT), "32", secs, "1"], cwd=BENCH,
                          env=dict(env, P="/json"), stdout=subprocess.PIPE),
-        subprocess.Popen([sys.executable, "load.py", str(PORT), "16", secs, "1"], cwd=HERE,
+        subprocess.Popen([sys.executable, "load.py", str(PORT), "16", secs, "1"], cwd=BENCH,
                          env=dict(env, P="/api/items?limit=20"), stdout=subprocess.PIPE),
-        subprocess.Popen([sys.executable, "load.py", str(PORT), "8", secs, "1"], cwd=HERE,
+        subprocess.Popen([sys.executable, "load.py", str(PORT), "8", secs, "1"], cwd=BENCH,
                          env=dict(env, METHOD="POST", P="/api/items", BODY='{"name":"soak","price":1}'),
                          stdout=subprocess.PIPE),
-        subprocess.Popen([sys.executable, "load.py", str(PORT), "8", secs, "1"], cwd=HERE,
+        subprocess.Popen([sys.executable, "load.py", str(PORT), "8", secs, "1"], cwd=BENCH,
                          env=dict(env, P="/text", NOKA="1"), stdout=subprocess.PIPE),
     ]
     threads = [threading.Thread(target=f, daemon=True) for f in (malformed, slowloris, sse, sse, probe)]

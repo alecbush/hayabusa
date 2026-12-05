@@ -1,17 +1,17 @@
-"""fastframe2 test suite: python3 test_ff2.py   (Postgres tests need the local server on :5433)"""
+"""Server and framework tests: python3 tests/test_server.py   (Postgres tests need the local server on :5433)"""
 import os
 import signal
 import socket
 import time
 import unittest
 
-import fastdb
-from fastframe2 import Hono, HTTPException, serve
+from hayabusa import pg
+from hayabusa import Hayabusa, HTTPException, serve
 
 PORT = 8020
 
 # ---- the app under test ---------------------------------------------------------
-app = Hono()
+app = Hayabusa()
 order = []
 
 
@@ -119,10 +119,10 @@ def crash(c):
 
 @app.get("/db")
 def db(c):
-    return c.json(fastdb.conn().query("select count(*) from items")[1][0][0])
+    return c.json(pg.conn().query("select count(*) from items")[1][0][0])
 
 
-STREAM_MARK = "/tmp/ff2_stream_closed"
+STREAM_MARK = "/tmp/hayabusa_stream_closed"
 
 
 @app.get("/stream")
@@ -172,7 +172,7 @@ def upload(c):
     return c.json({k: (v.filename, v.content_type, len(v.data)) if hasattr(v, "data") else v for k, v in form.items()})
 
 
-api = Hono()
+api = Hayabusa()
 api.get("/ping", lambda c: c.text("pong"))
 
 
@@ -240,7 +240,7 @@ class InProcess(unittest.TestCase):
         self.assertEqual(app.request("/users/bob")[2], b"name=bob")  # regex constraint falls through
         self.assertEqual(app.request("/files/a/b.txt")[2], b"file:/files/a/b.txt")
         self.assertEqual(app.request("/users/caf%C3%A9")[2], "name=café".encode())
-        sub = Hono()
+        sub = Hayabusa()
         sub.get("/r/:room{[a-z0-9]{1,5}}", lambda c: c.text(c.req.param("room")))  # quantifier braces in constraint
         self.assertEqual(sub.request("/r/ab12")[::2], (200, b"ab12"))
         self.assertEqual(sub.request("/r/abcdef")[0], 404)
@@ -313,12 +313,12 @@ class InProcess(unittest.TestCase):
 class Server(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        fastdb.configure(port=5433, user="bench_scram", password="s3cret-scram", sslmode="require")
+        pg.configure(port=5433, user="bench_scram", password="s3cret-scram", sslmode="require")
         cls.pid = os.fork()
         if cls.pid == 0:
             os.setsid()
             import logging
-            logging.getLogger("fastframe2").setLevel(logging.CRITICAL)
+            logging.getLogger("hayabusa").setLevel(logging.CRITICAL)
             serve(app, port=PORT, workers=2, request_timeout=1, idle_timeout=1, grace=5, max_buffered=4 * 1024 * 1024)
             os._exit(0)
         for _ in range(50):
@@ -525,7 +525,7 @@ class Server(unittest.TestCase):
     def test_db_scram_tls_and_reconnect(self):
         r = raw_request(b"GET /db HTTP/1.1\r\nHost: x\r\n\r\n")
         self.assertEqual(status_of(r), 200, r)
-        admin = fastdb.PG(port=5433)
+        admin = pg.PG(port=5433)
         admin.query("select pg_terminate_backend(pid) from pg_stat_activity where usename = 'bench_scram'")
         r = raw_request(b"GET /db HTTP/1.1\r\nHost: x\r\n\r\n")  # may fail once per worker: never retried
         oks = sum(status_of(raw_request(b"GET /db HTTP/1.1\r\nHost: x\r\n\r\n")) == 200 for _ in range(6))
@@ -534,7 +534,7 @@ class Server(unittest.TestCase):
 
 class Database(unittest.TestCase):
     def test_query_timeout_marks_connection_broken(self):
-        c = fastdb.PG(port=5433, query_timeout=0.5)
+        c = pg.PG(port=5433, query_timeout=0.5)
         t0 = time.time()
         with self.assertRaises(TimeoutError):
             c.query("select pg_sleep(3)")
@@ -542,33 +542,33 @@ class Database(unittest.TestCase):
         self.assertTrue(c.broken)  # conn() will replace it on next use
 
     def test_fail_fast_after_connect_failure(self):
-        saved = dict(fastdb._cfg)
+        saved = dict(pg._cfg)
         try:
-            fastdb._tl.c = None
-            fastdb._down_until[0] = 0
-            fastdb.configure(port=1, host="127.0.0.1")  # nothing listens on port 1
+            pg._tl.c = None
+            pg._down_until[0] = 0
+            pg.configure(port=1, host="127.0.0.1")  # nothing listens on port 1
             with self.assertRaises(OSError):
-                fastdb.conn()
+                pg.conn()
             t0 = time.time()
-            with self.assertRaises(fastdb.PGError):
-                fastdb.conn()  # within the fail-fast window: no new connect attempt
+            with self.assertRaises(pg.PGError):
+                pg.conn()  # within the fail-fast window: no new connect attempt
             self.assertLess(time.time() - t0, 0.05)
         finally:
-            fastdb._cfg.clear()
-            fastdb._cfg.update(saved)
-            fastdb._down_until[0] = 0
-            fastdb._tl.c = None
+            pg._cfg.clear()
+            pg._cfg.update(saved)
+            pg._down_until[0] = 0
+            pg._tl.c = None
 
     def test_default_workers_respects_cpu_quota(self):
-        import fastframe2
-        orig = fastframe2._cgroup_cpu_limit
+        from hayabusa import server
+        orig = server._cgroup_cpu_limit
         try:
-            fastframe2._cgroup_cpu_limit = lambda: 0.5
-            self.assertEqual(fastframe2.default_workers(), min(2, os.process_cpu_count()))
-            fastframe2._cgroup_cpu_limit = lambda: 64.0
-            self.assertEqual(fastframe2.default_workers(), os.process_cpu_count())  # quota above cores: cores win
+            server._cgroup_cpu_limit = lambda: 0.5
+            self.assertEqual(server.default_workers(), min(2, os.process_cpu_count()))
+            server._cgroup_cpu_limit = lambda: 64.0
+            self.assertEqual(server.default_workers(), os.process_cpu_count())  # quota above cores: cores win
         finally:
-            fastframe2._cgroup_cpu_limit = orig
+            server._cgroup_cpu_limit = orig
 
 
 class GracefulShutdown(unittest.TestCase):
@@ -578,7 +578,7 @@ class GracefulShutdown(unittest.TestCase):
         if pid == 0:
             os.setsid()
             import logging
-            logging.getLogger("fastframe2").setLevel(logging.CRITICAL)
+            logging.getLogger("hayabusa").setLevel(logging.CRITICAL)
             serve(app, port=port, workers=1, grace=5)
             os._exit(0)
         time.sleep(0.8)

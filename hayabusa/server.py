@@ -1,39 +1,36 @@
-"""fastframe2: a fast synchronous web framework for Python with a Hono-style API.
+"""hayabusa.server: the HTTP/1.1 + WebSocket server and the Hono-style application class.
 
-    from fastframe2 import Hono, HTTPException
+    from hayabusa import Hayabusa, HTTPException, threaded
 
-    app = Hono()
+    app = Hayabusa()
 
     @app.get("/")
     def index(c):
-        return c.text("Hello Hono-style!")
+        return c.text("Hello")
 
     @app.get("/users/:id{[0-9]+}")
+    @threaded                                   # may block: runs on the worker's thread pool
     def user(c):
-        return c.json({"id": int(c.req.param("id")), "q": c.req.query("q")})
+        return c.json(User.objects.get(id=int(c.req.param("id"))))
 
     @app.use("/api/*")
     def auth(c, next):
         if c.req.header("authorization") != "Bearer secret":
             raise HTTPException(401, "unauthorized")
-        c.set("user", "admin")
-        res = next()
-        c.header("X-Served-By", "fastframe2")
-        return res
-
-    app.get("/ping", lambda c: c.text("pong"))
+        return next()
 
     if __name__ == "__main__":
         app.listen(port=3000)
 
-Server: pre-forked workers (spawned on Windows) sharing one listening socket, each running a
-non-blocking selector loop (epoll on Linux, kqueue on macOS, select on Windows). Handlers are
-plain sync functions. Production guards: request size and header limits, strict request
-parsing (rejects request smuggling patterns), chunked request bodies, Expect: 100-continue,
-idle / request / write timeouts, connection cap, graceful shutdown on SIGTERM/SIGINT,
-automatic restart of crashed workers, buffered access log.
+Server: pre-forked workers (spawned on Windows), each running a non-blocking selector loop (epoll on
+Linux, kqueue on macOS, select on Windows). Handlers are plain sync functions: they run inline on the
+loop (fastest; must not block) or, marked @threaded, on the worker's thread pool. Production guards:
+request size and header limits, strict request parsing (rejects request smuggling patterns), chunked
+request bodies, Expect: 100-continue, idle / request / write timeouts, connection cap, per-worker
+memory budget, graceful shutdown on SIGTERM/SIGINT, restart of crashed workers, a watchdog that
+replaces hung workers, buffered access log.
 
-Put TLS in front (nginx, a load balancer, or a TLS-terminating proxy); this server speaks HTTP/1.1 only.
+Put TLS in front (nginx, Caddy, a load balancer); this server speaks HTTP/1.1 only.
 """
 import json as _jsonlib
 import logging
@@ -46,7 +43,8 @@ import sys
 import time
 from urllib.parse import unquote, unquote_to_bytes
 
-__all__ = ["Hono", "Context", "HTTPException", "UploadFile", "serve", "upgradeWebSocket", "WebSocket", "WSEvent"]
+__all__ = ["Hayabusa", "Context", "HTTPException", "UploadFile", "serve", "threaded", "upgradeWebSocket", "WebSocket",
+           "WSEvent"]
 
 def _json_default(o):
     """JSON for values the ORM returns: datetime/date/time -> ISO 8601, Decimal -> string (exact), UUID -> string,
@@ -74,7 +72,7 @@ except ImportError:
     def _dumps(o):
         return _enc(o).encode()
 
-log = logging.getLogger("fastframe2")
+log = logging.getLogger("hayabusa")
 if not log.handlers:
     _h = logging.StreamHandler(sys.stderr)
     _h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s [%(process)d] %(message)s"))
@@ -101,6 +99,7 @@ _BAD_HEADER_LINE = re.compile(rb"\r\n(?![!#$%&'*+.^_`|~0-9A-Za-z-]+:)").search  
 _CTL = re.compile(rb"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]").search  # NUL and other controls (CR/LF are checked separately)
 _TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+").fullmatch  # header names (RFC 9110 token)
 _BAD_VALUE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]").search    # CR/LF/controls: header injection
+_COOKIE_VALUE = re.compile(r"[!#-+\--:<-\[\]-~]*").fullmatch    # RFC 6265 cookie-octet
 
 
 class HTTPException(Exception):
@@ -197,6 +196,15 @@ class Req:
             self._headers = h
         return h if name is None else h.get(name.lower())
 
+    def cookie(self, name=None):
+        """c.req.cookie("sid") -> str or None; c.req.cookie() -> dict of all cookies"""
+        jar = {}
+        for pair in (self.header("cookie") or "").split(";"):
+            k, eq, v = pair.partition("=")
+            if eq:
+                jar.setdefault(k.strip(), v.strip().strip('"'))
+        return jar if name is None else jar.get(name)
+
     def text(self):
         return self.body.decode("utf-8", "replace")
 
@@ -257,10 +265,11 @@ def _parse_multipart(ct, body, max_parts=1000):
 
 
 class Context:
-    __slots__ = ("req", "_status", "_hdrs", "_vars", "_res", "error")
+    __slots__ = ("req", "app", "_status", "_hdrs", "_vars", "_res", "error")
 
-    def __init__(self, req):
+    def __init__(self, req, app=None):
         self.req = req
+        self.app = app
         self._status = 200
         self._hdrs = None
         self._vars = None
@@ -280,6 +289,25 @@ class Context:
             self._hdrs = [line]
         else:
             self._hdrs.append(line)
+
+    def cookie(self, name, value, max_age=None, path="/", domain=None, secure=False, http_only=True,
+               same_site="Lax"):
+        """set a cookie. max_age is in seconds; max_age=0 deletes it. The value must be cookie-safe ASCII
+        (no spaces, quotes, commas, semicolons): encode anything else first (see middleware.session)."""
+        if not _TOKEN(name) or not _COOKIE_VALUE(value):
+            raise ValueError("invalid cookie %r" % name)
+        v = "%s=%s; Path=%s" % (name, value, path)
+        if max_age is not None:
+            v += "; Max-Age=%d" % max_age
+        if domain:
+            v += "; Domain=" + domain
+        if secure:
+            v += "; Secure"
+        if http_only:
+            v += "; HttpOnly"
+        if same_site:
+            v += "; SameSite=" + same_site
+        self.header("Set-Cookie", v)
 
     def set(self, key, value):
         if self._vars is None:
@@ -308,14 +336,19 @@ class Context:
     def html(self, s, status=None, headers=None):
         return self._out(s.encode(), _HTML, status, headers)
 
+    def render(self, name, /, **values):
+        """render a file from the app's templates directory: c.render("index.html", title="Home").
+        For another status call c.status(404) first."""
+        return (self._status, self.app.templates.render(name, **values).encode(), _HTML)
+
     def body(self, data, status=None, headers=None, content_type="application/octet-stream"):
         return self._out(data, content_type.encode(), status, headers)
 
     def stream(self, iterable, content_type="text/plain; charset=UTF-8", status=None, headers=None):
         """stream a generator of str/bytes chunks (chunked transfer encoding).
-        Chunks are pulled on a per-worker thread pool (stream_threads, default 64), so a generator may
+        Chunks are pulled on the worker's thread pool (listen(threads=), default 64), so a generator may
         wait (sleep, poll, block on I/O) without stalling other requests. Code inside it runs on a
-        thread: use thread-safe resources (fastdb gives each thread its own connection)."""
+        thread: use thread-safe resources (the ORM gives each thread its own connection)."""
         return self._out(iterable, content_type.encode(), status, headers)
 
     def redirect(self, location, status=302):
@@ -374,15 +407,107 @@ def _mw_matches(pat, path):
     return False
 
 
-class Hono:
-    def __init__(self):
+def threaded(fn):
+    """@threaded: run this handler (and its middleware) on the worker's thread pool instead of the event
+    loop, so it may block (database queries, HTTP calls, sleep) without stalling the worker's other
+    connections. Inline handlers are faster; use them for work that never waits."""
+    fn._threaded = True
+    return fn
+
+
+class _Job:
+    """a @threaded request parked in st.stream until a pool thread runs it"""
+    __slots__ = ("app", "route", "method", "target", "ver", "close", "head", "body")
+
+    def __call__(self):
+        """-> (response bytes, body iterator or None, chunked?, close?)"""
+        app, method = self.app, self.method
+        status, rbody, ctype, extra = app._run(self.route, method, self.head, self.body)
+        if status == 101:
+            status, rbody, ctype, extra = 500, b"WebSocket routes cannot be @threaded", _TEXT, b""
+        if app.access_log:
+            app._logbuf.append(b"%s %s %d %d\n" % (method, self.target, status, len(rbody) if type(rbody) is bytes else 0))
+        return app._respond(method, self.ver, self.close or app._stop_flag[0], status, rbody, ctype, extra)
+
+
+class Hayabusa:
+    def __init__(self, root=None, threaded=False, debug=None):
+        """root: directory that relative template and static paths resolve against (default: the directory
+        of the file that creates the app). threaded=True runs every handler on the thread pool, as if each
+        were marked @threaded. debug (default: env HAYABUSA_DEBUG=1) reloads changed templates and puts
+        tracebacks in 500 responses: never enable it in production."""
+        if root is None:
+            f = sys._getframe(1).f_globals.get("__file__")
+            root = os.path.dirname(os.path.abspath(f)) if f else os.getcwd()
+        self.root = root
+        self.threaded = threaded
+        self.debug = os.environ.get("HAYABUSA_DEBUG") == "1" if debug is None else debug
+        self._templates = None
         self._routes = []   # (METHOD, path, handler)
         self._mws = []      # (pattern or None, fn)
         self._not_found = _default_not_found
         self._on_error = _default_on_error
         self._frozen = None
+        self._pooled = frozenset()
         self.access_log = False
+        self._logbuf = []
         self._stop_flag = [False]
+
+    @property
+    def templates(self):
+        """the app's template directory (<root>/templates); assign a hayabusa.templates.Templates to change it"""
+        if self._templates is None:
+            from .templates import Templates
+            self._templates = Templates(os.path.join(self.root, "templates"), reload=self.debug)
+        return self._templates
+
+    @templates.setter
+    def templates(self, t):
+        self._templates = t
+
+    def static(self, prefix, directory, max_age=3600):
+        """serve files under `directory` (relative to the app root) at `prefix`: app.static("/static", "static").
+        Sends ETag / Cache-Control and answers If-None-Match with 304. Dot-files and paths that leave the
+        directory get 404. Files are read on the thread pool. For heavy static traffic use a CDN or the proxy."""
+        import mimetypes
+        root = os.path.realpath(os.path.join(self.root, directory))
+        prefix = prefix.rstrip("/")
+        cache = "public, max-age=%d" % max_age
+
+        def serve_file(c):
+            rel = c.req.path[len(prefix) + 1:]
+            try:
+                full = os.path.realpath(os.path.join(root, rel))
+                if (not rel or any(part.startswith(".") for part in rel.split("/"))
+                        or os.path.commonpath((root, full)) != root):
+                    raise OSError
+                f = open(full, "rb")
+            except (OSError, ValueError):  # missing, a directory, outside the root, or a NUL in the name
+                raise HTTPException(404) from None
+            with f:
+                info = os.fstat(f.fileno())
+                etag = '"%x-%x"' % (info.st_mtime_ns, info.st_size)
+                c.header("ETag", etag)
+                c.header("Cache-Control", cache)
+                c.header("X-Content-Type-Options", "nosniff")
+                if c.req.header("if-none-match") == etag:
+                    return (304, b"", None)
+                ctype = mimetypes.guess_type(full)[0] or "application/octet-stream"
+                if ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
+                    ctype += "; charset=UTF-8"
+                if info.st_size <= 4 << 20:
+                    return c.body(f.read(), content_type=ctype)
+
+            def chunks():  # big file: stream it, never hold it whole in memory
+                with open(full, "rb") as big:
+                    while True:
+                        piece = big.read(1 << 18)
+                        if not piece:
+                            return
+                        yield piece
+            return c.stream(chunks(), content_type=ctype)
+        serve_file._threaded = True
+        return self.get(prefix + "/*", serve_file)
 
     # -- registration (Hono style: app.get(path, handler) or @app.get(path)) --
     def on(self, methods, path, handler=None):
@@ -456,6 +581,7 @@ class Hono:
                 else:
                     dynamic.setdefault(mb, []).append((rx, fn))
         self._frozen = (static, dynamic, bool(self._mws))
+        self._pooled = {fn for _, _, fn in self._routes if getattr(fn, "_threaded", self.threaded)}
         return self._frozen
 
     def _mws_for(self, path):
@@ -497,10 +623,10 @@ class Hono:
                 return fn, (self._mws_for(path) if has_mw else ()), path, query, m.groupdict()
         return self._not_found, (self._mws_for(path) if has_mw else ()), path, query, {}
 
-    def _handle(self, method, target, head, body):
-        """-> (status, body, ctype, extra header bytes)"""
-        fn, mws, path, query, params = self._dispatch(b"GET" if method == b"HEAD" else method, target)
-        c = Context(Req(method.decode(), path, query, head, body, params))
+    def _run(self, route, method, head, body):
+        """run a _dispatch() result -> (status, body, ctype, extra header bytes)"""
+        fn, mws, path, query, params = route
+        c = Context(Req(method.decode(), path, query, head, body, params), self)
         try:
             res = self._chain(c, mws, 0, fn) if mws else _norm(fn(c))
         except HTTPException as e:
@@ -513,7 +639,28 @@ class Hono:
             except Exception:
                 log.exception("onError handler failed")
                 res = (500, b"Internal Server Error", _TEXT)
+                c._hdrs = None
         return res[0], res[1], res[2], b"".join(c._hdrs) if c._hdrs else b""
+
+    def _respond(self, method, ver, close, status, rbody, ctype, extra):
+        """-> (bytes to send now, body iterator or None, chunked?, close?)"""
+        if type(rbody) is not bytes:  # c.stream(): send the head now, the body from the event loop
+            chunked = ver == b"HTTP/1.1"
+            close = close or not chunked  # HTTP/1.0 has no chunked encoding: end of body = close
+            data = b"%s%s%s%s%s" % (_prefix(status, ctype), b"\r\nTransfer-Encoding: chunked" if chunked else b"",
+                                    extra, b"\r\nConnection: close" if close else b"", _date_hdr())
+            it = iter(rbody)
+            if method == b"HEAD":
+                if hasattr(it, "close"):
+                    it.close()
+                it = None
+            return data, it, chunked, close
+        if status < 200 or status == 204 or status == 304:
+            return b"%s%s%s%s" % (_prefix(status, None), extra,
+                                  b"\r\nConnection: close" if close else b"", _date_hdr()), None, False, close
+        data = b"%s\r\nContent-Length: %d%s%s%s" % (
+            _prefix(status, ctype), len(rbody), extra, b"\r\nConnection: close" if close else b"", _date_hdr())
+        return (data if method == b"HEAD" else data + rbody), None, False, close
 
     # -- HTTP/1.1 parsing ----------------------------------------------------
     max_body = 10 * 1024 * 1024
@@ -596,7 +743,14 @@ class Hono:
                 end += n
             buf = buf[end:]
             st.cont = False
-            status, rbody, ctype, extra = self._handle(method, target, head, body)
+            route = self._dispatch(b"GET" if method == b"HEAD" else method, target)
+            if route[0] in self._pooled:  # @threaded: park the connection; a pool thread runs the handler
+                job = st.stream = _Job()
+                job.app, job.route, job.method, job.target, job.ver = self, route, method, target, ver
+                job.close, job.head, job.body = close or force_close, head, body
+                st.buf = buf
+                return b"".join(out), False
+            status, rbody, ctype, extra = self._run(route, method, head, body)
             close = close or force_close or self._stop_flag[0]  # checked after the handler: shutdown may begin mid-request
             if self.access_log:
                 self._logbuf.append(b"%s %s %d %d\n" % (method, target, status, len(rbody) if type(rbody) is bytes else 0))
@@ -608,28 +762,12 @@ class Hono:
                 st.ws_accept = rbody
                 st.buf = buf
                 return b"".join(out), False
-            if type(rbody) is not bytes:  # c.stream(): send the head now, the body from the event loop
-                chunked = ver == b"HTTP/1.1"
-                close = close or not chunked  # HTTP/1.0 has no chunked encoding: end of body = close
-                out.append(b"%s%s%s%s%s" % (_prefix(status, ctype), b"\r\nTransfer-Encoding: chunked" if chunked else b"",
-                                            extra, b"\r\nConnection: close" if close else b"", _date_hdr()))
-                it = iter(rbody)
-                if method == b"HEAD":
-                    if hasattr(it, "close"):
-                        it.close()
-                else:
-                    st.stream, st.chunked = it, chunked
+            data, it, chunked, close = self._respond(method, ver, close, status, rbody, ctype, extra)
+            out.append(data)
+            if it is not None:
+                st.stream, st.chunked = it, chunked
                 st.buf = buf
                 return b"".join(out), close
-            if status < 200 or status == 204 or status == 304:
-                out.append(b"%s%s%s%s" % (_prefix(status, None), extra,
-                                          b"\r\nConnection: close" if close else b"", _date_hdr()))
-            else:
-                out.append(b"%s\r\nContent-Length: %d%s%s%s" % (
-                    _prefix(status, ctype), len(rbody), extra,
-                    b"\r\nConnection: close" if close else b"", _date_hdr()))
-                if method != b"HEAD":
-                    out.append(rbody)
             if close:
                 st.buf = b""
                 return b"".join(out), True
@@ -651,10 +789,14 @@ class Hono:
     @staticmethod
     def _pump(st):
         """pull and frame one stream chunk inline (used by app.request(); the server pulls on threads)"""
+        job = st.stream
+        if type(job) is _Job:
+            data, st.stream, st.chunked, _ = job()
+            return data
         try:
-            return Hono._frame(st, 0, next(st.stream))
+            return Hayabusa._frame(st, 0, next(st.stream))
         except StopIteration:
-            return Hono._frame(st, 1, None)
+            return Hayabusa._frame(st, 1, None)
 
     @staticmethod
     def _fail(st, out, status):
@@ -680,7 +822,6 @@ class Hono:
             lines.append("Content-Length: %d" % len(body))
         st = _Conn()
         st.buf = ("\r\n".join(lines) + "\r\n\r\n").encode() + body
-        self._logbuf = []
         raw, _ = self._process(st)
         while st.stream is not None:
             raw += self._pump(st)
@@ -693,19 +834,27 @@ class Hono:
         return int(hl[0].split(" ")[1]), hdrs, b
 
     # -- server ------------------------------------------------------------------
-    def listen(self, port=3000, host="0.0.0.0", workers=None, **opts):
-        serve(self, port=port, host=host, workers=workers, **opts)
+    def listen(self, port=None, host=None, workers=None, **opts):
+        """serve until SIGTERM/SIGINT. port and host default to the PORT and HOST environment variables,
+        then 3000 and 0.0.0.0; workers to WEB_CONCURRENCY, then the usable CPU count. opts: see serve()."""
+        serve(self, port=int(port or os.environ.get("PORT") or 3000), host=host or os.environ.get("HOST") or "0.0.0.0",
+              workers=workers, **opts)
 
     def _loop(self, ls, idle_timeout=15.0, request_timeout=30.0, write_timeout=30.0,
-              max_conn=None, grace=10.0, stop_event=None, access_log=False, stream_threads=64,
-              max_buffered=16 * 1024 * 1024, ws_ping=20.0, ws_max_pending=4 * 1024 * 1024, pubsub=None):
+              max_conn=None, grace=10.0, stop_event=None, access_log=False, threads=64,
+              max_buffered=16 * 1024 * 1024, ws_ping=20.0, ws_max_pending=4 * 1024 * 1024, pubsub=None,
+              heartbeat=None, orphaned=None):
         """one worker: serve until told to stop, then drain in-flight requests (up to `grace` seconds).
         max_buffered caps the request-body bytes one worker holds at once (large bodies beyond it get 503);
         peak memory per worker is about 2 x max_buffered plus ~20 MB, so size containers for that.
-        Stream generators run on a per-worker thread pool, so a generator that waits never blocks the loop."""
+        @threaded handlers and stream generators run on a pool of `threads` threads, so code that waits
+        there never blocks the loop. heartbeat = (shared array, index): the loop stamps it every second
+        so the master can replace a worker whose loop is stuck. orphaned() -> True once the master is gone."""
         self._freeze()
         self.access_log = access_log
         self._logbuf = []
+        if heartbeat:
+            heartbeat[0][heartbeat[1]] = time.monotonic()
         max_conn = max_conn or (500 if os.name == "nt" else 10000)  # Windows select() caps near 512 sockets
         stop = self._stop_flag
         if os.name != "nt":
@@ -720,7 +869,7 @@ class Hono:
         # stream pulls finish on pool threads; they queue results and poke the loop through a socketpair
         import collections
         from concurrent.futures import ThreadPoolExecutor
-        pool = ThreadPoolExecutor(stream_threads, thread_name_prefix="ff2-stream")
+        pool = ThreadPoolExecutor(threads, thread_name_prefix="hayabusa")
         done = collections.deque()
         wake_r, wake_w = socket.socketpair()
         wake_r.setblocking(False)
@@ -771,8 +920,9 @@ class Hono:
                     fire(ws, ev[0], ev[1])
 
         def pull(st):  # runs on a pool thread; st.stream is touched by no one else meanwhile
+            job = st.stream
             try:
-                res = (0, next(st.stream))
+                res = (3, job()) if type(job) is _Job else (0, next(job))
             except StopIteration:
                 res = (1, None)
             except BaseException as e:
@@ -880,9 +1030,10 @@ class Hono:
                     while done:
                         st, (kind, val) = done.popleft()
                         st.pulling = False
-                        if st.dead:
-                            if kind == 0 and hasattr(st.stream, "close"):
-                                st.stream.close()
+                        if st.dead:  # the client left while a thread was busy for it
+                            it = val[1] if kind == 3 else st.stream if kind == 0 else None
+                            if hasattr(it, "close"):
+                                it.close()
                             st.stream = None
                             continue
                         if kind == 2:
@@ -890,7 +1041,11 @@ class Hono:
                             st.stream = None
                             drop(st)  # status already sent: closing is the only honest signal left
                             continue
-                        st.pend = self._frame(st, kind, val)
+                        if kind == 3:  # a @threaded handler returned
+                            st.pend, st.stream, st.chunked, close = val
+                            st.close = st.close or close
+                        else:
+                            st.pend = self._frame(st, kind, val)
                         st.last = now
                         sel.register(st.s, W, st)
                     continue
@@ -1011,6 +1166,9 @@ class Hono:
                         st.pend = out[n:]
                         sel.modify(s, W, st)
                         continue
+                elif st.stream is not None:  # a @threaded handler with nothing to flush before it
+                    start_pull(st)
+                    continue
                 if st.close and st.linger:
                     linger_close(st)
                 elif st.close or (stopping and not st.buf):
@@ -1055,15 +1213,19 @@ class Hono:
                     elif now - st.last > idle_timeout:
                         drop(st)
                 self._flush_log()
+                if heartbeat:
+                    heartbeat[0][heartbeat[1]] = now
+                if orphaned is not None and orphaned():  # the master died without stopping us: don't serve on
+                    stop[0] = True
 
     def _flush_log(self):
         if self._logbuf:
+            lines, self._logbuf = self._logbuf, []  # swap: pool threads may append at any moment
             try:
-                sys.stdout.buffer.write(b"".join(self._logbuf))
+                sys.stdout.buffer.write(b"".join(lines))
                 sys.stdout.flush()
             except OSError:
                 pass
-            self._logbuf.clear()
 
 
 # ===================================================================================================
@@ -1412,7 +1574,9 @@ class _Hub:
                 return
             except OSError:
                 return
-            if not d:
+            if not d:  # every holder of the other end is gone (the master too): stop watching, or select() spins
+                self.peers.remove(p)
+                self.sel.unregister(p.s)
                 return
             if self.seq:
                 self._deliver(d)
@@ -1525,7 +1689,7 @@ def _app_name(app):
     raise RuntimeError("app must be a module-level variable to run on Windows")
 
 
-def _spawn_target(modname, attr, ls, opts, ev, pubsub=None):
+def _spawn_target(modname, attr, ls, opts, ev, pubsub=None, heartbeat=None):
     signal.signal(signal.SIGINT, signal.SIG_IGN)  # console Ctrl-C hits every process; only the master reacts
     if hasattr(signal, "SIGBREAK"):
         signal.signal(signal.SIGBREAK, signal.SIG_IGN)
@@ -1534,7 +1698,10 @@ def _spawn_target(modname, attr, ls, opts, ev, pubsub=None):
     if mod is None:
         import importlib
         mod = importlib.import_module(modname)
-    getattr(mod, attr)._loop(ls, stop_event=ev, pubsub=pubsub, **opts)
+    import multiprocessing
+    master = multiprocessing.parent_process()
+    getattr(mod, attr)._loop(ls, stop_event=ev, pubsub=pubsub, heartbeat=heartbeat,
+                             orphaned=lambda: not master.is_alive(), **opts)
     os._exit(0)  # don't wait for stream threads still inside a generator
 
 
@@ -1565,10 +1732,14 @@ def default_workers():
     return n
 
 
-def serve(app, port=3000, host="0.0.0.0", workers=None, backlog=2048, **opts):
-    """opts: idle_timeout, request_timeout, write_timeout, max_conn, grace, access_log, stream_threads"""
+def serve(app, port=3000, host="0.0.0.0", workers=None, backlog=2048, worker_timeout=30.0, **opts):
+    """run `app` on worker processes until SIGTERM/SIGINT, then drain and return.
+    worker_timeout: a worker whose event loop has not turned for this many seconds (an inline handler
+    that blocks or spins) is killed and replaced; 0 turns the watchdog off.
+    opts: idle_timeout, request_timeout, write_timeout, max_conn, grace, access_log, threads,
+    max_buffered, ws_ping, ws_max_pending (see Hayabusa._loop)."""
     workers = workers or int(os.environ.get("WEB_CONCURRENCY", 0)) or default_workers()
-    fork = hasattr(os, "fork") and os.environ.get("FASTFRAME_SPAWN") != "1"
+    fork = hasattr(os, "fork") and os.environ.get("HAYABUSA_SPAWN") != "1"
     # Linux: one SO_REUSEPORT socket per worker so the kernel spreads connections evenly (a shared
     # socket lets one worker win most accepts). All are opened here, so a busy port fails fast and a
     # restarting worker's queue is kept by the master.
@@ -1606,23 +1777,27 @@ def serve(app, port=3000, host="0.0.0.0", workers=None, backlog=2048, **opts):
                 mesh[i][j], mesh[j][i] = a, b
         relay = (mesh, seq)
     if fork:
-        _serve_fork(app, socks, workers, opts, relay)
+        _serve_fork(app, socks, workers, opts, relay, worker_timeout)
     else:
-        _serve_spawn(app, socks[0], workers, opts, relay)
+        _serve_spawn(app, socks[0], workers, opts, relay, worker_timeout)
 
 
 def _apply_selector_override():
-    """FASTFRAME_SELECTOR=select forces select(), the only selector on Windows, for testing elsewhere"""
-    if os.environ.get("FASTFRAME_SELECTOR") == "select":
+    """HAYABUSA_SELECTOR=select forces select(), the only selector on Windows, for testing elsewhere"""
+    if os.environ.get("HAYABUSA_SELECTOR") == "select":
         selectors.DefaultSelector = selectors.SelectSelector
 
 
-def _serve_fork(app, socks, workers, opts, relay=None):
+def _serve_fork(app, socks, workers, opts, relay=None, worker_timeout=0):
+    import multiprocessing
     kids = {}  # pid -> (start time, worker index)
     stopping = [False]
+    master = os.getpid()
+    beats = multiprocessing.RawArray("d", workers)  # shared memory: each worker's last loop turn (monotonic)
 
     def spawn(i):
         ls = socks[i % len(socks)]
+        beats[i] = time.monotonic()
         pid = os.fork()
         if pid == 0:
             for j, other in enumerate(socks):  # each worker keeps only its own socket
@@ -1639,7 +1814,8 @@ def _serve_fork(app, socks, workers, opts, relay=None):
                             if x is not None and x not in mine:
                                 x.close()
                     pubsub = (mine, seq)
-                app._loop(ls, pubsub=pubsub, **opts)
+                signal.signal(signal.SIGALRM, signal.SIG_DFL)
+                app._loop(ls, pubsub=pubsub, heartbeat=(beats, i), orphaned=lambda: os.getppid() != master, **opts)
             except BaseException:
                 log.exception("worker crashed")
                 code = 1
@@ -1657,10 +1833,24 @@ def _serve_fork(app, socks, workers, opts, relay=None):
             except ProcessLookupError:
                 pass
 
+    def watchdog(*_):  # runs in the master once a second (os.wait() below resumes after it)
+        now = time.monotonic()
+        for pid, (_, i) in kids.items():
+            if now - beats[i] > worker_timeout:
+                log.error("worker %d is not responding (stuck for %.0f s): killing it", pid, now - beats[i])
+                beats[i] = now  # one kill per hang
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     for i in range(workers):
         spawn(i)
+    if worker_timeout:
+        signal.signal(signal.SIGALRM, watchdog)
+        signal.setitimer(signal.ITIMER_REAL, 1, 1)
     while kids:
         try:
             pid, status = os.wait()
@@ -1672,19 +1862,23 @@ def _serve_fork(app, socks, workers, opts, relay=None):
             if time.monotonic() - info[0] < 1:
                 time.sleep(1)  # crash loop: don't spin
             spawn(info[1])
+    if worker_timeout:
+        signal.setitimer(signal.ITIMER_REAL, 0)
     for ls in socks:
         ls.close()
 
 
-def _serve_spawn(app, ls, workers, opts, relay=None):
+def _serve_spawn(app, ls, workers, opts, relay=None, worker_timeout=0):
     import multiprocessing as mp
     ctx = mp.get_context("spawn")
     ev = ctx.Event()
     modname, attr = _app_name(app)
+    beats = ctx.RawArray("d", workers)
 
     def start(i):
         pubsub = ([relay[0][i][j] for j in range(workers) if j != i], relay[1]) if relay else None
-        p = ctx.Process(target=_spawn_target, args=(modname, attr, ls, opts, ev, pubsub), daemon=True)
+        beats[i] = time.monotonic() + 30  # a spawned worker imports the app first: allow for a slow start
+        p = ctx.Process(target=_spawn_target, args=(modname, attr, ls, opts, ev, pubsub, (beats, i)), daemon=True)
         p.start()
         return p
     def on_stop(*_):
@@ -1697,6 +1891,10 @@ def _serve_spawn(app, ls, workers, opts, relay=None):
         while True:
             time.sleep(1)
             for i, p in enumerate(procs):
+                if worker_timeout and p.is_alive() and time.monotonic() - beats[i] > worker_timeout:
+                    log.error("worker %d is not responding: killing it", p.pid)
+                    p.kill()
+                    p.join(5)
                 if not p.is_alive():
                     log.warning("worker %d exited (code %s); restarting", p.pid, p.exitcode)
                     procs[i] = start(i)

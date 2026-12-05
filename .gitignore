@@ -1,3 +1,10 @@
 __pycache__/
 *.pyc
 .env
+*.egg-info/
+build/
+dist/
+*.db
+*.db-wal
+*.db-shm
+node_modules/

@@ -20,7 +20,7 @@ GOMAXPROCS=2 xlang/gonethttp/gonethttp & C=$!
 WORKERS=2 node xlang/node-cluster.js & D=$!
 sleep 5
 for p in /text /json /html; do
-  measure fastframe2 $A 8010 $p; measure starlette $B 8001 $p; measure go-net/http $C 8050 $p; measure node-http $D 8051 $p
+  measure hayabusa $A 8010 $p; measure starlette $B 8001 $p; measure go-net/http $C 8050 $p; measure node-http $D 8051 $p
 done
 measure ff2-jinja2 $A 8010 /html-jinja
 kill $A $B $C $D; pkill -f uvicorn; pkill -f node-cluster

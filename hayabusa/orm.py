@@ -1,6 +1,6 @@
-"""orm: a full ORM for fastframe2 that targets PostgreSQL, MySQL/MariaDB, SQLite, SQL Server and Oracle.
+"""orm: a full ORM for hayabusa that targets PostgreSQL, MySQL/MariaDB, SQLite, SQL Server and Oracle.
 
-    import orm
+    from hayabusa import orm
     db = orm.connect("postgresql://user:pass@localhost/app")     # or sqlite:///app.db, mysql://..., mssql://..., oracle://...
 
     class Author(orm.Model):
@@ -27,7 +27,7 @@
     with db.transaction():
         ...
 
-Drivers: PostgreSQL uses fastdb (built in). SQLite uses the stdlib sqlite3. MySQL/MariaDB needs PyMySQL
+Drivers: PostgreSQL uses hayabusa.pg (built in). SQLite uses the stdlib sqlite3. MySQL/MariaDB needs PyMySQL
 (or mysqlclient), SQL Server needs pyodbc, Oracle needs python-oracledb. Identifiers only ever come from
 model definitions and are quoted; every value is sent as a bound parameter.
 """
@@ -35,8 +35,10 @@ import contextlib
 import datetime as _dt
 import decimal as _decimal
 import json as _json
+import os
 import re
 import threading
+import time
 import uuid as _uuid
 from urllib.parse import parse_qsl, unquote, urlsplit
 
@@ -72,6 +74,7 @@ class ValidationError(ValueError):
 
 
 _NOTSET = object()
+FAIL_FAST_SECONDS = 2.0  # after a failed connect, fail at once for this long instead of waiting again
 _UTC = _dt.timezone.utc
 
 
@@ -148,7 +151,7 @@ class Dialect:
 class PostgresDialect(Dialect):
     name = "postgresql"
     ilike = True
-    # fastdb decodes every one of these itself (timestamps arrive in UTC: the session time zone)
+    # hayabusa.pg decodes every one of these itself (timestamps arrive in UTC: the session time zone)
     native = frozenset({"int", "bigint", "float", "text", "bool", "date", "time", "json", "bytes", "uuid", "decimal",
                         "datetime"})
 
@@ -379,6 +382,9 @@ class Database:
         self.scheme = u.scheme.split("+")[0]
         self.options = dict(parse_qsl(u.query), **options)
         self._tl = threading.local()
+        self._down_until = 0.0
+        if hasattr(os, "register_at_fork"):  # a forked worker must not talk on its parent's connection
+            os.register_at_fork(after_in_child=self._forget)
         self._u = u
         self.dialect = {"postgresql": PostgresDialect, "postgres": PostgresDialect, "sqlite": SQLiteDialect,
                         "mysql": MySQLDialect, "mariadb": MySQLDialect, "mssql": MSSQLDialect,
@@ -390,8 +396,8 @@ class Database:
         user, pw = unquote(u.username or ""), unquote(u.password or "") or None
         dbname = unquote(u.path.lstrip("/"))
         if self.scheme in ("postgresql", "postgres"):
-            import fastdb
-            return fastdb.PG(host=u.hostname or "127.0.0.1", port=u.port or 5432, user=user or "postgres",
+            from hayabusa import pg
+            return pg.PG(host=u.hostname or "127.0.0.1", port=u.port or 5432, user=user or "postgres",
                              database=dbname or "postgres", password=pw, sslmode=o.get("sslmode", "disable"),
                              timeout=float(o.get("connect_timeout", 5)),
                              query_timeout=float(o.get("query_timeout", 10)))
@@ -424,13 +430,26 @@ class Database:
                                                                               u.port or 1521, dbname))
         raise ValueError("unsupported database URL scheme %r" % self.scheme)
 
+    def _forget(self):
+        # after fork, in the child: drop the inherited connection without closing it (closing would send
+        # a goodbye on the socket the parent still uses); the next query opens a fresh one
+        self._inherited = getattr(self._tl, "c", None)
+        self._tl = threading.local()
+
     def _conn(self):
         c = getattr(self._tl, "c", None)
         if c is None or getattr(c, "broken", False):
             if c is not None:
                 with contextlib.suppress(Exception):
                     c.close()
-            c = self._tl.c = self._open()
+            if time.monotonic() < self._down_until:  # the server just refused or timed out: don't make
+                raise DatabaseError("database unavailable (recent connect failure)")  # every request wait for it
+            try:
+                c = self._tl.c = self._open()
+            except Exception:
+                self._tl.c = None
+                self._down_until = time.monotonic() + FAIL_FAST_SECONDS
+                raise
             self._tl.depth = 0
         return c
 
@@ -451,10 +470,10 @@ class Database:
     def execute(self, sql, params=()):
         c = self._conn()
         if self.scheme in ("postgresql", "postgres"):
-            import fastdb
+            from hayabusa import pg
             try:
                 names, rows = c.query(sql, params)
-            except fastdb.PGError as e:
+            except pg.PGError as e:
                 raise _classify(str(e)) from None
             return Result(names, rows, c.rowcount)
         cur = c.cursor()

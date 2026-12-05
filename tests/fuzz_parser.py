@@ -1,4 +1,4 @@
-"""Fuzz fastframe2's HTTP/1.1 request parser.
+"""Fuzz hayabusa's HTTP/1.1 request parser.
     python3 fuzz_parser.py [seconds] [seed]
 
 Oracles, per generated input:
@@ -16,20 +16,23 @@ from collections import Counter
 
 import h11
 
-import fastframe2
-from fastframe2 import Hono, _Conn
+from hayabusa import server
+from hayabusa.server import Hayabusa, _Conn
 
 
-class Probe(Hono):
+class Probe(Hayabusa):
     """records exactly what the parser handed to the app"""
 
     def __init__(self):
         super().__init__()
         self.seen = []
 
-    def _handle(self, method, target, head, body):
-        self.seen.append((method, target, body))
-        return 200, b"ok", fastframe2._TEXT, b""
+    def _dispatch(self, method, target):
+        return (target,)
+
+    def _run(self, route, method, head, body):
+        self.seen.append((method, route[0], body))
+        return 200, b"ok", server._TEXT, b""
 
 
 SEEDS = [

@@ -1,20 +1,21 @@
-"""fastframe2 benchmark app (Hono style): same routes as bench_ff.py + bench_real_*.py"""
+"""hayabusa benchmark app (Hono style): same routes as bench_ff.py + bench_real_*.py"""
 import os
-import fastdb, real, tpl
+import real
+from hayabusa import pg, templates as tpl
 from common import TEMPLATE, ROWS
-from fastframe2 import Hono, HTTPException
+from hayabusa import Hayabusa, HTTPException
 
-fastdb.configure(port=5433, host=os.environ.get("PGHOST", "127.0.0.1"))
+pg.configure(port=5433, host=os.environ.get("PGHOST", "127.0.0.1"))
 
 
-class Item(fastdb.Model):
-    name = fastdb.Text(); price = fastdb.Int()
+class Item(pg.Model):
+    name = pg.Text(); price = pg.Int()
 
 
 page = tpl.template(TEMPLATE)
 import jinja2
 jpage = jinja2.Environment(autoescape=True).from_string(TEMPLATE)
-app = Hono()
+app = Hayabusa()
 
 app.get("/text", lambda c: c.text("Hello, World!"))
 app.get("/json", lambda c: c.json({"message": "Hello, World!"}))
@@ -53,5 +54,5 @@ def add_item(c):
 
 if __name__ == "__main__":
     import logging
-    logging.getLogger("fastframe2").setLevel(logging.WARNING)
+    logging.getLogger("hayabusa").setLevel(logging.WARNING)
     app.listen(port=int(os.environ.get("PORT", 8010)), workers=int(os.environ.get("WORKERS", 2)))

@@ -1,11 +1,11 @@
-"""Chat rooms on fastframe2 WebSockets.   python3 chat.py   then open http://127.0.0.1:3000
+"""Chat rooms on WebSockets.   python examples/chat/app.py   then open http://127.0.0.1:3000
 Messages fan out to everyone in the room across all worker processes."""
 import json
 import os
 
-from fastframe2 import Hono, upgradeWebSocket
+from hayabusa import Hayabusa, upgradeWebSocket
 
-app = Hono()
+app = Hayabusa()
 
 PAGE = """<!doctype html><meta charset="utf-8"><title>chat</title>
 <style>body{font:15px system-ui;max-width:40rem;margin:2rem auto}#log{height:60vh;overflow:auto;border:1px solid #ccc;padding:.5rem}</style>

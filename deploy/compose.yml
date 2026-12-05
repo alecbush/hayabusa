@@ -1,4 +1,4 @@
-# ORM example app + Postgres:  PGPASSWORD=change-me docker compose -f deploy/compose.yml up --build
+# ORM example API + Postgres:  PGPASSWORD=change-me docker compose -f deploy/compose.yml up --build
 # Put nginx/Caddy (TLS) in front of `app` for public traffic.
 services:
   db:
@@ -9,7 +9,7 @@ services:
   app:
     build: {context: .., dockerfile: deploy/Dockerfile}
     environment:
-      APP: example_orm.py
+      APP: examples/api/app.py
       DATABASE_URL: "postgresql://postgres:${PGPASSWORD}@db:5432/postgres"
       # WEB_CONCURRENCY: "2"   # workers; default = CPUs allowed by the container quota (min 2)
     ports: ["127.0.0.1:3000:3000"]

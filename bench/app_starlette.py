@@ -1,11 +1,12 @@
-import fastdb, jinja2
+import jinja2
+from hayabusa import pg
 from common import TEMPLATE, ROWS
 from starlette.applications import Starlette
 from starlette.responses import PlainTextResponse, JSONResponse, HTMLResponse
 from starlette.routing import Route
-fastdb.configure(port=5433)
-class Item(fastdb.Model):
-    name = fastdb.Text(); price = fastdb.Int()
+pg.configure(port=5433)
+class Item(pg.Model):
+    name = pg.Text(); price = pg.Int()
 page = jinja2.Environment(autoescape=True).from_string(TEMPLATE)
 # sync driver called inside async handlers: blocks the loop, same as any sync DB call without a threadpool
 async def t(r): return PlainTextResponse("Hello, World!")

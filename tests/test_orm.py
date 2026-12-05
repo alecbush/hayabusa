@@ -7,8 +7,8 @@ import tempfile
 import unittest
 import uuid
 
-import orm
-from orm import Q, F, Count, Sum, Avg, Min, Max
+from hayabusa import orm
+from hayabusa.orm import Q, F, Count, Sum, Avg, Min, Max
 
 UTC = dt.timezone.utc
 
@@ -417,9 +417,9 @@ class Suite:
 
 
 class Integration(unittest.TestCase):
-    def test_threads_and_fastframe2_json(self):
+    def test_threads_and_server_json(self):
         import threading
-        from fastframe2 import Hono
+        from hayabusa import Hayabusa
         db = orm.Database("postgresql://postgres@127.0.0.1:5433/postgres")
         orm._default[0] = db
         orm.drop_tables(MODELS, db)
@@ -439,7 +439,7 @@ class Integration(unittest.TestCase):
         [t.join() for t in ts]
         self.assertEqual(errors, [])
         self.assertEqual(Book.objects.count(), 160)
-        app = Hono()
+        app = Hayabusa()
         app.get("/b", lambda c: c.json(Book.objects.select_related("author").order_by("id")[:1].values(
             "title", "price", "isbn", "updated", "author__name")[0]))
         app.get("/obj", lambda c: c.json(Book.objects.order_by("id").first()))

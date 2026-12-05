@@ -1,4 +1,4 @@
-"""fastview tests on a fake DOM. Oracle: after any update, the live DOM must serialize to the same
+"""hayabusa.view tests on a fake DOM. Oracle: after any update, the live DOM must serialize to the same
 HTML as a fresh server render of the same state."""
 import ast
 import asyncio
@@ -6,8 +6,8 @@ import json
 import random
 from html.parser import HTMLParser
 
-import fastview as fv
-from fastview import Signal, computed, effect, el, flush, h, render_to_string, use_effect, use_state
+from hayabusa import view as fv
+from hayabusa.view import Signal, computed, effect, el, flush, h, render_to_string, use_effect, use_state
 
 
 # ---- fake DOM -------------------------------------------------------------------------------------
@@ -397,6 +397,11 @@ def test_import_is_wasm_safe():
 # ---- server + client navigation -------------------------------------------------------------------
 def server():
     import importlib
+    import os
+    import sys
+    d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "examples", "ssr")
+    if d not in sys.path:
+        sys.path.insert(0, d)
     import demo_server
     importlib.reload(demo_server)
     return demo_server
@@ -416,8 +421,8 @@ def test_ssr_pages_data_src_and_isr():
     assert ds.app.request("/_fv/data?p=%2Fnope")[0] == 404
     assert ds.app.request("/_fv/data?p=http://evil")[0] == 400
     assert ds.app.request("/_fv/src/demo_ui.py")[0] == 200
-    assert ds.app.request("/_fv/src/fastview.py")[2] == open(fv.__file__, "rb").read()
-    for bad in ("demo_server.py", "orm.py", "..%2Fdemo_server.py", "fastview"):
+    assert ds.app.request("/_fv/src/hayabusa.view.py")[2] == open(fv.__file__, "rb").read()
+    for bad in ("demo_server.py", "orm.py", "..%2Fdemo_server.py", "hayabusa.view", "hayabusa.server.py"):
         assert ds.app.request("/_fv/src/" + bad)[0] == 404, bad
     n = []
     real = ds.ui.match("/items-isr")[0].loader
@@ -440,8 +445,8 @@ def test_automatic_static_optimization():
     def D(data, params):
         calls.append(2)
         return el.p("dynamic")
-    from fastframe2 import Hono
-    app = fv.mount(Hono(), ui, "fastview", client=False)
+    from hayabusa import Hayabusa
+    app = fv.mount(Hayabusa(), ui, "hayabusa.view", client=False)
     for _ in range(3):
         assert b"<p>static</p>" in app.request("/s")[2] and b"<p>dynamic</p>" in app.request("/d")[2]
     assert calls.count(1) == 1 and calls.count(2) == 3
@@ -454,8 +459,8 @@ def test_embedded_json_cannot_close_script():
     def X(data, params):
         return el.p(data["s"])
     ui.loader("/x")(lambda p, q: {"s": "</script><script>alert(1)</script>&"})
-    from fastframe2 import Hono
-    app = fv.mount(Hono(), ui, "fastview", client=False)
+    from hayabusa import Hayabusa
+    app = fv.mount(Hayabusa(), ui, "hayabusa.view", client=False)
     s = app.request("/x")[2].decode()
     assert s.count("</script>") == 1 and "alert(1)" in s and "&lt;/script&gt;" in s
 

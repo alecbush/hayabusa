@@ -1,11 +1,15 @@
-# Build from the project root:  docker build -f deploy/Dockerfile -t fastframe .
-#   docker run -p 3000:3000 --cpus 1 -m 256m fastframe            (fastview demo)
-#   docker run -p 3000:3000 -e APP=chat.py fastframe               (any app file)
+# The examples in a container. Build from the project root:
+#   docker build -f deploy/Dockerfile -t hayabusa .
+#   docker run -p 3000:3000 --cpus 1 -m 256m hayabusa                        (SSR demo)
+#   docker run -p 3000:3000 -e APP=examples/chat/app.py hayabusa             (any app file)
 FROM python:3.13-slim
-ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 HOST=0.0.0.0 PORT=3000 APP=demo_server.py
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 HOST=0.0.0.0 PORT=3000 APP=examples/ssr/demo_server.py
 WORKDIR /app
 RUN useradd --system --uid 10001 app && chown app /app
-COPY --chown=app fastframe2.py fastdb.py orm.py fastview.py tpl.py chat.py demo_ui.py demo_server.py example_orm.py example_db.py ./
+COPY pyproject.toml README.md ./
+COPY hayabusa hayabusa
+RUN pip install --no-cache-dir .
+COPY --chown=app examples examples
 USER app
 EXPOSE 3000
 STOPSIGNAL SIGTERM

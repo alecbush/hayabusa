@@ -275,8 +275,21 @@ def configure(**kw):
     _cfg.update(kw)
 
 
+def _forget():
+    # after fork, in the child: drop the inherited connection without closing it (closing would send a
+    # goodbye on the socket the parent still uses); conn() then opens a fresh one
+    global _tl
+    _inherited.append(getattr(_tl, "c", None))
+    _tl = threading.local()
+
+
+_inherited = []
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_forget)
+
+
 def conn():
-    """one connection per thread, opened lazily so forked workers never share a socket"""
+    """one connection per thread and per process (a forked worker never reuses its parent's socket)"""
     c = getattr(_tl, "c", None)
     if c is None or c.broken:
         if c is not None:

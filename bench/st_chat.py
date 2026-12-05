@@ -2,7 +2,7 @@
     uvicorn st_chat:app --port 3001 --workers 1 --log-level warning
     python3 ws_bench.py --port 3001 --clients 200 --rooms 10 --rate 20
 Broadcast is in-process only, so this must run with ONE worker: Starlette has no cross-worker fan-out without
-an external broker (Redis, NATS ...). fastframe2 relays between its workers itself."""
+an external broker (Redis, NATS ...). hayabusa relays between its workers itself."""
 import json
 from collections import defaultdict
 from starlette.applications import Starlette

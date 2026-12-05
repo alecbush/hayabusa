@@ -1,4 +1,4 @@
-"""WebSocket tests for fastframe2.   python3 test_ws.py"""
+"""WebSocket tests for hayabusa.   python3 test_ws.py"""
 import base64
 import hashlib
 import json
@@ -11,13 +11,13 @@ import threading
 import time
 import unittest
 
-from fastframe2 import Hono, HTTPException, serve, upgradeWebSocket
+from hayabusa import Hayabusa, HTTPException, serve, upgradeWebSocket
 
 PORT = 8060
 
 # ---------------------------------------------------------------- app under test
-app = Hono()
-closed_log = "/tmp/ff2_ws_closed"
+app = Hayabusa()
+closed_log = "/tmp/hayabusa_ws_closed"
 
 
 @app.use("/private/*")
@@ -157,7 +157,7 @@ def start_server(port, **opts):
     if pid == 0:
         os.setsid()
         import logging
-        logging.getLogger("fastframe2").setLevel(logging.CRITICAL)
+        logging.getLogger("hayabusa").setLevel(logging.CRITICAL)
         serve(app, port=port, **opts)
         os._exit(0)
     for _ in range(50):

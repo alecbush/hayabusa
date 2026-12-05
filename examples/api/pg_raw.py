@@ -1,13 +1,12 @@
-"""fastframe2 + fastdb example: a small CRUD API for items.
-    PGHOST=127.0.0.1 PGPORT=5432 PGUSER=postgres PGPASSWORD=secret python example_db.py
+"""The bare Postgres driver (hayabusa.pg) without the ORM: a small CRUD API for items.
+    PGHOST=127.0.0.1 PGPORT=5432 PGUSER=postgres PGPASSWORD=secret python examples/api/pg_raw.py
 """
 import os
 
-import fastdb
-from fastdb import Model, Text, Int, transaction
-from fastframe2 import Hono, HTTPException
+from hayabusa import Hayabusa, HTTPException, pg
+from hayabusa.pg import Int, Model, Text, transaction
 
-fastdb.configure(
+pg.configure(
     host=os.environ.get("PGHOST", "127.0.0.1"),
     port=int(os.environ.get("PGPORT", 5432)),
     user=os.environ.get("PGUSER", "postgres"),
@@ -23,11 +22,11 @@ class Item(Model):          # table "items" with a serial "id" column
 
 
 def setup():
-    db = fastdb.conn()
+    db = pg.conn()
     db.query("create table if not exists items (id serial primary key, name text not null, price int not null)")
 
 
-app = Hono()
+app = Hayabusa(threaded=True)   # every handler queries the database: run them on the thread pool
 
 
 def clean(x):
@@ -69,7 +68,7 @@ def update_item(c):
 
 @app.delete("/items/:id{[0-9]+}")
 def delete_item(c):
-    names, rows = fastdb.conn().query("delete from items where id = $1 returning id", (int(c.req.param("id")),))
+    names, rows = pg.conn().query("delete from items where id = $1 returning id", (int(c.req.param("id")),))
     if not rows:
         raise HTTPException(404, "item not found")
     return c.newResponse(b"", 204)
@@ -78,7 +77,7 @@ def delete_item(c):
 @app.get("/items/search")
 def search(c):
     # raw SQL with parameters ($1, $2): values are never pasted into the SQL text
-    names, rows = fastdb.conn().query(
+    names, rows = pg.conn().query(
         "select id, name, price from items where name ilike $1 and price <= $2 order by price limit 50",
         ("%" + (c.req.query("q") or "") + "%", int(c.req.query("max_price") or 1_000_000)))
     return c.json([dict(zip(names, r)) for r in rows])

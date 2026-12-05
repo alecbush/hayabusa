@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hayabusa"
+dynamic = ["version"]
+description = "A fast, fully synchronous Python web framework: Hono-style routing, ORM, templates, WebSockets, pre-fork workers. No dependencies."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: OS Independent",
+    "Topic :: Internet :: WWW/HTTP :: HTTP Servers",
+]
+
+[project.optional-dependencies]
+fast = ["orjson"]              # faster c.json()
+mysql = ["pymysql"]
+mssql = ["pyodbc"]
+oracle = ["oracledb"]
+
+[project.scripts]
+hayabusa = "hayabusa.cli:main"
+
+[tool.setuptools]
+packages = ["hayabusa"]
+
+[tool.setuptools.dynamic]
+version = {attr = "hayabusa.__version__"}

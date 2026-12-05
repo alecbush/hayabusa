@@ -1,6 +1,6 @@
-"""Shared UI for the fastview demo: runs on the server (SSR) and in the browser (Pyodide).
+"""Shared UI for the hayabusa.view demo: runs on the server (SSR) and in the browser (Pyodide).
 Import nothing server-only here; data comes from loaders registered in demo_server.py."""
-from fastview import App, Link, el, h, static, use_state
+from hayabusa.view import App, Link, el, h, static, use_state
 
 NAV = static(el.nav(Link("Home", href="/"), " | ", Link("Items", href="/items"),
                     " | ", Link("Items (ISR)", href="/items-isr")))
@@ -29,7 +29,7 @@ def ItemTable(data, params):
 
 @ui.page("/", title="Home")
 def Home(data, params):
-    return el.div(el.h1("fastview"), el.p("Server-rendered, then a single-page app."), h(Counter, {"start": 0}))
+    return el.div(el.h1("hayabusa.view"), el.p("Server-rendered, then a single-page app."), h(Counter, {"start": 0}))
 
 
 ui.page("/items", title="Items")(ItemTable)
