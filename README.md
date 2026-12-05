@@ -235,3 +235,7 @@ bash tests/pg_setup.sh                # optional: the PostgreSQL the Postgres ca
 python tests/test_app.py && python tests/test_server.py && python tests/test_ws.py
 python tests/test_orm.py && python tests/test_view.py
 ```
+
+## License
+
+[MIT](LICENSE)
