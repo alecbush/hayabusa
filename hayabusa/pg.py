@@ -9,9 +9,11 @@ import contextlib
 import hashlib
 import hmac
 import os
+import re
 import socket
 import ssl
 import struct
+import sys
 import threading
 import time
 
@@ -34,10 +36,24 @@ import decimal as _decimal
 import json as _json
 import uuid as _uuid
 
+if sys.version_info >= (3, 11):
+    _time, _datetime = _dt.time.fromisoformat, _dt.datetime.fromisoformat
+else:  # before 3.11, fromisoformat wants 3 or 6 fraction digits and a +HH:MM offset; PostgreSQL sends '.5' and '+00'
+    _ISO = re.compile(r"\.(\d+)|([+-]\d\d)$")
+
+    def _iso(s):
+        return _ISO.sub(lambda m: "." + m.group(1).ljust(6, "0")[:6] if m.group(1) else m.group(2) + ":00", s)
+
+    def _time(s):
+        return _dt.time.fromisoformat(_iso(s))
+
+    def _datetime(s):
+        return _dt.datetime.fromisoformat(_iso(s))
+
 _CONV = {20: int, 21: int, 23: int, 26: int, 700: float, 701: float, 16: lambda b: b == b"t",
          17: _bytea, 114: _json.loads, 3802: _json.loads, 1700: _safe(_decimal.Decimal),
-         1082: _safe(_dt.date.fromisoformat), 1083: _safe(_dt.time.fromisoformat),
-         1114: _safe(_dt.datetime.fromisoformat), 1184: _safe(_dt.datetime.fromisoformat),
+         1082: _safe(_dt.date.fromisoformat), 1083: _safe(_time),
+         1114: _safe(_datetime), 1184: _safe(_datetime),
          2950: _safe(_uuid.UUID)}
 
 

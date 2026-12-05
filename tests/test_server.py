@@ -579,9 +579,10 @@ class Database(unittest.TestCase):
         orig = server._cgroup_cpu_limit
         try:
             server._cgroup_cpu_limit = lambda: 0.5
-            self.assertEqual(server.default_workers(), min(2, os.process_cpu_count()))
+            cpus = len(os.sched_getaffinity(0))
+            self.assertEqual(server.default_workers(), min(2, cpus))
             server._cgroup_cpu_limit = lambda: 64.0
-            self.assertEqual(server.default_workers(), os.process_cpu_count())  # quota above cores: cores win
+            self.assertEqual(server.default_workers(), cpus)  # quota above cores: cores win
         finally:
             server._cgroup_cpu_limit = orig
 
