@@ -98,7 +98,9 @@ button { font: inherit; padding: .4rem 1rem; }
     "Dockerfile": '''FROM python:3.13-slim
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PORT=3000
 WORKDIR /app
-RUN pip install --no-cache-dir hayabusa && useradd --system --uid 10001 app && chown app /app
+RUN useradd --system --uid 10001 app && chown app /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
 COPY --chown=app . .
 USER app
 EXPOSE 3000
@@ -107,6 +109,7 @@ HEALTHCHECK --interval=10s --timeout=2s CMD python -c "import urllib.request as 
 # exec form: python is PID 1 and gets SIGTERM itself, so in-flight requests drain on `docker stop`
 CMD ["python", "app.py"]
 ''',
+    "requirements.txt": "hayabusa\n",
     ".gitignore": "__pycache__/\n*.pyc\n.env\napp.db*\n",
 }
 
@@ -158,6 +161,7 @@ def dev(script):
                 p.kill()
                 p.wait()
 
+    signal.signal(signal.SIGTERM, signal.default_int_handler)  # a killed watcher still stops its server
     proc, seen = start(), _stamp(root)
     try:
         while True:

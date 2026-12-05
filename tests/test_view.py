@@ -388,7 +388,8 @@ def test_import_is_wasm_safe():
             mods |= {a.name for a in n.names}
         elif isinstance(n, ast.ImportFrom):
             mods.add(n.module)
-    allowed = {"json", "re", "sys", "asyncio", "time", "importlib", "urllib.parse", "js", "pyodide.ffi", "pyodide.http"}
+    allowed = {"json", "re", "sys", "asyncio", "time", "importlib", "threading", "urllib.parse", "js", "pyodide.ffi",
+               "pyodide.http"}
     assert mods <= allowed, mods - allowed
     top = {a.name for n in tree.body if isinstance(n, ast.Import) for a in n.names}
     assert top <= {"json", "re", "sys"}  # module import never touches anything else

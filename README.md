@@ -1,195 +1,237 @@
-# fastframe
+<p align="center">
+  <img src="assets/logo.svg" width="128" height="128" alt="Hayabusa logo: the head of a peregrine falcon">
+</p>
 
-A fast synchronous Python web stack with no runtime dependencies. You need only Python 3.10 or newer; everything was tested on 3.13.
+<h1 align="center">Hayabusa</h1>
 
-| File | What it is |
-|---|---|
-| `fastframe2.py` | HTTP/1.1 server and framework with a Hono-style API: routing, middleware, streaming, WebSockets with cross-worker pub/sub, and a pre-fork worker model |
-| `fastdb.py` | Postgres client written against the wire protocol, with SCRAM/md5 auth, TLS, query timeouts and reconnect |
-| `orm.py` | ORM with a Django-like API for Postgres, SQLite, MySQL, SQL Server and Oracle, including migrations |
-| `fastview.py` | Next.js-style server rendering plus single-page-app components in pure Python, so the same code runs in the browser through Pyodide (WebAssembly) |
-| `tpl.py` | Small template engine (`{{ }}`, `{% for/if %}`) |
+<p align="center"><strong>The fast synchronous Python web framework.</strong><br>
+Hono-style routing, an ORM, templates, WebSockets and a production server, with no dependencies.</p>
 
-Linux and macOS use one SO_REUSEPORT socket per worker. Windows uses spawned workers that share one socket. On both, `python app.py` is the whole deployment: no WSGI server or uvicorn is involved.
+---
 
-## Quick start
-
-```bash
-unzip fastframe.zip && cd fastframe
-python3 demo_server.py          # fastview SSR + SPA demo     -> http://localhost:3000/
-python3 chat.py                 # WebSocket chat rooms        -> http://localhost:3000/
-python3 example_orm.py          # REST API on SQLite (app.db) -> http://localhost:3000/books
-```
-
-On Windows, run the same commands with `python` in place of `python3`.
-
-## Hello world
+Hayabusa (隼) is the peregrine falcon, the fastest animal on Earth.
 
 ```python
-from fastframe2 import Hono
+from hayabusa import Hayabusa
 
-app = Hono()
-app.get("/", lambda c: c.text("Hello"))
+app = Hayabusa()
+
+
+@app.get("/")
+def index(c):
+    return c.text("Hello, world")
+
 
 @app.get("/users/:id{[0-9]+}")
 def user(c):
     return c.json({"id": int(c.req.param("id"))})
 
-@app.use("/api/*")
-def auth(c, next):
-    if c.req.header("authorization") != "Bearer secret":
-        return c.json({"error": "unauthorized"}, 401)
-    return next()
 
 if __name__ == "__main__":
-    app.listen(port=3000)        # workers default to the CPU count allowed by the container (min 2)
+    app.listen()          # this is the production server
 ```
 
-The context API follows Hono:
-- **Request:** `c.req.param/query/header/json/text/parseBody`.
-- **Response:** `c.text/json/html/body/stream/redirect`, `c.header`, `c.status`.
-- **Per-request values:** `c.set/get`.
-- **Errors and fallbacks:** `HTTPException`, `app.notFound`, `app.onError`.
-- **In-process testing:** `app.request(path)` runs a request without a socket.
+```bash
+python app.py
+```
 
-Handlers are synchronous. Keep them quick, or use `c.stream`: its generators run on a thread pool.
+## Why
 
-## Database
+- **Fast.** The fastest Python framework measured at rendering templates (45,500 requests/s against 28,900 for the next best) and, with `orjson` installed, at JSON. On plain text it is second only to socketify, which wraps a C++ server. It is 7 to 14 times faster than Django. See [Benchmarks](#benchmarks).
+- **Synchronous.** No `async`, no `await`, no coloured functions. Handlers are plain functions and any blocking library works.
+- **Complete.** Routing, middleware, templates, an ORM with migrations for five databases, sessions, CSRF protection, static files, WebSockets with publish/subscribe, and server-rendered components.
+- **One process to deploy.** `python app.py` starts the pre-fork server. There is no gunicorn or uvicorn to install, configure and keep in step.
+- **No dependencies.** Python 3.10+ on Linux, macOS or Windows. The PostgreSQL driver is built in.
+- **Built to stay up.** Crashed and hung workers are replaced, slow clients time out, memory use is bounded, shutdown drains in-flight requests, and the HTTP parser is fuzzed against a reference implementation.
+
+## Benchmarks
+
+Requests per second, 2 worker processes each, measured with `wrk` on one machine (4-core VM, Python 3.13). Higher is better.
+
+| Framework | Server | Plain text | JSON | HTML template |
+|---|---|---:|---:|---:|
+| **Hayabusa** | built in | **109,794** | **89,425** (108,770 with orjson) | **45,540** |
+| socketify | built in (C++) | 138,956 | 97,526 | 28,910 |
+| BlackSheep | uvicorn | 75,741 | 72,345 | 28,331 |
+| aiohttp | gunicorn + uvloop | 70,293 | 58,554 | 27,289 |
+| Starlette | uvicorn | 69,193 | 59,733 | 26,324 |
+| Sanic | built in | 60,666 | 56,922 | 27,255 |
+| Falcon | granian | 62,327 | 51,002 | 17,423 |
+| Bottle | granian | 53,110 | 51,232 | 17,274 |
+| Litestar | uvicorn | 39,518 | 37,462 | 20,098 |
+| Robyn | built in (Rust) | 38,614 | 38,635 | 20,089 |
+| FastAPI | uvicorn | 19,618 | 17,726 | 12,776 |
+| Django | granian | 15,001 | 13,098 | 3,106 |
+| Flask | granian | 13,517 | 12,858 | 9,575 |
+| Tornado | built in | 11,821 | 12,418 | 9,958 |
+
+These are inline handlers, the fast path. Handlers marked `@threaded` (the ones that wait on a database) measured 38,835 / 43,428 / 30,318.
+
+Each framework is shown on the server where it did best; the full table, the method and the caveats are in [docs/benchmarks.md](docs/benchmarks.md). Reproduce with `python bench/python/run.py`.
+
+## A tour
+
+### Routing and middleware
 
 ```python
-import orm
-orm.connect("sqlite:///app.db")            # or postgresql://user:pass@host/db, mysql://..., mssql://..., oracle://...
+from hayabusa import Hayabusa, HTTPException
+
+app = Hayabusa()
+
+
+@app.use("/api/*")
+def auth(c, next):
+    if c.req.header("authorization") != "Bearer " + TOKEN:
+        raise HTTPException(401)
+    return next()
+
+
+@app.post("/api/notes")
+def create(c):
+    data = c.req.json()
+    return c.json({"text": data["text"]}, 201)
+```
+
+### Blocking work: `@threaded`
+
+Handlers run inline on the event loop, which is what makes them fast. A handler that waits on a database or another service is marked `@threaded` and runs on the worker's thread pool, so it never stalls other requests.
+
+```python
+from hayabusa import threaded
+
+@app.get("/orders/:id")
+@threaded
+def order(c):
+    return c.json(Order.objects.get(id=int(c.req.param("id"))))
+```
+
+### ORM
+
+```python
+from hayabusa import orm
+
+orm.connect("postgresql://app:secret@db/app")        # or sqlite:///app.db, mysql://, mssql://, oracle://
+
+class Author(orm.Model):
+    name = orm.Text(max_length=100)
 
 class Book(orm.Model):
     title = orm.Text(max_length=200, index=True)
     price = orm.Decimal(10, 2)
+    author = orm.ForeignKey(Author, related_name="books")
 
-orm.migrate([Book])                        # additive; use orm.Migration for renames and drops
-Book.objects.filter(title__icontains="py").order_by("-price")[:20]
+orm.migrate([Author, Book])
+
+Book.objects.filter(price__lt=20, author__name__icontains="ann").select_related("author").order_by("-price")[:10]
 ```
 
-Postgres and SQLite need no extra packages. MySQL needs `pymysql`, SQL Server needs `pyodbc`, and Oracle needs `oracledb`.
+### Templates
 
-## WebSockets
+```html
+{% extends "base.html" %}
+{% block content %}
+  <h1>{{ title }}</h1>
+  <ul>
+    {% for book in books %}<li>{{ book.title }} by {{ book.author.name }}</li>{% end %}
+  </ul>
+{% endblock %}
+```
 
 ```python
-from fastframe2 import upgradeWebSocket
+return c.render("books.html", title="Books", books=books)
+```
+
+### WebSockets
+
+```python
+from hayabusa import upgradeWebSocket
 
 @app.get("/ws/:room")
 @upgradeWebSocket
-def ws(c):
+def chat(c):
     room = c.req.param("room")
-    return {"onOpen":    lambda e, ws: ws.subscribe(room),
-            "onMessage": lambda e, ws: app.publish(room, e.data)}   # reaches clients on every worker
+    return {"onOpen":    lambda event, ws: ws.subscribe(room),
+            "onMessage": lambda event, ws: app.publish(room, event.data)}   # reaches every worker
 ```
 
-- **Origin check:** browsers on other sites are refused by default. Pass `origins=[...]` to allow them.
-- **Callbacks:** they run on the event loop. Send slow work to a thread; `ws.send()` is thread-safe.
-
-## fastview (SSR + SPA)
-
-Put components in a shared module (`demo_ui.py`) and keep server-only code in loaders (`demo_server.py`):
+### Sessions, CSRF and security headers
 
 ```python
-# demo_ui.py: runs on the server AND in the browser; import nothing server-only here
-from fastview import App, el, Link, use_state
-ui = App()
+from hayabusa import middleware as mw
 
-@ui.page("/items/:id", title=lambda d: d["name"])
-def Item(data, params):
-    n, set_n = use_state(0)
-    return el.div(el.h1(data["name"]),
-                  el.button(f"clicked {n}", on_click=lambda e: set_n(n + 1)),
-                  Link("back", href="/items"))
-
-# demo_server.py
-@ui.loader("/items/:id")
-def load(params, query):
-    return {"name": f"item {params['id']}"}             # any JSON-able dict (DB queries go here)
-
-fastview.mount(app, ui, "demo_ui")
+app.use(mw.secure_headers())
+app.use(mw.csrf())
+app.use(mw.session(os.environ["SECRET_KEY"], secure=True))
 ```
 
-**On the server:**
-- Every page is rendered on the server.
-- `revalidate=N` caches a page for N seconds.
-- A page with no loader and no URL parameters is rendered once per worker.
+## Start a project
 
-**In the browser:**
-- Pyodide loads from the jsdelivr CDN, about 10 MB on first visit, then takes over the server HTML.
-- `Link` switches pages by fetching only the page's data, and it prefetches that data on hover.
-- `fastview.mount(..., client=False)` serves plain server-rendered HTML with no Pyodide.
+```bash
+pip install git+https://github.com/alecbush/fastsync
+hayabusa new mysite
+cd mysite
+hayabusa dev            # restarts on change; http://localhost:3000
+```
 
-**Limitations:** no SVG elements yet. During server rendering, a component receives `children` as HTML strings, not element objects.
+```
+mysite/
+  app.py              routes and the server entry point
+  models.py           ORM models
+  templates/          base.html, index.html
+  static/             served at /static
+  Dockerfile
+```
 
-## Configuration
+## Documentation
 
-| Setting | Default |
+| | |
 |---|---|
-| `WEB_CONCURRENCY` env, or `listen(workers=N)` | CPUs in the container quota, min 2 |
-| `listen(idle_timeout=, request_timeout=, write_timeout=, max_conn=, grace=)` | production-safe values |
-| `listen(access_log=True)` | off |
-| `listen(max_buffered=)` per-worker body budget | 16 MB; beyond it requests get 503 |
-| `listen(ws_ping=, ws_max_pending=)` | 20 s, 4 MB |
+| [Getting started](docs/getting-started.md) | install, hello world, project layout |
+| [Concurrency](docs/concurrency.md) | workers, inline handlers, `@threaded`, safety nets |
+| [Routing](docs/routing.md) | routes, parameters, sub-apps, middleware, errors |
+| [Requests and responses](docs/requests-and-responses.md) | the context, forms, uploads, cookies, streaming, static files |
+| [Templates](docs/templates.md) | syntax, layouts, escaping |
+| [ORM](docs/orm.md) | models, queries, relations, transactions, migrations |
+| [Middleware](docs/middleware.md) | security headers, CSRF, sessions, CORS |
+| [WebSockets](docs/websockets.md) | callbacks, publish/subscribe, authentication |
+| [Views](docs/views.md) | components rendered on the server and run in the browser |
+| [Testing](docs/testing.md) | in-process requests |
+| [Deployment](docs/deployment.md) | configuration, Docker, systemd, proxies, platforms |
+| [Benchmarks](docs/benchmarks.md) | results and method |
+| [Coming from Django](docs/from-django.md) | how the pieces map |
 
-SIGTERM, SIGINT and Ctrl-Break drain in-flight requests, then the server exits. A worker that crashes is restarted.
-
-## Docker
-
-```bash
-docker build -f deploy/Dockerfile -t fastframe .
-docker run -p 3000:3000 --cpus 1 -m 256m fastframe                 # fastview demo
-docker run -p 3000:3000 -e APP=chat.py fastframe                   # any app file
-PGPASSWORD=change-me docker compose -f deploy/compose.yml up --build   # ORM app + Postgres
-```
-
-Put nginx or Caddy in front for TLS. The server speaks plain HTTP/1.1 only.
-
-## Tests
+## Examples
 
 ```bash
-pip install -r requirements-dev.txt
-python3 test_fastview.py        # fastview, fake DOM (no deps)
-python3 test_ws.py              # WebSockets (interop test uses node if installed)
-python3 test_orm.py             # ORM on SQLite; Postgres cases need a server on 127.0.0.1:5433
-python3 test_ff2.py             # framework; Postgres cases need 127.0.0.1:5433 (users in the file)
-python3 fuzz_parser.py          # HTTP parser vs h11
-python3 soak.py                 # mixed hostile traffic
+python examples/api/app.py            # REST API on the ORM (SQLite by default)
+python examples/chat/app.py           # WebSocket chat rooms
+python examples/ssr/demo_server.py    # server-rendered components that hydrate in the browser
 ```
 
-## Benchmarks
+## Limits
 
-Measured on a 2-core Linux VM, with 2 workers per server and the load generator on the same cores. Expect different numbers on your hardware.
+- HTTP/1.1 only. Put a reverse proxy (Caddy, nginx, a cloud load balancer) in front for TLS, HTTP/2 and compression.
+- WebSocket publish/subscribe reaches the workers of one server. Bridge several servers through a broker.
+- On Windows, `select()` limits each worker to about 500 connections.
+- No admin interface, forms library or user system. See [Coming from Django](docs/from-django.md).
+- Hayabusa is a server, not a WSGI/ASGI application, so it does not run on per-request function platforms.
 
-| | fastframe2 | Starlette | Go net/http | Node http |
-|---|---|---|---|---|
-| text | 98k req/s | 13.6k | 72.7k | 86.5k |
-| json | 106k | 15.5k | 77.2k | 89.4k |
-| html (template) | 56k | 11.2k | 18.0k | 66.8k |
+## Repository layout
 
-| fastview SSR | fastview | React 19 SSR on Node |
-|---|---|---|
-| 20-row page, rendered every request | 15.7k | 19.4k |
-| static page | 93.4k | 54.7k |
-| same page with `revalidate=1` | 84.6k | — |
+```
+hayabusa/     the framework: server.py, orm.py, pg.py, templates.py, middleware.py, view.py, cli.py
+docs/         documentation
+examples/     runnable apps
+tests/        test suites, the HTTP parser fuzzer and the soak test
+bench/        benchmarks (bench/python compares Python frameworks)
+deploy/       Dockerfile and Compose file for the examples
+```
 
-Chat on WebSockets: 160k messages delivered per second at p99 14 ms, peaking at 317k/s, with no messages lost.
-
-To reproduce:
-- **Install:** `pip install -r requirements-dev.txt`. Build the Go server with `cd xlang/gonethttp && go build`, and install React with `npm i react react-dom` (or point `REACT_DIR` at an existing `node_modules`).
-- **Run:**
+## Development
 
 ```bash
-bash bench_final.sh     # text/json/html vs Starlette, Node, Go
-bash bench_fv.sh        # fastview SSR vs React
-bash chat_bench.sh      # WebSocket chat
+pip install -e . -r requirements-dev.txt
+bash tests/pg_setup.sh                # optional: the PostgreSQL the Postgres cases use
+python tests/test_app.py && python tests/test_server.py && python tests/test_ws.py
+python tests/test_orm.py && python tests/test_view.py
 ```
-
-Some benchmark routes in `bench_ff2.py` and `bench_starlette.py` query a Postgres server on :5433. The text, JSON and HTML routes don't need it.
-
-## Known limits
-
-- **Not supported:** HTTP/2 and TLS termination (use a reverse proxy).
-- **Pub/sub reach:** WebSocket pub/sub only reaches workers on one machine. Use Redis or NATS between machines.
-- **Untested:** fastview has not run in real Pyodide. Its browser path is tested against a fake DOM.
-- **Windows:** the Windows path is tested on Linux only. Connections may spread unevenly across workers on Windows.

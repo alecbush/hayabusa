@@ -1,0 +1,38 @@
+name: CI
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.10", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install -e .
+      - name: PostgreSQL for the Postgres cases
+        if: runner.os == 'Linux'
+        run: bash tests/pg_setup.sh "$RUNNER_TEMP/pg"
+      - run: python tests/test_app.py
+      - run: python tests/test_view.py
+      - run: python tests/test_orm.py
+      # these two drive the server with fork(), so they are POSIX-only; test_app.py covers Windows
+      - if: runner.os != 'Windows'
+        run: python tests/test_server.py
+      - if: runner.os != 'Windows'
+        run: python tests/test_ws.py
+      - name: HTTP parser fuzz against h11 (30 s)
+        if: runner.os == 'Linux'
+        run: pip install h11 && python tests/fuzz_parser.py 30

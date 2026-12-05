@@ -1,0 +1,85 @@
+# Concurrency: workers, inline handlers and `@threaded`
+
+Hayabusa is synchronous from top to bottom. There is no `async`, no `await`, and no event loop for you to manage. This page explains how it still serves thousands of connections, and the one decision you make per handler.
+
+## The model
+
+```
+                    master process: opens the port, starts workers, restarts them, watches for hangs
+                       |
+     +-----------------+-----------------+
+     |                 |                 |
+  worker 1          worker 2          worker N        one per usable CPU
+  event loop        event loop        event loop      accepts, parses, runs inline handlers, writes
+  thread pool       thread pool       thread pool     runs @threaded handlers and stream generators
+```
+
+Each worker is one process with one event loop. The loop does all the network I/O for the worker's connections without blocking. On Linux every worker has its own listening socket (`SO_REUSEPORT`), so the kernel spreads new connections evenly.
+
+## Inline handlers
+
+By default a handler runs on the event loop itself. Nothing is handed to another thread, which is why it is fast.
+
+The cost: while an inline handler runs, its worker does nothing else. Ten milliseconds in a handler is ten milliseconds in which that worker accepts no connection and answers no other request.
+
+Use inline handlers for work that never waits: reading the request, computing, rendering a template from data you already hold, returning cached values.
+
+## `@threaded` handlers
+
+```python
+from hayabusa import threaded
+
+@app.get("/orders/:id")
+@threaded
+def order(c):
+    return c.json(Order.objects.get(id=int(c.req.param("id"))))
+```
+
+A `@threaded` handler, together with the middleware in front of it, runs on the worker's thread pool. The event loop parks the connection, keeps serving everyone else, and sends the response when the handler returns. Requests pipelined on one connection are still answered in order.
+
+Mark a handler `@threaded` when it does anything that can wait:
+
+- a database query,
+- an HTTP call to another service,
+- reading or writing files,
+- `time.sleep()`, locks, queues, subprocesses.
+
+For an app where nearly every handler does this, set it once:
+
+```python
+app = Hayabusa(threaded=True)
+```
+
+The cost is a thread hand-off per request. In the [benchmarks](benchmarks.md) a trivial handler runs about three times slower threaded than inline, which is still faster than most frameworks run inline. Next to a database query the difference disappears.
+
+### Thread safety
+
+Threaded handlers in one worker run at the same time, so code they share must be thread-safe.
+
+- The [ORM](orm.md) gives each thread its own database connection. You do not need a lock around queries.
+- Module-level dicts and lists that handlers change need a `threading.Lock`.
+- Each worker is a separate process with its own memory. A cache held in a Python variable exists once per worker.
+
+The pool has 64 threads per worker by default (`app.listen(threads=64)`). Each thread that has used the database holds one connection, so the most connections an app opens is `workers x threads`. Lower `threads` if your database allows fewer.
+
+## Workers
+
+`app.listen()` chooses the number of workers in this order:
+
+1. `app.listen(workers=N)`
+2. the `WEB_CONCURRENCY` environment variable
+3. the CPUs the process may use: its affinity mask, capped by the container's CPU quota, with a minimum of two under a quota
+
+## Safety nets
+
+- **Crashed worker.** The master starts a replacement. If a worker dies within a second of starting, the master waits a second first, so a broken deploy does not spin.
+- **Hung worker.** Each worker stamps a heartbeat once a second. When an inline handler blocks or loops and the heartbeat is older than `worker_timeout` (30 seconds by default), the master kills that worker and starts a new one. `app.listen(worker_timeout=0)` turns this off.
+- **Dead master.** If the master is killed, the workers notice within a second and shut down, so a restart never leaves old workers serving the port.
+- **Slow or hostile clients.** A request must arrive within `request_timeout`, an idle connection is closed after `idle_timeout`, and a client that does not read is dropped after `write_timeout`. These cost the worker nothing while they wait.
+- **Memory.** Each worker holds at most `max_buffered` bytes of request bodies (16 MB by default) and answers 503 beyond that, instead of growing until the system kills it.
+
+A `@threaded` handler that never returns holds one pool thread forever, because Python cannot kill a thread. Give outgoing calls a timeout. The ORM does by default: 5 seconds to connect and 10 seconds per query on PostgreSQL.
+
+## What about `async`?
+
+Async frameworks handle many waiting requests on one thread, at the price of two kinds of function, async-only libraries, and one slow synchronous call stalling everything. Hayabusa makes the opposite trade: ordinary blocking code and any library you like, with threads for the handlers that wait. For WebSockets and streaming, where connections stay open for a long time, the event loop holds the connections and no thread is tied up while they are idle.

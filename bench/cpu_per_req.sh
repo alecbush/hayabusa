@@ -13,14 +13,14 @@ measure() {  # name pid port path
   after=$(tree_cpu $2)
   printf "%-12s %-6s %8s req/s  %6.1f us CPU/request\n" $1 $4 $rps $(echo "($after-$before)*1000000/$(getconf CLK_TCK)/($rps*4)" | bc -l)
 }
-pkill -f bench_ff2.py; pkill -f uvicorn; pkill gonethttp; pkill -f node-cluster; sleep 1
-python3 bench_ff2.py & A=$!
-python3 -m uvicorn bench_starlette:app --port 8001 --workers 2 --log-level error --no-access-log & B=$!
+pkill -f app_hayabusa.py; pkill -f uvicorn; pkill gonethttp; pkill -f node-cluster; sleep 1
+python3 app_hayabusa.py & A=$!
+python3 -m uvicorn app_starlette:app --port 8001 --workers 2 --log-level error --no-access-log & B=$!
 GOMAXPROCS=2 xlang/gonethttp/gonethttp & C=$!
 WORKERS=2 node xlang/node-cluster.js & D=$!
 sleep 5
 for p in /text /json /html; do
   measure hayabusa $A 8010 $p; measure starlette $B 8001 $p; measure go-net/http $C 8050 $p; measure node-http $D 8051 $p
 done
-measure ff2-jinja2 $A 8010 /html-jinja
+measure hb-jinja2 $A 8010 /html-jinja
 kill $A $B $C $D; pkill -f uvicorn; pkill -f node-cluster

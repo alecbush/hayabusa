@@ -1,7 +1,8 @@
-# Runtime needs nothing beyond Python 3.10+. These are only for tests and benchmarks.
-h11          # fuzz_parser.py differential oracle
-jinja2       # bench_ff2.py /html-jinja
-starlette    # comparison servers
+# Hayabusa itself needs nothing beyond Python 3.10+. These are only for tests and benchmarks.
+h11          # tests/fuzz_parser.py: the reference parser the HTTP parser is fuzzed against
+jinja2       # bench/app_hayabusa.py /html-jinja
+starlette    # bench/app_starlette.py, bench/st_chat.py
 uvicorn
-# Optional database drivers for orm.py (Postgres and SQLite need none):
+# The Python framework comparison has its own list: bench/python/requirements.txt
+# Optional database drivers for hayabusa.orm (PostgreSQL and SQLite need none):
 # pymysql  pyodbc  oracledb

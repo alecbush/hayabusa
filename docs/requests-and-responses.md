@@ -1,0 +1,106 @@
+# Requests and responses
+
+Every handler and middleware receives the context `c`. The request is at `c.req`, and the methods on `c` itself build the response.
+
+## Reading the request
+
+| Call | Returns |
+|---|---|
+| `c.req.method`, `c.req.path` | the method and the URL-decoded path |
+| `c.req.param("id")` | a path parameter; `c.req.param()` returns all of them |
+| `c.req.query("q")` | the first value of a query parameter, or `None`; `c.req.query()` returns a dict |
+| `c.req.queries("tag")` | every value of a repeated query parameter, as a list |
+| `c.req.header("User-Agent")` | a header, case-insensitive; `c.req.header()` returns a dict with lower-case names |
+| `c.req.cookie("sid")` | a cookie; `c.req.cookie()` returns a dict |
+| `c.req.json()` | the parsed JSON body; invalid JSON answers 400 |
+| `c.req.parseBody()` | a form body as a dict (URL-encoded or multipart) |
+| `c.req.text()` | the body as a string |
+| `c.req.body` | the raw body bytes |
+
+All values that come from the client are strings. Convert and validate them yourself:
+
+```python
+@app.get("/search")
+def search(c):
+    try:
+        page = max(int(c.req.query("page") or 1), 1)
+    except ValueError:
+        raise HTTPException(400, "page must be a number")
+    ...
+```
+
+### File uploads
+
+In a multipart form, a file field arrives as an `UploadFile` with `filename`, `content_type` and `data` (bytes).
+
+```python
+@app.post("/avatar")
+@threaded
+def avatar(c):
+    f = c.req.parseBody().get("file")
+    if not hasattr(f, "data") or f.content_type not in ("image/png", "image/jpeg"):
+        raise HTTPException(422, "send a PNG or JPEG in the 'file' field")
+    ...
+```
+
+`filename` is reduced to its base name, but it is still chosen by the client. Do not use it as a path on disk.
+
+A request body may be at most 10 MB by default; larger ones are answered with 413. Change the limit with `app.max_body = 50 * 1024 * 1024`. The whole body is held in memory, so send very large uploads straight to object storage instead.
+
+## Building the response
+
+| Call | Sends |
+|---|---|
+| `c.text("hi")` | `text/plain` |
+| `c.json({"ok": True})` | `application/json` |
+| `c.html("<p>hi</p>")` | `text/html` |
+| `c.render("page.html", title="Home")` | a [template](templates.md) from the `templates/` folder |
+| `c.body(data, content_type="image/png")` | bytes with the content type you name |
+| `c.redirect("/login")` | a 302 redirect; pass 303 after a form post |
+| `c.stream(generator)` | a body produced piece by piece |
+| `c.newResponse(b"", 204)` | a bare response with any status |
+
+`c.text`, `c.json`, `c.html` and `c.body` take an optional status and a dict of headers: `c.json({"error": "taken"}, 409, headers={"Retry-After": "5"})`.
+
+`c.header(name, value)` adds a response header; it also works in middleware after `next()`. `c.status(code)` sets the status for a builder called later without one. A header value that contains a line break raises `ValueError`, so client input cannot inject headers.
+
+### JSON
+
+`c.json()` serializes what the ORM returns without help: model instances become their fields, `datetime`, `date` and `time` become ISO 8601 strings, `Decimal` and `UUID` become strings, and bytes become base64.
+
+### Cookies
+
+```python
+c.cookie("theme", "dark", max_age=365 * 86400)
+c.cookie("theme", "", max_age=0)          # delete it
+```
+
+Cookies are `HttpOnly` and `SameSite=Lax` by default. Pass `secure=True` on HTTPS sites. The value must be plain cookie-safe ASCII. For anything else, and for values the visitor must not be able to change, use [sessions](middleware.md#sessions).
+
+### Streaming and server-sent events
+
+Pass a generator to `c.stream()`. Each piece is sent as soon as it is produced. The generator runs on the worker's thread pool, so it may wait between pieces.
+
+```python
+@app.get("/events")
+def events(c):
+    def feed():
+        try:
+            while True:
+                yield "data: %s\n\n" % json.dumps(next_event())    # may block
+        finally:
+            unsubscribe()          # runs when the client disconnects
+    return c.stream(feed(), content_type="text/event-stream")
+```
+
+When the client goes away, the generator is closed, so its `finally` blocks run.
+
+## Static files
+
+```python
+app.static("/static", "static")           # <app folder>/static/app.css -> /static/app.css
+```
+
+Responses carry an `ETag` and `Cache-Control: public, max-age=3600` (change it with `max_age=`), and a matching `If-None-Match` is answered with 304. Files above 4 MB are streamed. Dot-files and any path that leaves the folder get 404.
+
+This is meant for an app's own CSS, scripts and images. For large downloads or heavy static traffic, let the reverse proxy or a CDN serve the folder.

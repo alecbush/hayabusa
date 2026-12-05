@@ -23,7 +23,8 @@ def item(params, query):
     return next(r for r in ROWS if r["id"] == i) if 1 <= i <= len(ROWS) else {"name": "missing", "price": 0}
 
 
-view.mount(app, ui, "demo_ui", client=os.environ.get("CLIENT", "1") == "1")
+view.mount(app, ui, "demo_ui", client=os.environ.get("CLIENT", "1") == "1",
+           pyodide=os.environ.get("PYODIDE_URL", view.PYODIDE))  # PYODIDE_URL: a self-hosted pyodide.js
 app.get("/text", lambda c: c.text("Hello, World!"))
 
 if __name__ == "__main__":

@@ -10,6 +10,19 @@ from hayabusa import Hayabusa, HTTPException, serve
 
 PORT = 8020
 
+
+def _pg_up():
+    import socket
+    try:
+        socket.create_connection(("127.0.0.1", 5433), 0.5).close()
+        return True
+    except OSError:
+        return False
+
+
+PG_UP = _pg_up()  # tests/pg_setup.sh starts the Postgres these cases expect
+needs_pg = unittest.skipUnless(PG_UP, "no Postgres on 127.0.0.1:5433 (run tests/pg_setup.sh)")
+
 # ---- the app under test ---------------------------------------------------------
 app = Hayabusa()
 order = []
@@ -522,6 +535,7 @@ class Server(unittest.TestCase):
         for _ in range(4):  # both workers answer again
             self.assertEqual(status_of(raw_request(b"GET /pid HTTP/1.1\r\nHost: x\r\n\r\n")), 200)
 
+    @needs_pg
     def test_db_scram_tls_and_reconnect(self):
         r = raw_request(b"GET /db HTTP/1.1\r\nHost: x\r\n\r\n")
         self.assertEqual(status_of(r), 200, r)
@@ -533,6 +547,7 @@ class Server(unittest.TestCase):
 
 
 class Database(unittest.TestCase):
+    @needs_pg
     def test_query_timeout_marks_connection_broken(self):
         c = pg.PG(port=5433, query_timeout=0.5)
         t0 = time.time()

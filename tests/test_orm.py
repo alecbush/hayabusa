@@ -13,6 +13,19 @@ from hayabusa.orm import Q, F, Count, Sum, Avg, Min, Max
 UTC = dt.timezone.utc
 
 
+def _pg_up():
+    import socket
+    try:
+        socket.create_connection(("127.0.0.1", 5433), 0.5).close()
+        return True
+    except OSError:
+        return False
+
+
+PG_UP = _pg_up()  # tests/pg_setup.sh starts the Postgres these cases expect
+needs_pg = unittest.skipUnless(PG_UP, "no Postgres on 127.0.0.1:5433 (run tests/pg_setup.sh)")
+
+
 class Publisher(orm.Model):
     name = orm.Text(max_length=100, unique=True)
 
@@ -416,6 +429,7 @@ class Suite:
         self.assertEqual(Book.objects.count(), 4)
 
 
+@needs_pg
 class Integration(unittest.TestCase):
     def test_threads_and_server_json(self):
         import threading
@@ -458,6 +472,7 @@ class SQLiteTests(Suite, unittest.TestCase):
     url = "sqlite:///" + os.path.join(tempfile.mkdtemp(), "orm_test.db")
 
 
+@needs_pg
 class PostgresTests(Suite, unittest.TestCase):
     url = "postgresql://postgres@127.0.0.1:5433/postgres"
 

@@ -2,12 +2,12 @@
 # chat benchmark: fresh server per run; "lost" counts messages never delivered after a drain period
 cd "$(dirname "$0")"
 run() {  # workers clients rooms rate
-  pkill -f "chat.py"; sleep 1
-  (WORKERS=$1 PORT=3000 timeout -k 3 150 python3 chat.py >/dev/null 2>&1 &)
+  pkill -f "examples/chat/app.py"; sleep 1
+  (WORKERS=$1 PORT=3000 timeout -k 3 150 python3 ../examples/chat/app.py >/dev/null 2>&1 &)
   sleep 2
   printf "w=%s " "$1"
   timeout -k 3 120 python3 ws_bench.py --clients $2 --rooms $3 --rate $4 --seconds 8 --procs 2 || echo "(run failed)"
-  pkill -f chat.py; pkill -f ws_bench.py
+  pkill -f examples/chat/app.py; pkill -f ws_bench.py
 }
 echo "## many users, 1 msg/s each"
 run 2 1000 50 1

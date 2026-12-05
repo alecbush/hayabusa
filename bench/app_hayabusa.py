@@ -1,4 +1,4 @@
-"""hayabusa benchmark app (Hono style): same routes as bench_ff.py + bench_real_*.py"""
+"""Benchmark app for the cross-language comparison (bench_final.sh) and the soak test: plain routes, Postgres routes, an authenticated API."""
 import os
 import real
 from hayabusa import pg, templates as tpl

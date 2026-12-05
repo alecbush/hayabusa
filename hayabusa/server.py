@@ -417,12 +417,17 @@ def threaded(fn):
 
 class _Job:
     """a @threaded request parked in st.stream until a pool thread runs it"""
-    __slots__ = ("app", "route", "method", "target", "ver", "close", "head", "body")
+    __slots__ = ("app", "route", "method", "target", "ver", "close", "head", "body", "queued")
 
     def __call__(self):
         """-> (response bytes, body iterator or None, chunked?, close?)"""
         app, method = self.app, self.method
-        status, rbody, ctype, extra = app._run(self.route, method, self.head, self.body)
+        if time.monotonic() - self.queued > app._queue_timeout:
+            # every pool thread was busy for so long that the client has given up: shed the request
+            # instead of doing work nobody waits for (this is how an overloaded server recovers)
+            status, rbody, ctype, extra = 503, b"Service Unavailable", _TEXT, b"\r\nRetry-After: 5"
+        else:
+            status, rbody, ctype, extra = app._run(self.route, method, self.head, self.body)
         if status == 101:
             status, rbody, ctype, extra = 500, b"WebSocket routes cannot be @threaded", _TEXT, b""
         if app.access_log:
@@ -475,7 +480,7 @@ class Hayabusa:
         cache = "public, max-age=%d" % max_age
 
         def serve_file(c):
-            rel = c.req.path[len(prefix) + 1:]
+            rel = c.req.path[len(prefix) + 1:].replace("\\", "/")
             try:
                 full = os.path.realpath(os.path.join(root, rel))
                 if (not rel or any(part.startswith(".") for part in rel.split("/"))
@@ -639,7 +644,6 @@ class Hayabusa:
             except Exception:
                 log.exception("onError handler failed")
                 res = (500, b"Internal Server Error", _TEXT)
-                c._hdrs = None
         return res[0], res[1], res[2], b"".join(c._hdrs) if c._hdrs else b""
 
     def _respond(self, method, ver, close, status, rbody, ctype, extra):
@@ -666,6 +670,7 @@ class Hayabusa:
     max_body = 10 * 1024 * 1024
     max_header = 16 * 1024
     max_headers = 100
+    _queue_timeout = 30.0  # longest a @threaded request may wait for a pool thread; _loop sets it to request_timeout
 
     def _process(self, st, force_close=False):
         """consume complete requests from st.buf -> (response bytes, close?)"""
@@ -747,7 +752,7 @@ class Hayabusa:
             if route[0] in self._pooled:  # @threaded: park the connection; a pool thread runs the handler
                 job = st.stream = _Job()
                 job.app, job.route, job.method, job.target, job.ver = self, route, method, target, ver
-                job.close, job.head, job.body = close or force_close, head, body
+                job.close, job.head, job.body, job.queued = close or force_close, head, body, time.monotonic()
                 st.buf = buf
                 return b"".join(out), False
             status, rbody, ctype, extra = self._run(route, method, head, body)
@@ -853,6 +858,7 @@ class Hayabusa:
         self._freeze()
         self.access_log = access_log
         self._logbuf = []
+        self._queue_timeout = request_timeout
         if heartbeat:
             heartbeat[0][heartbeat[1]] = time.monotonic()
         max_conn = max_conn or (500 if os.name == "nt" else 10000)  # Windows select() caps near 512 sockets
@@ -1037,7 +1043,7 @@ class Hayabusa:
                             st.stream = None
                             continue
                         if kind == 2:
-                            log.error("stream generator failed", exc_info=val)
+                            log.error("threaded handler or stream generator failed", exc_info=val)
                             st.stream = None
                             drop(st)  # status already sent: closing is the only honest signal left
                             continue
@@ -1139,7 +1145,16 @@ class Hayabusa:
                     else:
                         st.buf += data
                 st.last = now
-                out, st.close = process(st, stopping)
+                try:
+                    out, st.close = process(st, stopping)
+                except Exception:  # e.g. a handler returned a malformed response: lose this connection, not the worker
+                    log.exception("request processing failed")
+                    try:
+                        s.send(_error(500))
+                    except OSError:
+                        pass
+                    drop(st)
+                    continue
                 if st.ws_accept is not None:  # upgraded: send the 101, open the socket, read any early frames
                     st.ws = WebSocket(st, hub, st.ws_accept)
                     st.ws_accept = None
@@ -1673,6 +1688,9 @@ def _default_not_found(c):
 
 def _default_on_error(err, c):
     log.error("unhandled error on %s %s", c.req.method, c.req.path, exc_info=err)
+    if c.app is not None and c.app.debug:  # development only: show the traceback in the browser
+        import traceback
+        return c.text("".join(traceback.format_exception(err)), 500)
     return c.text("Internal Server Error", 500)
 
 

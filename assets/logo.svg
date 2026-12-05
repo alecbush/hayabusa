@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-labelledby="t">
+  <title id="t">Hayabusa: the head of a peregrine falcon</title>
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1e1b4b"/>
+      <stop offset="1" stop-color="#0b1020"/>
+    </linearGradient>
+    <linearGradient id="head" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#fde047"/>
+      <stop offset=".55" stop-color="#fb923c"/>
+      <stop offset="1" stop-color="#ef4444"/>
+    </linearGradient>
+    <clipPath id="tile"><rect width="128" height="128" rx="28"/></clipPath>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="url(#sky)"/>
+  <g clip-path="url(#tile)">
+    <!-- head and neck, facing right -->
+    <path fill="url(#head)" d="M24 128C22 92 32 52 62 39 77 33 91 38 98 50L95 65C91 75 86 86 84 98 82 108 84 118 88 128Z"/>
+    <!-- hooked beak -->
+    <path fill="#fde047" d="M97 48C105 49 112 56 110 72 107 66 102 64 94 65Z"/>
+    <!-- eye under a flat brow, and the dark stripe below it that marks a peregrine -->
+    <path fill="#0b1020" d="M71 49 90 47C90 56 84 61 78 59 74 58 71 54 71 49Z"/>
+    <circle cx="83" cy="52" r="1.7" fill="#fde047"/>
+    <path fill="#0b1020" d="M70 62C75 64 79 64 82 63 81 76 76 88 67 98 66 86 67 73 70 62Z"/>
+    <!-- speed: air streaks off the back of the neck -->
+    <path d="M6 74h36M0 90h36M6 106h30" stroke="#17143c" stroke-width="7" stroke-linecap="round"/>
+    <path d="M6 74h12M0 90h10M6 106h8" stroke="#fde047" stroke-width="3" stroke-linecap="round" opacity=".55"/>
+  </g>
+</svg>

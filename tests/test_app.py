@@ -96,6 +96,21 @@ class AppTests(unittest.TestCase):
         st, h, b = self.app.request("/hello")
         self.assertEqual((st, h["content-type"], b), (201, "text/html; charset=UTF-8", b"<p>&lt;x&gt; ok</p>"))
 
+    def test_stale_queued_request_is_shed(self):
+        ran = []
+        self.app.get("/t", threaded(lambda c: ran.append(1) or c.text("x")))
+        self.assertEqual(self.app.request("/t")[0], 200)
+        self.app._queue_timeout = -1  # as if it had waited too long for a pool thread
+        st, h, _ = self.app.request("/t")
+        self.assertEqual((st, h["retry-after"], len(ran)), (503, "5", 1))
+
+    def test_debug_shows_tracebacks_only_when_on(self):
+        for debug, shown in ((False, False), (True, True)):
+            app = Hayabusa(debug=debug)
+            app.get("/boom", lambda c: 1 / 0)
+            st, _, b = app.request("/boom")
+            self.assertEqual((st, b"ZeroDivisionError" in b), (500, shown))
+
     def test_root_defaults_to_the_calling_file(self):
         self.assertEqual(Hayabusa().root, os.path.dirname(os.path.abspath(__file__)))
 
@@ -264,6 +279,10 @@ def tstream(c):
             yield part
     return c.stream(gen())
 
+@app.get("/malformed")
+def malformed(c):
+    return (200, b"two-tuple")
+
 @app.get("/block")
 def block(c):
     with open(sys.argv[3], "w") as f:
@@ -347,6 +366,16 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(len(bodies), 5, got)
         self.assertEqual((bodies[0], bodies[1], bodies[2], bodies[4]), (b"slow", b"pong", b"abc", b"pong"))
         self.assertIn(b"1\r\na\r\n1\r\nb\r\n1\r\nc\r\n0\r\n\r\n", got)
+
+    def test_malformed_response_costs_one_connection_not_the_worker(self):
+        before, deadline = set(), time.time() + 20
+        while len(before) < self.workers and time.time() < deadline:  # a few requests need not reach every worker
+            before.add(int(self.get("/pid")[1]))
+        self.assertEqual(len(before), self.workers)
+        for _ in range(4):
+            self.assertEqual(self.get("/malformed")[0], 500)
+        time.sleep(1.5)  # long enough for the master to have replaced a worker that died
+        self.assertLessEqual({int(self.get("/pid")[1]) for _ in range(20)}, before)  # a replacement has a new pid
 
     def test_client_leaves_while_its_handler_runs(self):
         for _ in range(20):

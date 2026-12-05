@@ -1,0 +1,28 @@
+# Hayabusa documentation
+
+Hayabusa (隼, the peregrine falcon) is a fast, fully synchronous Python web framework with no dependencies.
+
+## Start here
+
+- [Getting started](getting-started.md): install, hello world, project layout
+- [Concurrency](concurrency.md): workers, inline handlers and `@threaded`. Read this before writing a real app.
+
+## Building an app
+
+- [Routing](routing.md): routes, parameters, sub-apps, middleware, errors
+- [Requests and responses](requests-and-responses.md): the context `c`, forms, uploads, cookies, streaming, static files
+- [Templates](templates.md): HTML templates with layouts
+- [ORM](orm.md): models, queries, relations, transactions, migrations
+- [Middleware](middleware.md): security headers, CSRF, sessions, CORS
+- [WebSockets](websockets.md): live connections and publish/subscribe across workers
+- [Views](views.md): components rendered on the server and run in the browser
+- [Testing](testing.md): in-process requests
+
+## Running it
+
+- [Deployment](deployment.md): configuration, health checks, shutdown, Docker, systemd, reverse proxies, platforms
+- [Benchmarks](benchmarks.md): numbers against other Python frameworks, and how to reproduce them
+
+## Background
+
+- [Coming from Django](from-django.md): how the pieces map, and what is not included

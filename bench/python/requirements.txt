@@ -1,0 +1,20 @@
+# Frameworks and servers compared in bench/python/run.py. Install into a virtualenv, not system-wide.
+django
+flask
+falcon
+bottle
+fastapi
+starlette
+litestar
+blacksheep
+sanic
+aiohttp
+tornado
+robyn
+socketify
+gunicorn
+uvicorn
+uvloop
+httptools
+granian
+jinja2

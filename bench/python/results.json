@@ -1,0 +1,246 @@
+{
+ "python": "3.13.18",
+ "cpus": 4,
+ "rows": [
+  {
+   "framework": "hayabusa",
+   "server": "built in",
+   "/text": 109794,
+   "/text p99 ms": 3.08,
+   "/json": 89425,
+   "/json p99 ms": 1.88,
+   "/html": 45540,
+   "/html p99 ms": 3.09
+  },
+  {
+   "framework": "hayabusa, @threaded handlers",
+   "server": "built in",
+   "/text": 38835,
+   "/text p99 ms": 6.43,
+   "/json": 43428,
+   "/json p99 ms": 4.43,
+   "/html": 30318,
+   "/html p99 ms": 7.9
+  },
+  {
+   "framework": "hayabusa + orjson",
+   "server": "built in",
+   "/text": 106136,
+   "/text p99 ms": 3.06,
+   "/json": 108770,
+   "/json p99 ms": 1.42,
+   "/html": 43127,
+   "/html p99 ms": 3.52
+  },
+  {
+   "framework": "django",
+   "server": "gunicorn gthread",
+   "/text": 9437,
+   "/text p99 ms": 46.6,
+   "/json": 8925,
+   "/json p99 ms": 48.12,
+   "/html": 3245,
+   "/html p99 ms": 95.01
+  },
+  {
+   "framework": "django",
+   "server": "granian",
+   "/text": 15001,
+   "/text p99 ms": 24.18,
+   "/json": 13098,
+   "/json p99 ms": 26.54,
+   "/html": 3106,
+   "/html p99 ms": 100.64
+  },
+  {
+   "framework": "flask",
+   "server": "gunicorn gthread",
+   "/text": 9227,
+   "/text p99 ms": 46.98,
+   "/json": 7815,
+   "/json p99 ms": 53.35,
+   "/html": 5748,
+   "/html p99 ms": 68.18
+  },
+  {
+   "framework": "flask",
+   "server": "granian",
+   "/text": 13517,
+   "/text p99 ms": 24.75,
+   "/json": 12858,
+   "/json p99 ms": 25.4,
+   "/html": 9575,
+   "/html p99 ms": 33.65
+  },
+  {
+   "framework": "falcon",
+   "server": "gunicorn gthread",
+   "/text": 16448,
+   "/text p99 ms": 30.5,
+   "/json": 14373,
+   "/json p99 ms": 32.08,
+   "/html": 10728,
+   "/html p99 ms": 39.96
+  },
+  {
+   "framework": "falcon",
+   "server": "granian",
+   "/text": 62327,
+   "/text p99 ms": 8.61,
+   "/json": 51002,
+   "/json p99 ms": 12.43,
+   "/html": 17423,
+   "/html p99 ms": 20.86
+  },
+  {
+   "framework": "bottle",
+   "server": "gunicorn gthread",
+   "/text": 14214,
+   "/text p99 ms": 34.11,
+   "/json": 12153,
+   "/json p99 ms": 41.1,
+   "/html": 10031,
+   "/html p99 ms": 48.53
+  },
+  {
+   "framework": "bottle",
+   "server": "granian",
+   "/text": 53110,
+   "/text p99 ms": 16.16,
+   "/json": 51232,
+   "/json p99 ms": 16.2,
+   "/html": 17274,
+   "/html p99 ms": 21.86
+  },
+  {
+   "framework": "fastapi",
+   "server": "uvicorn",
+   "/text": 19618,
+   "/text p99 ms": 6.58,
+   "/json": 17726,
+   "/json p99 ms": 7.99,
+   "/html": 12776,
+   "/html p99 ms": 12.29
+  },
+  {
+   "framework": "fastapi",
+   "server": "granian",
+   "/text": 16840,
+   "/text p99 ms": 9.69,
+   "/json": 15050,
+   "/json p99 ms": 12.11,
+   "/html": 11919,
+   "/html p99 ms": 11.05
+  },
+  {
+   "framework": "starlette",
+   "server": "uvicorn",
+   "/text": 69193,
+   "/text p99 ms": 2.05,
+   "/json": 59733,
+   "/json p99 ms": 2.64,
+   "/html": 26324,
+   "/html p99 ms": 5.86
+  },
+  {
+   "framework": "starlette",
+   "server": "granian",
+   "/text": 47585,
+   "/text p99 ms": 3.06,
+   "/json": 41311,
+   "/json p99 ms": 3.52,
+   "/html": 23405,
+   "/html p99 ms": 7.95
+  },
+  {
+   "framework": "litestar",
+   "server": "uvicorn",
+   "/text": 39518,
+   "/text p99 ms": 4.0,
+   "/json": 37462,
+   "/json p99 ms": 4.03,
+   "/html": 20098,
+   "/html p99 ms": 6.88
+  },
+  {
+   "framework": "litestar",
+   "server": "granian",
+   "/text": 35492,
+   "/text p99 ms": 4.26,
+   "/json": 31939,
+   "/json p99 ms": 5.1,
+   "/html": 16910,
+   "/html p99 ms": 9.28
+  },
+  {
+   "framework": "blacksheep",
+   "server": "uvicorn",
+   "/text": 75741,
+   "/text p99 ms": 2.48,
+   "/json": 72345,
+   "/json p99 ms": 2.18,
+   "/html": 28331,
+   "/html p99 ms": 5.18
+  },
+  {
+   "framework": "blacksheep",
+   "server": "granian",
+   "/text": 53153,
+   "/text p99 ms": 2.72,
+   "/json": 47282,
+   "/json p99 ms": 3.14,
+   "/html": 26333,
+   "/html p99 ms": 6.57
+  },
+  {
+   "framework": "sanic",
+   "server": "built in",
+   "/text": 60666,
+   "/text p99 ms": 2.46,
+   "/json": 56922,
+   "/json p99 ms": 2.5,
+   "/html": 27255,
+   "/html p99 ms": 5.36
+  },
+  {
+   "framework": "aiohttp",
+   "server": "gunicorn uvloop worker",
+   "/text": 70293,
+   "/text p99 ms": 1.89,
+   "/json": 58554,
+   "/json p99 ms": 2.48,
+   "/html": 27289,
+   "/html p99 ms": 5.36
+  },
+  {
+   "framework": "tornado",
+   "server": "built in",
+   "/text": 11821,
+   "/text p99 ms": 8.45,
+   "/json": 12418,
+   "/json p99 ms": 9.15,
+   "/html": 9958,
+   "/html p99 ms": 11.18
+  },
+  {
+   "framework": "robyn",
+   "server": "built in (Rust)",
+   "/text": 38614,
+   "/text p99 ms": 2.64,
+   "/json": 38635,
+   "/json p99 ms": 2.53,
+   "/html": 20089,
+   "/html p99 ms": 6.12
+  },
+  {
+   "framework": "socketify",
+   "server": "built in (C++)",
+   "/text": 138956,
+   "/text p99 ms": 1.06,
+   "/json": 97526,
+   "/json p99 ms": 2.09,
+   "/html": 28910,
+   "/html p99 ms": 3.67
+  }
+ ]
+}

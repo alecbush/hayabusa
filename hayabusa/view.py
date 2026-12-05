@@ -1050,6 +1050,9 @@ class _Page:
     __slots__ = ("status", "title", "body", "data")
 
 
+_render_lock = None  # set by mount(): loaders run on pool threads, rendering is serialized
+
+
 def render_page(ui, path, query=None):
     """server: resolve + load + render. Returns _Page (status 404 when no route matches)."""
     p = _Page()
@@ -1061,11 +1064,16 @@ def render_page(ui, path, query=None):
     loc = _Loc()
     loc.path, loc.route, loc.params, loc.data = path, r, params, data
     global _location
-    saved, _location = _location, Signal(loc)  # per-render location (SSR is one request at a time per worker)
+    lock = _render_lock  # the renderer keeps its state in module globals: one render at a time per worker
+    if lock:
+        lock.acquire()
+    saved, _location = _location, Signal(loc)
     try:
         p.body = render_to_string(h(_Root, {"ui": ui}))
     finally:
         _location = saved
+        if lock:
+            lock.release()
     t = r.title
     p.status, p.title, p.data = 200, (t(data) if callable(t) else t), data
     return p
@@ -1075,9 +1083,15 @@ def mount(app, ui, module, attr="ui", client=True, pyodide=PYODIDE, extra_module
     """register every page of `ui` on a hayabusa Hayabusa app, plus:
       GET /_fv/data?p=/path  -> {"path", "title", "data"} for client navigation
       GET /_fv/src/<m>.py    -> hayabusa.view + the shared UI module (only those) for Pyodide
-    module: import name of the file that defines `ui` (it must import nothing server-only)."""
+    module: import name of the file that defines `ui` (it must import nothing server-only).
+    Register loaders before calling mount(): a page with a loader is served as a @threaded handler,
+    so the loader may query a database without stalling the worker."""
     import importlib
+    import threading
     import time
+    global _render_lock
+    if _render_lock is None:
+        _render_lock = threading.Lock()
     from urllib.parse import parse_qsl
     srcs = {}
     for m in (__name__, module, *extra_modules):
@@ -1119,6 +1133,8 @@ def mount(app, ui, module, attr="ui", client=True, pyodide=PYODIDE, extra_module
                 ttl = 1e12  # static page: render once per worker
             status, body = cached(path, ttl, lambda: html_for(path, c.req.query() if q else None))
             return c.body(body, status, content_type="text/html; charset=UTF-8")
+        if r.loader is not None:
+            handler._threaded = True
         return handler
 
     def data_handler(c):
@@ -1144,6 +1160,7 @@ def mount(app, ui, module, attr="ui", client=True, pyodide=PYODIDE, extra_module
         return c.body(srcs[name[:-3]], content_type="text/x-python; charset=UTF-8",
                       headers={"Cache-Control": "no-cache"})
 
+    data_handler._threaded = True  # it runs loaders
     for r in ui.routes:
         app.get(r.path)(page_handler(r))
     app.get("/_fv/data")(data_handler)
