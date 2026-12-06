@@ -134,6 +134,9 @@ class TicketV3(orm.Model):
     rank = orm.Int()
 
 
+PRE = orm.table("mf_pre", {"id": orm.AutoField(), "n": orm.Int(null=True)})
+
+
 class IxV1(orm.Model):
     __table__ = "mf_ix"
     a = orm.Int(null=True)
@@ -503,9 +506,9 @@ class Suite:
             orm.upgrade(d, db)
         self.assertEqual(orm.diff(v1, db), {"missing_tables": [], "missing_columns": {}, "extra_columns": {}})  # rolled back
         os.remove(os.path.join(d, "0002_unsafe.py"))
-        # so retire it first: tickets move to "open", then the row goes
-        self.assertEqual(os.path.basename(orm.make_retirement(v2, StatusV2, "old", "open", path=d)),
-                         "0002_retire_mf_statuses_old.py")
+        # so retire it first, by hand: tickets move to "open", then the row goes (key and refs from the models)
+        with open(os.path.join(d, "0002_retire_mf_statuses_old.py"), "w") as f:
+            f.write("from hayabusa import orm\n\nup = [orm.Retire('mf_statuses', 'old', 'open')]\ndown = None\n")
         self.assertEqual(os.path.basename(orm.make_migration(v2, "Add note", d)), "0003_add_note.py")
         self.assertIsNone(orm.make_migration(v2, path=d))
         self.assertEqual(list(orm.upgrade(d, db, dry_run=True)), ["0002_retire_mf_statuses_old", "0003_add_note"])
@@ -578,6 +581,39 @@ class Suite:
         self.assertEqual(orm.upgrade(d, db), ["0001_initial", "0002_two"])
         for tname in ("mf_ix", "orm_migrations"):
             db.execute("DROP TABLE %s" % db.dialect.quote(tname))
+
+    def test_preconditions(self):
+        db, q = self.db, self.db.dialect.quote
+        for tname in ("mf_pre", "orm_migrations"):
+            if db.execute(db.dialect.columns_sql(), [tname]).rows:
+                db.execute("DROP TABLE %s" % q(tname))
+        orm.migrate([PRE], db)  # the database already has the table that 0001 creates
+        count = "SELECT COUNT(*) FROM %s" % q("mf_pre")
+        steps = [
+            orm.Migration("0001_create", orm.CreateTables(PRE), down=[orm.DropTable("mf_pre")],
+                          pre=[orm.Not(orm.TableExists("mf_pre"))], on_fail="mark_ran"),
+            orm.Migration("0002_later", orm.RunSQL("SELECT nope"), pre=[lambda db: False], on_fail="skip"),
+            orm.Migration("0003_fill", orm.RunSQL("INSERT INTO %s (%s) VALUES (1)" % (q("mf_pre"), q("n"))),
+                          down=[orm.RunSQL("DELETE FROM %s" % q("mf_pre"))],
+                          pre=[orm.ColumnExists(PRE, "n"), orm.SQLCheck(count, 0)]),
+            orm.Migration("0004_halt", orm.RunSQL("SELECT nope"), pre=[orm.SQLCheck(count, 0)]),
+        ]
+        self.assertEqual(orm.upgrade(steps[:3], db), ["0001_create", "0003_fill"])
+        self.assertEqual(orm.upgrade(steps[:3], db), [])                      # 0002 stays pending
+        self.assertEqual(list(orm.upgrade(steps[:3], db, dry_run=True)), ["0002_later"])
+        self.assertEqual(db.execute(count).rows[0][0], 1)
+        with self.assertRaises(orm.PreconditionFailed):
+            orm.upgrade(steps, db)
+        self.assertNotIn("0004_halt", orm._applied(db))
+        self.assertEqual(orm.downgrade(steps, db, dry_run=True, to="base"),
+                         {"0003_fill": ["DELETE FROM %s" % q("mf_pre")], "0001_create": []})
+        self.assertEqual(orm.downgrade(steps, db, to="base"), ["0003_fill", "0001_create"])
+        self.assertEqual(db.execute(count).rows[0][0], 0)                     # the table 0001 never made is kept
+        self.assertEqual(orm._applied(db), {})
+        with self.assertRaises(ValueError):
+            orm.Migration("x", on_fail="warn")
+        for tname in ("mf_pre", "orm_migrations"):
+            db.execute("DROP TABLE %s" % q(tname))
 
     def test_retire_merges_many_to_many_links(self):
         a, b = Label.objects.create(name="a"), Label.objects.create(name="b")

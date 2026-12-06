@@ -36,6 +36,7 @@ import copy
 import datetime as _dt
 import decimal as _decimal
 import json as _json
+import logging
 import os
 import re
 import runpy
@@ -50,7 +51,7 @@ __all__ = ["connect", "Database", "Model", "Int", "BigInt", "Float", "Decimal", 
            "migrate", "drop_tables", "diff", "Migration", "apply_migrations", "RenameColumn", "DropColumn",
            "AlterColumn", "RenameTable", "DropTable", "AddIndex", "CreateTables", "RunSQL", "RebuildTable",
            "upgrade", "downgrade", "DropIndex", "RunPython", "Seed", "Retire", "table", "make_migration",
-           "make_retirement",
+           "TableExists", "ColumnExists", "SQLCheck", "Not", "PreconditionFailed",
            "ValidationError", "DoesNotExist", "MultipleObjectsReturned",
            "IntegrityError", "DatabaseError"]
 
@@ -71,6 +72,10 @@ class MultipleObjectsReturned(Exception):
     pass
 
 
+class PreconditionFailed(Exception):
+    """a migration's precondition is false and its on_fail is halt"""
+
+
 class ValidationError(ValueError):
     def __init__(self, errors):
         super().__init__("; ".join("%s: %s" % kv for kv in errors.items()))
@@ -80,6 +85,7 @@ class ValidationError(ValueError):
 _NOTSET = object()
 FAIL_FAST_SECONDS = 2.0  # after a failed connect, fail at once for this long instead of waiting again
 _UTC = _dt.timezone.utc
+_log = logging.getLogger("hayabusa")
 
 
 # =====================================================================================================
@@ -2431,29 +2437,31 @@ class Seed(Operation):
 
 
 class Retire(Operation):
-    """retire a record that other rows point at: Retire(Status, "legacy", "closed") moves every foreign key
+    """retire a record that other rows point at: Retire("statuses", "legacy", "closed") moves every foreign key
     from the old record to the new one, then deletes the old record. Without a new record it only deletes,
     and refuses while anything still references the old one.
 
-    refs lists the foreign keys to move as (table, column) tuples. A third item names the other column of a
-    unique pair (a many-to-many link): links the new record already has are dropped, not duplicated. Left
-    out, refs are the foreign keys of every model loaded when the migration runs; `hayabusa retire` writes
-    them into the file, so the migration does not depend on later models."""
+    key is the table's primary key column and refs the foreign keys to move, as (table, column) tuples. A
+    third item names the other column of a unique pair (a many-to-many link): links the new record already
+    has are dropped, not duplicated. Left out, both come from the models loaded when the migration runs."""
 
     def __init__(self, model_or_table, old, new=None, key=None, refs=None):
         self.table, self.old, self.new, self.refs = _table(model_or_table), old, new, refs
-        self.key = key or ("id" if isinstance(model_or_table, str) else model_or_table._meta.pk.column)
+        self.key = key or (None if isinstance(model_or_table, str) else model_or_table._meta.pk.column)
 
     def _refs(self):
-        if self.refs is None:
-            self.refs = _refs(_state([m for n, m in list(Model._registry.items()) if not n.startswith("table:")]),
-                              self.table)
+        if self.refs is None or self.key is None:
+            state = _state([m for n, m in list(Model._registry.items()) if not n.startswith("table:")])
+            cols = state.get(self.table, {"cols": {}})["cols"]
+            self.key = self.key or next((c for c, f in cols.items() if f.primary_key), "id")
+            self.refs = _refs(state, self.table) if self.refs is None else self.refs
         return self.refs
 
     def sql(self, db):
         q = db.dialect.quote
+        refs = self._refs()
         old, new, out = _literal(self.old), self.new is not None and _literal(self.new), []
-        for t, c, *pair in self._refs() if new else ():
+        for t, c, *pair in refs if new else ():
             t, c = q(t), q(c)
             for o in map(q, pair):  # (the double SELECT is for MySQL, which cannot read the table it deletes from)
                 out.append("DELETE FROM %s WHERE %s = %s AND %s IN (SELECT %s FROM (SELECT %s FROM %s WHERE %s = %s) dup)"
@@ -2473,19 +2481,71 @@ class Retire(Operation):
         _entry(state, self.table)["seed"].pop(self.old, None)
 
 
-class Migration:
-    """Migration(name, *operations, down=[operations that undo them]). Without down it cannot be reverted."""
+class Precondition:
+    """a check a migration runs before its operations: call it with the database -> true or false.
+    A plain function fn(db) works as a precondition too."""
 
-    def __init__(self, name, *operations, down=None):
+    def __call__(self, db):
+        raise NotImplementedError
+
+    __repr__ = Operation.__repr__
+
+
+class TableExists(Precondition):
+    def __init__(self, model_or_table):
+        self.table = _table(model_or_table)
+
+    def __call__(self, db):
+        return bool(db.execute(db.dialect.columns_sql(), [self.table]).rows)
+
+
+class ColumnExists(Precondition):
+    def __init__(self, model_or_table, column):
+        self.table, self.column = _table(model_or_table), column
+
+    def __call__(self, db):
+        return self.column.lower() in {r[0].lower() for r in db.execute(db.dialect.columns_sql(), [self.table]).rows}
+
+
+class SQLCheck(Precondition):
+    """SQLCheck("SELECT COUNT(*) FROM tickets WHERE status_id = 'legacy'", 0): true when the first value the
+    query returns equals expect"""
+
+    def __init__(self, sql, expect):
+        self.sql, self.expect = sql, expect
+
+    def __call__(self, db):
+        rows = db.execute(self.sql).rows
+        return bool(rows) and rows[0][0] == self.expect
+
+
+class Not(Precondition):
+    def __init__(self, pre):
+        self.pre = pre
+
+    def __call__(self, db):
+        return not self.pre(db)
+
+
+class Migration:
+    """Migration(name, *operations, down=[operations that undo them], pre=[preconditions], on_fail="halt").
+    Without down it cannot be reverted. When a precondition is false, on_fail decides: "halt" raises
+    PreconditionFailed, "skip" leaves the migration pending (it is checked again next time), "mark_ran"
+    records it as applied without running it."""
+
+    def __init__(self, name, *operations, down=None, pre=(), on_fail="halt"):
         if not name or len(name) > 200:
             raise ValueError("migration name must be 1-200 characters")
-        self.name, self.operations, self.down = name, operations, down
+        if on_fail not in ("halt", "skip", "mark_ran"):
+            raise ValueError("on_fail must be 'halt', 'skip' or 'mark_ran'")
+        self.name, self.operations, self.down, self.pre, self.on_fail = name, operations, down, pre, on_fail
 
 
 class _AppliedMigration(Model):
     __table__ = "orm_migrations"
     name = Text(max_length=200, primary_key=True)
     applied = DateTime(auto_now_add=True)
+    ran = Bool(default=True)  # false: recorded by on_fail="mark_ran", its operations never ran
 
 
 def _load(migrations):
@@ -2497,7 +2557,8 @@ def _load(migrations):
         out = []
         for stem in _stems(migrations):
             ns = runpy.run_path(os.path.join(migrations, stem + ".py"))
-            out.append(Migration(stem, *ns.get("up", ()), down=ns.get("down")))
+            out.append(Migration(stem, *ns.get("up", ()), down=ns.get("down"), pre=ns.get("pre", ()),
+                                 on_fail=ns.get("on_fail", "halt")))
     if len({m.name for m in out}) != len(out):
         raise ValueError("duplicate migration names")
     return out
@@ -2516,8 +2577,9 @@ def _find(migs, to):
 
 
 def _applied(db):
+    """-> {name: whether its operations ran}"""
     migrate([_AppliedMigration], db)
-    return set(QuerySet(_AppliedMigration, db).values_list("name", flat=True))
+    return {n: bool(r) for n, r in QuerySet(_AppliedMigration, db).values_list("name", "ran")}
 
 
 def _run(db, name, ops, up):
@@ -2546,7 +2608,8 @@ def upgrade(migrations, db=None, dry_run=False, to=None):
     """apply each migration not yet recorded, in order -> names applied (or, with dry_run, {name: [sql]}).
     migrations is a list of Migration or the path of a folder of migration files; `to` stops after that one.
     Each migration runs in one transaction on PostgreSQL, SQLite and SQL Server (all-or-nothing). MySQL and
-    Oracle commit DDL immediately, so a failure there can leave a migration half-applied."""
+    Oracle commit DDL immediately, so a failure there can leave a migration half-applied.
+    Preconditions are checked when a migration is about to run; dry_run does not check them."""
     db = _db(db)
     migs = _load(migrations)
     if to is not None:
@@ -2555,9 +2618,21 @@ def upgrade(migrations, db=None, dry_run=False, to=None):
     pending = [m for m in migs if m.name not in done]
     if dry_run:
         return {m.name: [s for op in m.operations for s in op.sql(db)] for m in pending}
+    out = []
     for m in pending:
-        _run(db, m.name, m.operations, True)
-    return [m.name for m in pending]
+        failed = next((p for p in m.pre if not p(db)), None)
+        if failed is None:
+            _run(db, m.name, m.operations, True)
+        elif m.on_fail == "halt":
+            raise PreconditionFailed("migration %s: precondition %r is false" % (m.name, failed))
+        elif m.on_fail == "skip":
+            _log.warning("migration %s skipped: precondition %r is false", m.name, failed)
+            continue
+        else:
+            _log.warning("migration %s marked as applied without running: precondition %r is false", m.name, failed)
+            _AppliedMigration(name=m.name, ran=False).save(db)
+        out.append(m.name)
+    return out
 
 
 apply_migrations = upgrade  # the name it had before downgrade() existed
@@ -2573,12 +2648,12 @@ def downgrade(migrations, db=None, dry_run=False, to=None):
     todo = [m for m in (migs if to in (None, "base") else migs[migs.index(_find(migs, to)) + 1:]) if m.name in done]
     todo = todo[::-1][:1] if to is None else todo[::-1]
     for m in todo:
-        if m.down is None:
+        if m.down is None and done[m.name]:
             raise ValueError("migration %s has no down operations: it cannot be reverted" % m.name)
-    if dry_run:
-        return {m.name: [s for op in m.down for s in op.sql(db)] for m in todo}
+    if dry_run:  # (a migration marked as applied only loses its record)
+        return {m.name: [s for op in m.down for s in op.sql(db)] if done[m.name] else [] for m in todo}
     for m in todo:
-        _run(db, m.name, m.down, False)
+        _run(db, m.name, m.down if done[m.name] else (), False)
     return [m.name for m in todo]
 
 
@@ -2757,11 +2832,3 @@ def make_migration(models, name=None, path="migrations", dry_run=False):
         return None
     return _write(path, name or ("auto" if migs else "initial"), defs, up, _ops(new, old, defs, "_old", False), dry_run)
 
-
-def make_retirement(models, model_or_table, old, new, path="migrations"):
-    """write a migration file that moves every reference from record `old` to record `new` of a table and then
-    deletes `old` (see Retire) -> the file's path. The foreign keys are taken from models and written out."""
-    state, name = _state(models), _table(model_or_table)
-    key = next(c for c, f in state[name]["cols"].items() if f.primary_key)
-    return _write(path, "retire %s %s" % (name, old), {},
-                  ["orm.Retire(%r, %r, %r, key=%r, refs=%r)," % (name, old, new, key, _refs(state, name))], None)

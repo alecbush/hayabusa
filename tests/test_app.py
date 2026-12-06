@@ -519,8 +519,8 @@ class ScaffoldTests(unittest.TestCase):
             return out.stdout + out.stderr
 
         self.assertIn("no migration file holds", run("migrate", "check", code=1))
-        self.assertIn("0001_initial.py", run("makemigration"))
-        self.assertIn("no changes", run("makemigration"))
+        self.assertIn("0001_initial.py", run("makemigrations"))
+        self.assertIn("no changes", run("makemigrations"))
         self.assertIn("not applied", run("migrate", "check", code=1))
         self.assertIn("CREATE TABLE", run("migrate", "--sql"))
         self.assertIn("applied 0001_initial", run("migrate"))
@@ -532,15 +532,16 @@ class ScaffoldTests(unittest.TestCase):
                     "class Note(orm.Model):\n    text = orm.Text(max_length=500)\n"
                     "    created = orm.DateTime(auto_now_add=True)\n    kind = orm.ForeignKey(Kind, null=True)\n\n\n"
                     "MODELS = [Kind, Note]\n")
-        self.assertIn("0002_kinds.py", run("makemigration", "kinds"))
+        self.assertIn("0002_kinds.py", run("makemigrations", "kinds"))
         self.assertIn("applied 0002_kinds", run("migrate"))
         code = ("import models; from hayabusa import orm; orm.connect('sqlite:///app.db')\n"
                 "models.Note.objects.create(text='n', kind_id=2)\n")
         subprocess.run([sys.executable, "-c", code], cwd=root, check=True)
-        self.assertIn("0003_retire_kinds_2.py", run("retire", "Kind", "2", "1"))
+        with open(os.path.join(root, "migrations", "0003_retire_todo.py"), "w") as f:  # retire kind 2 into 1
+            f.write("from hayabusa import orm\n\npre = [orm.SQLCheck('SELECT COUNT(*) FROM kinds WHERE id = 1', 1)]\n"
+                    "up = [orm.Retire('kinds', 2, 1)]\ndown = None\n")
         self.assertIn("applied 0003", run("migrate"))
         self.assertIn("no down operations", run("migrate", "down", code=1))
-        self.assertIn("no model or table", run("retire", "Nope", "2", "1", code=1))
         code = ("import models; from hayabusa import orm; orm.connect('sqlite:///app.db')\n"
                 "assert list(models.Kind.objects.values_list('name', flat=True)) == ['memo']\n"
                 "assert models.Note.objects.get(text='n').kind_id == 1\n")

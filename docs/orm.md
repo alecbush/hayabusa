@@ -209,10 +209,10 @@ To use more than one database, keep the object `orm.connect()` or `orm.Database(
 
 ### Migration files
 
-`hayabusa makemigration` compares the models with the schema that the files in `migrations/` already build, and writes the next file. It needs no database.
+`hayabusa makemigrations` compares the models with the schema that the files in `migrations/` already build, and writes the next file. It needs no database.
 
 ```
-hayabusa makemigration add_slug      # writes migrations/0002_add_slug.py
+hayabusa makemigrations add_slug     # writes migrations/0002_add_slug.py
 hayabusa migrate                     # applies every file not yet applied
 hayabusa migrate down                # reverts the last applied file
 hayabusa migrate down 0001           # reverts back to 0001 (0001 stays applied); "base" reverts all
@@ -269,39 +269,67 @@ class Status(orm.Model):
     ]
 ```
 
-`makemigration` turns added and changed rows into `orm.Seed(table, rows)`, which inserts a missing row and updates an existing one, so it is safe to run twice. Give seeded tables a primary key you assign (a code, or `orm.Int(primary_key=True)`): PostgreSQL and SQL Server do not accept or track explicit values in an auto-increment column the way SQLite and MySQL do.
+`makemigrations` turns added and changed rows into `orm.Seed(table, rows)`, which inserts a missing row and updates an existing one, so it is safe to run twice. Give seeded tables a primary key you assign (a code, or `orm.Int(primary_key=True)`): PostgreSQL and SQL Server do not accept or track explicit values in an auto-increment column the way SQLite and MySQL do.
 
 ### Retiring a record
 
-When a record that other rows point at is deprecated, move its references and delete it in one migration:
-
-```
-hayabusa retire Status legacy closed     # writes migrations/0005_retire_statuses_legacy.py
-hayabusa migrate
-```
-
-The file holds one operation:
+When a record that other rows point at is deprecated, move its references and delete it in one migration. Write the file by hand, for example `migrations/0005_retire_legacy.py`:
 
 ```python
-up = [
-    orm.Retire('statuses', 'legacy', 'closed', key='code', refs=[('tickets', 'status_id')]),
-]
+from hayabusa import orm
+
+up = [orm.Retire("statuses", "legacy", "closed")]
+down = None
 ```
 
-`Retire` updates every listed foreign key from the old record to the new one, then deletes the old record. Many-to-many links the new record already has are dropped instead of duplicated. The foreign keys are those of `MODELS`; a table outside that list that also references the record is not moved, and its `on_delete` rule applies. The migration is one-way (`down = None`), because nothing records which rows were reassigned.
+`Retire` updates every foreign key that points at `legacy` so it points at `closed`, then deletes `legacy`. Many-to-many links the new record already has are dropped instead of duplicated. The primary key column and the foreign keys come from the models loaded when the migration runs; pass `key="code"` and `refs=[("tickets", "status_id")]` to fix them in the file. A table no model describes is not moved, and its `on_delete` rule applies. Keep `down = None`: nothing records which rows were reassigned.
 
-A row removed from `__seed__` becomes `orm.Retire(table, key)` without a replacement. That form only deletes, and refuses while anything still references the row. So to retire a seeded row, remove it from `__seed__` and run `hayabusa retire`.
+Without a replacement, `orm.Retire("statuses", "legacy")` only deletes, and refuses while anything still references the row. That is what `makemigrations` writes for a row removed from `__seed__`. So to retire a seeded row that is in use, remove it from `__seed__` and write the `Retire` with a replacement first.
 
 For other one-off changes to data, `orm.RunPython(fn)` calls `fn(db)` inside the migration, and `orm.RunSQL(sql)` runs a statement.
 
+### Preconditions
+
+A migration file can check the database before it runs, as Liquibase preconditions do:
+
+```python
+from hayabusa import orm
+
+pre = [
+    orm.SQLCheck("SELECT COUNT(*) FROM statuses WHERE code = 'closed'", 1),
+]
+on_fail = "halt"
+
+up = [orm.Retire("statuses", "legacy", "closed")]
+down = None
+```
+
+Every precondition must be true, or `on_fail` decides:
+
+| `on_fail` | Effect |
+|---|---|
+| `"halt"` (default) | raise `orm.PreconditionFailed`; this and later migrations do not run |
+| `"skip"` | leave this migration pending and go on; it is checked again next time |
+| `"mark_ran"` | record it as applied without running it (for a change the database already has) |
+
+| Precondition | True when |
+|---|---|
+| `TableExists(table)` | the table exists |
+| `ColumnExists(table, column)` | the column exists |
+| `SQLCheck(sql, expect)` | the first value the query returns equals `expect` |
+| `Not(precondition)` | the precondition is false |
+
+Any function `fn(db)` that returns true or false also works. Preconditions are checked only when a migration is about to run, not by `--sql`. Downgrading a migration that was marked as applied only removes its record. `makemigrations` assumes every file's `up` ran, including skipped ones.
+
 ### Migrations in code
 
-Migrations can also be a list in code. `down=` is optional; a migration without it cannot be reverted:
+Migrations can also be a list in code. `down=`, `pre=` and `on_fail=` are optional; a migration without `down` cannot be reverted:
 
 ```python
 MIGRATIONS = [
     orm.Migration("0001_rename_title", orm.RenameColumn(Book, "name", "title"),
-                  down=[orm.RenameColumn(Book, "title", "name")]),
+                  down=[orm.RenameColumn(Book, "title", "name")],
+                  pre=[orm.ColumnExists(Book, "name")], on_fail="mark_ran"),
     orm.Migration("0002_price_to_decimal", orm.AlterColumn(Book, "price")),
     orm.Migration("0003_backfill_slugs", orm.RunSQL("UPDATE books SET slug = lower(title) WHERE slug IS NULL")),
     orm.Migration("0004_drop_legacy", orm.DropColumn(Book, "legacy_code")),
