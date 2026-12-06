@@ -40,7 +40,7 @@ python app.py
 
 - **Fast.** With its optional [Rust core](docs/rust-core.md), the fastest of the 14 Python frameworks measured on plain text, JSON and templates: 221,000 requests/s on plain text against 175,000 for the next best. In pure Python it is still first on templates and second on plain text. It also leads the PostgreSQL benchmark and WebSocket echo, and broadcasts over 2 million WebSocket messages per second across 2 workers. See [Benchmarks](#benchmarks).
 - **Synchronous.** No `async`, no `await`, no coloured functions. Handlers are plain functions and any blocking library works.
-- **Complete.** Routing, middleware, templates, an ORM with migrations for five databases, sessions, CSRF protection, static files, WebSockets with publish/subscribe, and server-rendered components.
+- **Complete.** Routing, middleware, templates, an ORM with migrations for five databases, sessions, CSRF protection, static files, and WebSockets with publish/subscribe.
 - **One process to deploy.** `python app.py` starts the pre-fork server. There is no gunicorn or uvicorn to install, configure and keep in step.
 - **No dependencies.** Python 3.10+ on Linux, macOS or Windows. The PostgreSQL driver is built in. The Rust core is an extra you can add; nothing needs it.
 - **Built to stay up.** Crashed and hung workers are replaced, slow clients time out, memory use is bounded, shutdown drains in-flight requests, and the HTTP parser is fuzzed against a reference implementation.
@@ -260,7 +260,6 @@ mysite/
 | [ORM](docs/orm.md) | models, queries, relations, transactions, migrations |
 | [Middleware](docs/middleware.md) | security headers, CSRF, sessions, CORS |
 | [WebSockets](docs/websockets.md) | callbacks, publish/subscribe, authentication |
-| [Views](docs/views.md) | components rendered on the server and run in the browser |
 | [Testing](docs/testing.md) | in-process requests |
 | [Deployment](docs/deployment.md) | configuration, Docker, systemd, proxies, platforms |
 | [The Rust core](docs/rust-core.md) | the optional extension that makes the server faster |
@@ -271,7 +270,6 @@ mysite/
 ```bash
 python examples/api/app.py            # REST API on the ORM (SQLite by default)
 python examples/chat/app.py           # WebSocket chat rooms
-python examples/ssr/demo_server.py    # server-rendered components that hydrate in the browser
 ```
 
 ## Limits
@@ -285,7 +283,7 @@ python examples/ssr/demo_server.py    # server-rendered components that hydrate 
 ## Repository layout
 
 ```
-hayabusa/     the framework: server.py, orm.py, pg.py, templates.py, middleware.py, view.py, cli.py
+hayabusa/     the framework: server.py, orm.py, pg.py, templates.py, middleware.py, cli.py
 core/         the optional Rust core (hayabusa-core)
 docs/         documentation
 examples/     runnable apps
@@ -300,7 +298,7 @@ deploy/       Dockerfile and Compose file for the examples
 pip install -e . -r requirements-dev.txt
 bash tests/pg_setup.sh                # optional: the PostgreSQL the Postgres cases use
 python tests/test_app.py && python tests/test_server.py && python tests/test_ws.py
-python tests/test_orm.py && python tests/test_view.py
+python tests/test_orm.py
 ```
 
 ## License

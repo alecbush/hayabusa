@@ -124,6 +124,5 @@ Mark every handler that talks to a database or another service as `@threaded`. F
 | Store data | [ORM](orm.md) |
 | Add sessions, CSRF protection, CORS and security headers | [Middleware](middleware.md) |
 | Push live updates | [WebSockets](websockets.md) |
-| Write components that render on the server and run in the browser | [Views](views.md) |
 | Test without a socket | [Testing](testing.md) |
 | Go to production | [Deployment](deployment.md) |

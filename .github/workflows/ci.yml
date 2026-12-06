@@ -26,7 +26,6 @@ jobs:
         if: runner.os == 'Linux'
         run: bash tests/pg_setup.sh "$RUNNER_TEMP/pg"
       - run: python tests/test_app.py
-      - run: python tests/test_view.py
       - run: python tests/test_orm.py
       # these two drive the server with fork(), so they are POSIX-only; test_app.py covers Windows
       - if: runner.os != 'Windows'
