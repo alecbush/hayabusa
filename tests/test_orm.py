@@ -588,18 +588,34 @@ class Suite:
 
     def test_query_named_params(self):
         q = self.db.dialect.quote
+        books = q("books")
         sql = "SELECT %s FROM %s WHERE author_id = :a AND title IN (:titles) AND title <> ':a' ORDER BY %s" % (
-            q("title"), q("books"), q("title"))
-        self.assertEqual(orm.query(sql, a=self.ann, titles=["Go 100%", "Rust_book", "Zig"]).rows,
-                         [["Go 100%"], ["Rust_book"]])                    # instance -> its pk; list -> IN
-        self.assertEqual(self.db.query("SELECT COUNT(*) FROM %s WHERE title = :t" % q("books"), t="x' OR '1'='1").rows,
-                         [[0]])                                           # values are bound, never pasted
+            q("title"), books, q("title"))
+        self.assertEqual(orm.query(sql, a=self.ann, titles=["Go 100%", "Rust_book", "Zig"]),
+                         [{"title": "Go 100%"}, {"title": "Rust_book"}])   # instance -> its pk; list -> IN
+        self.assertEqual(self.db.query_value("SELECT COUNT(*) FROM %s WHERE title = :t" % books, t="x' OR '1'='1"),
+                         0)                                                # values are bound, never pasted
         with self.assertRaises(ValueError):
-            orm.query(sql, a=1)                                           # :titles missing
+            orm.query(sql, a=1)                                            # :titles missing
         with self.assertRaises(ValueError):
-            orm.query(sql, a=1, titles=["x"], typo=2)                     # :typo not in the SQL
+            orm.query(sql, a=1, titles=["x"], typo=2)                      # :typo not in the SQL
         with self.assertRaises(ValueError):
             orm.query(sql, a=1, titles=[])
+        one = "SELECT %s AS t, %s AS p FROM %s WHERE %s = :t" % (q("title"), q("pages"), books, q("title"))
+        self.assertEqual(orm.query_one(one, t="Zig"), {"t": "Zig", "p": None})
+        self.assertIsNone(orm.query_one(one, t="nope"))
+        self.assertIsNone(orm.query_value("SELECT %s FROM %s WHERE %s = :t" % (q("pages"), books, q("title")), t="nope"))
+        with self.assertRaises(orm.MultipleObjectsReturned):
+            orm.query_one("SELECT %s FROM %s" % (q("title"), books))
+        with self.assertRaises(orm.MultipleObjectsReturned):
+            orm.query_value("SELECT %s FROM %s" % (q("title"), books))
+        with self.assertRaises(ValueError):
+            orm.query_value(one, t="Zig")                                  # two columns
+        with self.assertRaises(ValueError):                                # two columns both named "id"
+            orm.query("SELECT b.%s, a.%s FROM %s b JOIN %s a ON a.%s = b.%s" % (
+                q("id"), q("id"), books, q("authors"), q("id"), q("author_id")))
+        upd = orm.query("UPDATE %s SET %s = :p WHERE %s = :a" % (books, q("pages"), q("author_id")), p=5, a=self.ann)
+        self.assertEqual((upd, upd.rowcount), ([], 2))
 
     def test_preconditions(self):
         db, q = self.db, self.db.dialect.quote

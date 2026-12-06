@@ -392,14 +392,20 @@ When several servers start at once, run migrations from one place (a release ste
 
 ## Raw SQL
 
-For a query the ORM should not build, use `orm.query()` with named parameters. Every value is sent as a bound parameter, never pasted into the SQL, so user input cannot change the statement:
+For a query the ORM should not build, write SQL with named parameters. Every value is sent as a bound parameter, never pasted into the SQL, so user input cannot change the statement. Three functions, by what you expect back:
 
 ```python
-result = orm.query("SELECT id, title FROM books WHERE author_id = :author AND price < :max",
-                   author=ann, max=20)
-result.columns, result.rows, result.rowcount      # ["id", "title"], [[1, "Go"]], 1
+orm.query("SELECT id, title FROM books WHERE author_id = :author AND price < :max", author=ann, max=20)
+# [{"id": 1, "title": "Go"}, {"id": 3, "title": "Zig"}]       every row, as a dict; [] when none
 
-orm.query("DELETE FROM books WHERE id IN (:ids)", ids=[3, 4, 5])
+orm.query_one("SELECT id, title FROM books WHERE id = :id", id=1)
+# {"id": 1, "title": "Go"}                                     the row, or None
+
+orm.query_value("SELECT COUNT(*) FROM books WHERE price < :max", max=20)
+# 2                                                            the single value, or None
+
+orm.query("DELETE FROM books WHERE id IN (:ids)", ids=[3, 4, 5]).rowcount
+# 3                                                            rows a write changed
 ```
 
 - A model instance stands for its primary key (`author=ann`).
@@ -407,5 +413,8 @@ orm.query("DELETE FROM books WHERE id IN (:ids)", ids=[3, 4, 5])
 - A name in the SQL without a value, or a value whose name is not in the SQL, raises `ValueError`.
 - `:name` inside a quoted string is left alone, and so is a PostgreSQL cast such as `price::text`.
 - Table and column names cannot be parameters. Write them in the SQL.
+- `query_one` and `query_value` raise `orm.MultipleObjectsReturned` when more than one row comes back, and `query_value` raises `ValueError` unless the query returns exactly one column.
+- Dict keys are the column names the database reports: give computed and clashing columns an alias (`COUNT(*) AS n`). Two columns with the same name raise `ValueError`. Oracle reports unquoted names in capitals.
+- Values come as the driver returns them, without the ORM's field conversion: SQLite returns dates as text, for instance.
 
-`db.query()` does the same on a database other than the default. `db.execute(sql, params)` takes the database's own placeholders (`$1` on PostgreSQL, `?` on SQLite) and a list of values.
+`db.query()`, `db.query_one()` and `db.query_value()` do the same on a database other than the default. `db.execute(sql, params)` takes the database's own placeholders (`$1` on PostgreSQL, `?` on SQLite) and a list of values.

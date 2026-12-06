@@ -45,7 +45,7 @@ import time
 import uuid as _uuid
 from urllib.parse import parse_qsl, unquote, urlsplit
 
-__all__ = ["connect", "query", "Database", "Model", "Int", "BigInt", "Float", "Decimal", "Text", "Bool", "DateTime",
+__all__ = ["connect", "query", "query_one", "query_value", "Database", "Model", "Int", "BigInt", "Float", "Decimal", "Text", "Bool", "DateTime",
            "Date", "Time", "JSON", "Bytes", "UUID", "ForeignKey", "ManyToMany", "Q", "F", "Count", "Sum", "Avg",
            "Min", "Max",
            "migrate", "drop_tables", "diff", "Migration", "apply_migrations", "RenameColumn", "DropColumn",
@@ -552,9 +552,35 @@ class Database:
                 self.execute_raw(rel)
 
     def query(self, sql, **params):
-        """run SQL with named parameters -> Result: db.query("SELECT * FROM books WHERE author_id = :a AND
-        price < :p", a=ann, p=20). Every value is sent bound, never pasted into the SQL. A model instance
-        stands for its primary key; a list or tuple expands to one parameter per item, for IN (:ids)."""
+        """run SQL with named parameters -> the rows as a list of dicts, with .rowcount for writes:
+        db.query("SELECT * FROM books WHERE author_id = :a AND price < :p", a=ann, p=20). Every value is
+        sent bound, never pasted into the SQL. A model instance stands for its primary key; a list or tuple
+        expands to one parameter per item, for IN (:ids)."""
+        res = self._query(sql, params)
+        if len(set(res.columns)) != len(res.columns):
+            raise ValueError("query: two result columns are named alike: give them aliases (AS ...)")
+        rows = Rows(dict(zip(res.columns, r)) for r in res.rows)
+        rows.rowcount = res.rowcount
+        return rows
+
+    def query_one(self, sql, **params):
+        """-> the only row as a dict, or None when there is none. More than one row raises
+        MultipleObjectsReturned."""
+        rows = self.query(sql, **params)
+        if len(rows) > 1:
+            raise MultipleObjectsReturned("query_one: the query returned %d rows" % len(rows))
+        return rows[0] if rows else None
+
+    def query_value(self, sql, **params):
+        """-> the only value of the only row (SELECT COUNT(*) ...), or None when there is no row"""
+        res = self._query(sql, params)
+        if len(res.rows) > 1:
+            raise MultipleObjectsReturned("query_value: the query returned %d rows" % len(res.rows))
+        if len(res.columns) != 1:
+            raise ValueError("query_value: the query returns %d columns, not 1" % len(res.columns))
+        return res.rows[0][0] if res.rows else None
+
+    def _query(self, sql, params):
         out, args, used = [], [], set()
         for part in _QUOTED.split(sql):  # (quoted strings and identifiers are kept as they are)
             if part[:1] in ("'", '"'):
@@ -608,9 +634,24 @@ _QUOTED = re.compile(r"""('(?:[^']|'')*'|"(?:[^"]|"")*")""")
 _NAMED = re.compile(r"(?<![:\w]):([A-Za-z_]\w*)")  # :name, but not a PostgreSQL ::cast or Oracle's :1
 
 
+class Rows(list):
+    """the rows of a query, as dicts; rowcount is the number of rows a write changed"""
+    rowcount = -1
+
+
 def query(sql, **params):
     """db.query() on the default database"""
     return _db().query(sql, **params)
+
+
+def query_one(sql, **params):
+    """db.query_one() on the default database"""
+    return _db().query_one(sql, **params)
+
+
+def query_value(sql, **params):
+    """db.query_value() on the default database"""
+    return _db().query_value(sql, **params)
 
 
 def connect(url, **options):
