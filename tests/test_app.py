@@ -608,5 +608,48 @@ class ScaffoldTests(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
 
 
+class ChatExampleTests(unittest.TestCase):
+    """examples/chat/app.py: sign-in and room access are checked before the WebSocket upgrade"""
+    WS = {"Upgrade": "websocket", "Connection": "Upgrade", "Sec-WebSocket-Version": "13",
+          "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ=="}
+    FORM = {"Content-Type": "application/x-www-form-urlencoded"}
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "examples", "chat", "app.py")
+        spec = importlib.util.spec_from_file_location("chat_example", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        cls.app = mod.app
+
+    def login(self, user, password, headers=None):
+        return self.app.request("/login", "POST", dict(self.FORM, **(headers or {})),
+                                "user=%s&password=%s" % (user, password))
+
+    def cookie(self, user, password):
+        r = self.login(user, password)
+        self.assertEqual(r[0], 302)
+        return r[1]["set-cookie"].split(";")[0]
+
+    def test_sign_in(self):
+        self.assertIn(b"Sign in", self.app.request("/")[2])
+        self.assertEqual(self.login("bob", "wrong")[0], 401)
+        self.assertEqual(self.login("nobody", "x")[0], 401)
+        self.assertEqual(self.login("bob", "bob-demo-pw", {"Origin": "https://evil.example"})[0], 403)
+        self.assertIn(b"Sign out", self.app.request("/", headers={"Cookie": self.cookie("bob", "bob-demo-pw")})[2])
+
+    def test_room_access(self):
+        ws = lambda room, **h: self.app.request("/ws/" + room, headers=dict(self.WS, **h))[0]
+        self.assertEqual(ws("lobby"), 401)
+        self.assertEqual(ws("lobby", Cookie="session=forged.0.sig"), 401)
+        bob, ann = self.cookie("bob", "bob-demo-pw"), self.cookie("ann", "ann-demo-pw")
+        self.assertEqual(ws("lobby", Cookie=bob), 101)
+        self.assertEqual(ws("staff", Cookie=bob), 403)
+        self.assertEqual(ws("staff", Cookie=ann), 101)
+        self.assertEqual(ws("nope", Cookie=ann), 404)
+        self.assertEqual(ws("lobby", Cookie=bob, Origin="https://evil.example"), 403)
+
+
 if __name__ == "__main__":
     unittest.main()

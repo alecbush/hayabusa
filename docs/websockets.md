@@ -29,7 +29,7 @@ def chat(c):
     return {"onOpen": on_open, "onMessage": on_message, "onClose": on_close}
 ```
 
-`examples/chat/app.py` is this app with a page in front of it.
+This sketch trusts whatever name the client sends and lets anyone join any room. `examples/chat/app.py` is the same app with a page in front of it, plus sign-in (`middleware.session`) and a per-room member list, both checked before the upgrade: raise `HTTPException(401)` or `HTTPException(403)` in the function and the client never connects.
 
 ## Callbacks
 
