@@ -35,7 +35,7 @@ def secure_headers(hsts=True, frame="DENY", referrer="strict-origin-when-cross-o
     return mw
 
 
-def cors(origins="*", methods="GET, POST, PUT, PATCH, DELETE, OPTIONS", headers=None, credentials=False,
+def cors(origins="*", methods="GET, POST, PUT, PATCH, DELETE, OPTIONS, QUERY", headers=None, credentials=False,
          max_age=600):
     """Cross-Origin Resource Sharing. origins: "*" or a list of allowed origins. With credentials=True
     (cookies, Authorization) list the origins: browsers refuse "*" there, and so does this function."""
@@ -61,12 +61,12 @@ def cors(origins="*", methods="GET, POST, PUT, PATCH, DELETE, OPTIONS", headers=
 
 
 def csrf(origins=()):
-    """reject state-changing requests (anything but GET/HEAD/OPTIONS) that a browser sends from another
+    """reject state-changing requests (anything but GET/HEAD/OPTIONS/QUERY) that a browser sends from another
     site. Uses the Sec-Fetch-Site and Origin headers, so forms need no token. Requests without either
     header (curl, server-to-server) pass: they carry no browser cookies to abuse.
     origins: other origins allowed to post here, e.g. ["https://admin.example.com"]."""
     def mw(c, next):
-        if c.req.method not in ("GET", "HEAD", "OPTIONS"):
+        if c.req.method not in ("GET", "HEAD", "OPTIONS", "QUERY"):
             h = c.req.header
             origin, site = h("origin"), h("sec-fetch-site")
             if origin in origins:

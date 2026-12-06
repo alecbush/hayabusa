@@ -15,7 +15,7 @@ app.post("/posts", create_post)
 app.get("/ping", lambda c: c.text("pong"))
 ```
 
-The methods are `app.get`, `app.post`, `app.put`, `app.patch`, `app.delete` and `app.options`. `app.all(path, handler)` matches every method, and `app.on(["GET", "POST"], path, handler)` matches the ones you list. A `HEAD` request is answered by the matching `GET` route without a body.
+The methods are `app.get`, `app.post`, `app.put`, `app.patch`, `app.delete`, `app.options` and `app.query`. `QUERY` is a safe, read-only method that carries its criteria in the request body, for searches too big for a URL. `app.all(path, handler)` matches every method, and `app.on(["GET", "POST"], path, handler)` matches the ones you list. A `HEAD` request is answered by the matching `GET` route without a body.
 
 When more than one route matches a request, a route with a fixed path wins over a pattern, and among patterns the one registered first wins.
 

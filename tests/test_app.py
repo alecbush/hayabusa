@@ -196,6 +196,21 @@ class AppTests(unittest.TestCase):
         self.assertEqual(post(Origin="null"), 403)
         self.assertEqual(post(Origin="https://admin.example", **{"Sec-Fetch-Site": "cross-site"}), 200)
         self.assertEqual(self.app.request("/p", headers={"Sec-Fetch-Site": "cross-site"})[0], 200)  # GET is safe
+        self.app.query("/p", lambda c: c.text("found"))
+        self.assertEqual(self.app.request("/p", method="QUERY", headers={"Sec-Fetch-Site": "cross-site"})[0], 200)
+
+    def test_query_method(self):
+        self.app.query("/search", lambda c: c.json({"got": c.req.json()}))
+        self.app.all("/any", lambda c: c.text(c.req.method))
+        st, _, b = self.app.request("/search", method="QUERY", body='{"q": "zig"}',
+                                    headers={"Content-Type": "application/json"})
+        self.assertEqual((st, b), (200, b'{"got":{"q":"zig"}}'))
+        self.assertEqual(self.app.request("/search", method="POST")[0], 404)
+        self.assertEqual(self.app.request("/any", method="QUERY")[2], b"QUERY")
+        self.app.use(mw.cors())
+        _, h, _ = self.app.request("/search", method="OPTIONS", headers={
+            "Origin": "https://a.example", "Access-Control-Request-Method": "QUERY"})
+        self.assertIn("QUERY", h["access-control-allow-methods"])
 
     def test_session(self):
         secret = "s" * 32

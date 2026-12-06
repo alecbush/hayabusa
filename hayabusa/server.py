@@ -541,6 +541,7 @@ class Hayabusa:
     def patch(self, path, handler=None): return self.on("PATCH", path, handler)
     def delete(self, path, handler=None): return self.on("DELETE", path, handler)
     def options(self, path, handler=None): return self.on("OPTIONS", path, handler)
+    def query(self, path, handler=None): return self.on("QUERY", path, handler)  # safe read with a body (RFC 9110 QUERY draft)
     def all(self, path, handler=None): return self.on("ALL", path, handler)
 
     def use(self, path_or_mw=None, mw=None):
@@ -588,7 +589,7 @@ class Hayabusa:
         static, dynamic = {}, {}
         for m, p, fn in self._routes:
             rx = _compile(p)
-            for mm in ([m] if m != "ALL" else ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]):
+            for mm in ([m] if m != "ALL" else ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "QUERY"]):
                 mb = mm.encode()
                 if rx is None:
                     static.setdefault((mb, p.encode()), (fn, self._mws_for(p)))

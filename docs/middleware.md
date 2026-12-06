@@ -36,7 +36,7 @@ app.use(mw.secure_headers(csp="default-src 'self'"))
 app.use(mw.csrf())
 ```
 
-Cross-site request forgery is another site making a visitor's browser send a request to yours, with the visitor's cookies attached. `csrf()` rejects such requests with 403. It applies to every method except `GET`, `HEAD` and `OPTIONS`, so those must not change data.
+Cross-site request forgery is another site making a visitor's browser send a request to yours, with the visitor's cookies attached. `csrf()` rejects such requests with 403. It applies to every method except `GET`, `HEAD`, `OPTIONS` and `QUERY`, so those must not change data.
 
 It checks the `Sec-Fetch-Site` header that current browsers send with every request, and falls back to comparing `Origin` with `Host`. Forms need no hidden token. A request with neither header (curl, another server) passes, since it does not come from a browser holding the visitor's cookies.
 
@@ -90,7 +90,7 @@ app.use("/api/*", mw.cors(origins=["https://app.example.com"], credentials=True)
 |---|---|---|
 | `origins` | `"*"` | `"*"` or a list of allowed origins |
 | `credentials` | `False` | allow cookies and `Authorization`; needs a list of origins |
-| `methods` | the common six | methods allowed in a preflight |
+| `methods` | the common six and `QUERY` | methods allowed in a preflight |
 | `headers` | whatever the browser asks for | request headers allowed in a preflight |
 | `max_age` | 600 | seconds a browser may cache a preflight |
 
