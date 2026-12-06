@@ -131,6 +131,7 @@ Any other annotation raises `TypeError` when the class is defined. A schema may 
 | `min`, `max` | bounds of a number, date or time, both inclusive |
 | `min_length`, `max_length` | length of a string, list or dict |
 | `pattern` | a regular expression that the whole string must match |
+| `message` | your own error text for this field |
 
 ```python
 class Signup(schema.Schema):
@@ -141,6 +142,22 @@ class Signup(schema.Schema):
 ```
 
 A default that is callable, such as `list` or `uuid.uuid4`, is called for each new value. Other defaults are copied, so `tags: list[str] = []` is safe.
+
+### Your own error message
+
+`message` replaces the built-in text when the value has the wrong type or breaks a rule of the field:
+
+```python
+class Signup(schema.Schema):
+    email: str = schema.field(pattern=r"[^@\s]+@[^@\s]+", message="must be an email address")
+    age: int = schema.field(min=18, message="you must be 18 or older")
+```
+
+```json
+{"errors": {"email": "must be an email address", "age": "you must be 18 or older"}}
+```
+
+A missing field is still reported as `is required`, and the items of a list keep their own messages.
 
 To put a rule on the items of a list, annotate the item type:
 

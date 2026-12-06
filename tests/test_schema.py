@@ -99,6 +99,19 @@ class SchemaTests(unittest.TestCase):
         with self.assertRaises(schema.ValidationError):
             Author(name="much too long")
 
+    def test_custom_message(self):
+        class Signup(schema.Schema):
+            email: str = schema.field(pattern=r"[^@\s]+@[^@\s]+", message="must be an email address")
+            age: int = schema.field(18, min=18, message="you must be 18 or older")
+            tags: list[Annotated[str, schema.field(max_length=3, message="tag too long")]] = schema.field(
+                default=list, max_length=2, message="at most 2 tags")
+        self.assertEqual(errors(Signup, {"email": "nope", "age": 17, "tags": ["ok", "long"]}),
+                         {"email": "must be an email address", "age": "you must be 18 or older", "tags.1": "tag too long"})
+        self.assertEqual(errors(Signup, {"email": 5, "age": "x", "tags": ["a", "b", "c"]}),
+                         {"email": "must be an email address", "age": "you must be 18 or older", "tags": "at most 2 tags"})
+        self.assertEqual(errors(Signup, {}), {"email": "is required"})   # a missing field keeps its message
+        self.assertEqual(Signup.parse({"email": "a@b.c"}).age, 18)
+
     def test_values_that_are_not_what_they_seem(self):
         class N(schema.Schema):
             i: int = 0

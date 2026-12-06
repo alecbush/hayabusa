@@ -44,7 +44,7 @@ __all__ = ["Schema", "field", "ValidationError"]
 
 _MISSING = object()
 _MAX_ERRORS = 100  # per list or dict: a body of a million bad items must not become a million messages
-_Field = collections.namedtuple("_Field", "default min max min_length max_length pattern")
+_Field = collections.namedtuple("_Field", "default min max min_length max_length pattern message")
 
 
 class ValidationError(HTTPException):
@@ -73,12 +73,13 @@ def _under(key, e):
     return {"%s.%s" % (key, k) if k else str(key): m for k, m in _errors(e).items()}
 
 
-def field(default=_MISSING, *, min=None, max=None, min_length=None, max_length=None, pattern=None):
+def field(default=_MISSING, *, min=None, max=None, min_length=None, max_length=None, pattern=None, message=None):
     """Rules for a field:  title: str = schema.field(min_length=1, max_length=200)
     default: the value when the field is not sent (a callable is called for it); without one the field is required.
     min, max: bounds of a number or date. min_length, max_length: of a string, list or dict.
-    pattern: a regular expression the whole string must match."""
-    return _Field(default, min, max, min_length, max_length, pattern)
+    pattern: a regular expression the whole string must match.
+    message: your own text for a value of the wrong type or one that breaks a rule."""
+    return _Field(default, min, max, min_length, max_length, pattern, message)
 
 
 # ---- converters: function(value) -> checked value, or ValueError with the message ------------------------
@@ -195,7 +196,17 @@ def _ruled(conv, f):
         if match is not None and not match(v):
             raise ValueError("has the wrong format")
         return v
-    return check
+    if f.message is None:
+        return check
+
+    def custom(v):
+        try:
+            return check(v)
+        except _Bad:  # errors of the items below keep their own paths and messages
+            raise
+        except ValueError:
+            raise ValueError(f.message) from None
+    return custom
 
 
 def _conv(tp):
