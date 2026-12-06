@@ -49,6 +49,9 @@ __all__ = ["Hayabusa", "Context", "HTTPException", "UploadFile", "serve", "threa
 def _json_default(o):
     """JSON for values the ORM returns: datetime/date/time -> ISO 8601, Decimal -> string (exact), UUID -> string,
     bytes -> base64, model instances -> their fields"""
+    to_dict = getattr(o, "to_dict", None)
+    if to_dict is not None:  # first: a list of model instances calls this once per row
+        return to_dict()
     import datetime, decimal, uuid, base64
     if isinstance(o, (datetime.datetime, datetime.date, datetime.time)):
         return o.isoformat()
@@ -56,8 +59,6 @@ def _json_default(o):
         return str(o)
     if isinstance(o, (bytes, bytearray, memoryview)):
         return base64.b64encode(bytes(o)).decode()
-    if hasattr(o, "to_dict"):
-        return o.to_dict()
     raise TypeError("Object of type %s is not JSON serializable" % type(o).__name__)
 
 

@@ -94,6 +94,7 @@ class Dialect:
 
     def __init__(self):
         self._qc = {}  # quoted identifiers and "alias.column" strings: the same few are used by every query
+        self._sql = {}  # query shape -> its SQL, so a repeated query skips the compiler (QuerySet._fetch)
         q = self.quote
         self.qcol = lambda alias, col, _c=self._qc: _c.get((alias, col)) or _c.setdefault(
             (alias, col), "%s.%s" % (alias, q(col)) if alias else q(col))
@@ -414,7 +415,7 @@ class Database:
                 connect_timeout=max(2, round(float(o.get("connect_timeout", 5)))),  # libpq's minimum is 2 s
                 options="-c timezone=UTC -c statement_timeout=%d" % (qt * 1000),
                 keepalives_idle=max(1, round(qt)), keepalives_interval=1, keepalives_count=3,
-                autocommit=True, cursor_factory=psycopg.RawCursor)
+                client_encoding="utf8", autocommit=True, cursor_factory=psycopg.RawCursor)
         if self.scheme == "sqlite":
             import sqlite3
             path = u.path[1:] if u.path.startswith("/") else u.path   # sqlite:///rel.db, sqlite:////abs.db
@@ -486,8 +487,12 @@ class Database:
         cur = c.cursor()
         try:
             cur.execute(sql, list(params))
-            rows = [list(r) for r in cur.fetchall()] if cur.description else []
-            names = [d[0].lower() if self.scheme == "oracle" else d[0] for d in cur.description or ()]
+            pr = getattr(cur, "pgresult", None)
+            if pr is not None:  # psycopg: its description builds a Column object per column on every access
+                names = [pr.fname(i).decode() for i in range(pr.nfields)]
+            else:
+                names = [d[0].lower() if self.scheme == "oracle" else d[0] for d in cur.description or ()]
+            rows = [list(r) for r in cur.fetchall()] if names else []
             res = Result(names, rows, cur.rowcount, getattr(cur, "lastrowid", None))
         except Exception as e:
             if getattr(self._tl, "depth", 0) == 0 and not self._explicit_tx:
@@ -1103,7 +1108,8 @@ class Model:
         return hash((type(self), self.pk))
 
     def to_dict(self):
-        return {f.attr: self.__dict__.get(f.attr) for f in self._meta.fields}
+        d = self.__dict__
+        return {a: d.get(a) for a in self._meta.attrs}
 
     as_dict = to_dict
 
@@ -1478,6 +1484,28 @@ class _Compiler:
         return "%s(%s%s)" % (a.fn, "DISTINCT " if a.distinct else "", c)
 
 
+_PLAIN = frozenset({int, float, str, bool, bytes, _decimal.Decimal, _dt.datetime, _dt.date, _dt.time, _uuid.UUID})
+_NOQ = Q()  # the empty filter of every new queryset (a Q is never changed once made)
+
+
+def _shape(q, leaves):
+    """-> a hashable key for the structure of a Q tree, its (path, value) pairs appended to leaves.
+    None if a value decides the SQL itself (None -> IS NULL, a list -> IN (...), a model, an expression)."""
+    key = [q.op, q.neg]
+    for ch in q.children:
+        if isinstance(ch, Q):
+            k = _shape(ch, leaves)
+            if k is None:
+                return None
+        else:
+            if type(ch[1]) not in _PLAIN:
+                return None
+            k = ch[0]
+            leaves.append(ch)
+        key.append(k)
+    return tuple(key)
+
+
 # =====================================================================================================
 # QuerySet
 # =====================================================================================================
@@ -1485,7 +1513,7 @@ class QuerySet:
     def __init__(self, model, db=None):
         self.model = model
         self._dbobj = db
-        self._q = Q()
+        self._q = _NOQ
         self._order = ()
         self._limit = None
         self._offset = 0
@@ -1497,7 +1525,7 @@ class QuerySet:
         self._cache = None
         self._related = None
         self._annotations = {}
-        self._having = Q()
+        self._having = _NOQ
 
     @property
     def db(self):
@@ -1518,7 +1546,7 @@ class QuerySet:
         return self._clone()
 
     def filter(self, *qs, **kw):
-        having = {k: v for k, v in kw.items() if k.split("__")[0] in self._annotations}
+        having = self._annotations and {k: v for k, v in kw.items() if k.split("__")[0] in self._annotations}
         if having:
             kw = {k: v for k, v in kw.items() if k not in having}
             return self._clone(_q=Q(self._q, *qs, **kw) if (qs or kw) else self._q,
@@ -1643,10 +1671,30 @@ class QuerySet:
         if self._cache is not None:
             return self._cache
         db = self.db
-        comp = self._compiler()
-        cols, vfields = self._columns(comp)
-        sql = self._select_sql(comp, cols)
-        res = db.execute(sql, comp.params)
+        dia = db.dialect
+        # Queries of one shape (same lookups, order and slice; only the compared values differ) share their SQL.
+        key = hit = None
+        if not self._annotations:
+            leaves = []
+            key = _shape(self._q, leaves)
+            if key is not None:
+                key = (type(self), self.model, key, self._order, self._limit, self._offset, self._distinct,
+                       self._select_related, self._values and tuple(self._values))
+                hit = dia._sql.get(key)
+        if hit:
+            sql, fields, cols, vfields = hit
+            res = db.execute(sql, [dia.to_db(f, ch[1]) for f, ch in zip(fields, leaves)])
+        else:
+            comp = self._compiler()
+            cols, vfields = self._columns(comp)
+            sql = self._select_sql(comp, cols)
+            if key is not None and hit is None:
+                found = [comp.resolve(ch[0]) for ch in leaves]
+                if len(dia._sql) >= 512:  # every distinct LIMIT and OFFSET is a shape of its own
+                    dia._sql.clear()
+                # only plain comparisons bind their value unchanged; LIKE patterns, IN and IS NULL do not
+                dia._sql[key] = all(lk in _OPS for _, _, lk in found) and (sql, [f for _, f, _ in found], cols, vfields)
+            res = db.execute(sql, comp.params)
         meta = self.model._meta
         anns = list(self._annotations.items())
         if anns:  # aggregate columns come last: normalize their types the same way aggregate() does
@@ -1669,8 +1717,10 @@ class QuerySet:
         convs = _converters(meta, db.dialect)
         n = len(attrs)
         out = []
-        for r in res.rows:
-            obj = _hydrate(self.model, db, attrs, r, convs)
+        model = self.model
+        plain = not self._select_related and not anns  # the common case: nothing per row but the object itself
+        for r in () if plain else res.rows:
+            obj = _hydrate(model, db, attrs, r, convs)
             off = n
             parent = obj
             for path in self._select_related:  # nested objects from the joined columns
@@ -1690,6 +1740,8 @@ class QuerySet:
             if anns:
                 obj.__dict__.update(zip((n for n, _ in anns), r[len(cols):]))
             out.append(obj)
+        if plain:
+            out = [_hydrate(model, db, attrs, r, convs) for r in res.rows]
         if self._prefetch and out:
             self._do_prefetch(out)
         self._cache = out

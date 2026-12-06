@@ -223,6 +223,41 @@ class Suite:
         self.assertEqual(T(Book.objects.exclude(author=self.ann)), ["Zig"])
         self.assertEqual(T(Book.objects.filter(title__ne="Zig")), ["Go 100%", "Rust_book"])
 
+    def test_same_shape_queries_share_sql_but_not_values(self):
+        def titles(qs):
+            return sorted(b.title for b in qs)
+        B = Book.objects
+        cached = self.db.dialect._sql
+        for _ in range(2):  # the second pass runs every query from the cache where there is one
+            self.assertEqual(titles(B.filter(pages__gt=50)), ["Go 100%", "Rust_book"])
+            self.assertEqual(titles(B.filter(pages__gt=200)), ["Rust_book"])
+            self.assertEqual(titles(B.filter(pages__gt=200, active=True)), [])
+            self.assertEqual(titles(B.filter(Q(pages=100) | Q(title="Zig"))), ["Go 100%", "Zig"])
+            self.assertEqual(titles(B.filter(Q(pages=300) | Q(title="Zig"))), ["Rust_book", "Zig"])
+            self.assertEqual(titles(B.filter(author__name="Ann")), ["Go 100%", "Rust_book"])
+            self.assertEqual(titles(B.filter(author__name="Bob")), ["Zig"])
+            self.assertEqual(B.filter(pages__gt=50).order_by("title")[:1][0].title, "Go 100%")
+            self.assertEqual(B.filter(pages__gt=50).order_by("-title")[:1][0].title, "Rust_book")
+            self.assertEqual(B.filter(pages__gt=50).order_by("title")[1:2][0].title, "Rust_book")
+            self.assertEqual(B.filter(pages__gt=50).values_list("title", flat=True).order_by("title")[:1][0], "Go 100%")
+            self.assertEqual(B.get(title="Zig").pk, self.b3.pk)
+            self.assertEqual(B.get(title="Rust_book").pk, self.b2.pk)
+            # values that shape the SQL are never served from another value's SQL
+            self.assertEqual(titles(B.filter(title__startswith="Go")), ["Go 100%"])
+            self.assertEqual(titles(B.filter(title__startswith="Z")), ["Zig"])
+            self.assertEqual(titles(B.filter(pages=None)), ["Zig"])
+            self.assertEqual(titles(B.filter(pages=100)), ["Go 100%"])
+            self.assertEqual(titles(B.filter(pages__isnull=True)), ["Zig"])
+            self.assertEqual(titles(B.filter(pages__isnull=False)), ["Go 100%", "Rust_book"])
+            self.assertEqual(titles(B.filter(pages__in=[100])), ["Go 100%"])
+            self.assertEqual(titles(B.filter(pages__in=[100, 300])), ["Go 100%", "Rust_book"])
+            self.assertEqual(titles(B.filter(author=self.bob)), ["Zig"])
+        self.assertTrue(any(cached.values()))                       # plain comparisons were cached
+        self.assertTrue(any(v is False for v in cached.values()))   # the LIKE and IS NULL shapes were refused
+        for page in range(600):  # every OFFSET is a shape of its own: the cache must stay bounded
+            list(B.order_by("id")[page:page + 1])
+        self.assertLessEqual(len(cached), 512)
+
     def test_q_f_and_joins(self):
         T = lambda qs: sorted(b.title for b in qs)
         self.assertEqual(T(Book.objects.filter(Q(price__lt=10) | Q(active=False))), ["Rust_book", "Zig"])
