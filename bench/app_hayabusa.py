@@ -5,12 +5,15 @@ from hayabusa import orm, templates as tpl
 from common import TEMPLATE, ROWS
 from hayabusa import Hayabusa, HTTPException
 
-orm.connect("postgresql://postgres@%s:5433/postgres" % os.environ.get("PGHOST", "127.0.0.1"))
+db = orm.Database("postgresql://postgres@%s:5433/postgres" % os.environ.get("PGHOST", "127.0.0.1"))
 
 
 class Item(orm.Model):
     __table__ = "items"
     name = orm.Text(); price = orm.Int()
+
+
+db.bind([Item])
 
 
 def items(n):

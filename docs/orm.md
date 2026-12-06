@@ -5,8 +5,15 @@
 ```python
 from hayabusa import orm
 
-db = orm.connect("sqlite:///app.db")
+db = orm.Database("sqlite:///app.db")
+
+class Author(orm.Model):
+    name = orm.Text(max_length=100)
+
+db.bind([Author])        # Author now reads and writes through db
 ```
+
+`db.bind(models)` makes each model, and the link tables of its many-to-many fields, use that database. A model uses one database at a time; bind once at startup, after the models are defined. `db.models` lists what is bound. A model that is not bound raises `RuntimeError` on its first query.
 
 | Database | URL | Extra package |
 |---|---|---|
@@ -62,10 +69,10 @@ Options every field takes: `null=False`, `default=` (a value or a function), `un
 ## Creating tables
 
 ```python
-orm.migrate([Author, Tag, Book])
+orm.migrate(db.models)
 ```
 
-`migrate` creates missing tables and adds missing columns and indexes. It never drops or changes anything, so it is safe to run on every start. For renames, drops and type changes see [Migrations](#migrations).
+`migrate` uses the database the models are bound to (or `db=` when given). It creates missing tables and adds missing columns and indexes. It never drops or changes anything, so it is safe to run on every start. For renames, drops and type changes see [Migrations](#migrations).
 
 ## Create, read, update, delete
 
@@ -201,7 +208,7 @@ The block commits when it ends and rolls back if an exception leaves it. Blocks 
 - PostgreSQL URLs accept `connect_timeout` (default 5 seconds, at least 2), `query_timeout` (default 10 seconds) and `sslmode` (`disable`, `require`, `verify-full`) as query parameters. Use `sslmode=verify-full` across any network you do not control; it checks the server's certificate against the system's certificate authorities unless `sslrootcert` names a file. `query_timeout` makes the server cancel a statement that runs longer, and TCP keepalives drop a connection whose server no longer answers.
 - With SQLite, use a file. `sqlite:///:memory:` gives every thread its own separate empty database.
 
-To use more than one database, keep the object `orm.connect()` or `orm.Database(url)` returns and pass it on: `Book.objects.using(replica).filter(...)`, `book.save(db=archive)`.
+To use more than one database, bind each group of models to its own `orm.Database`. For a single query on another database, pass it: `Book.objects.using(replica).filter(...)`, `book.save(db=archive)`.
 
 ## Migrations
 
@@ -222,7 +229,7 @@ hayabusa migrate --sql               # prints the statements, runs nothing
 hayabusa migrate check               # exit 1 if models, files and database disagree: for CI
 ```
 
-The commands expect the layout `hayabusa new` creates: `models.py` with a `MODELS` list, and the database in `DATABASE_URL`. A generated file looks like this:
+The commands expect the layout `hayabusa new` creates: `models.py` defines `db = orm.Database(url)` and binds the models with `db.bind([...])`. A generated file looks like this:
 
 ```python
 """add_slug"""
@@ -254,7 +261,7 @@ What the generator detects: new and dropped tables, new and dropped columns, cha
 
 Reverting a dropped column or table brings back the structure, not the data.
 
-From Python, the same functions are `orm.make_migration(MODELS, name)`, `orm.upgrade("migrations")` and `orm.downgrade("migrations")`. Once a project has migration files, call `orm.upgrade("migrations")` where it called `orm.migrate(MODELS)`, or run `hayabusa migrate` as a release step.
+From Python, the same functions are `orm.make_migration(db.models, name)`, `orm.upgrade("migrations", db)` and `orm.downgrade("migrations", db)`. Once a project has migration files, call `orm.upgrade("migrations", db)` where it called `orm.migrate(db.models)`, or run `hayabusa migrate` as a release step.
 
 ### Data migrations
 
@@ -356,8 +363,8 @@ MIGRATIONS = [
     orm.Migration("0004_drop_legacy", orm.DropColumn(Book, "legacy_code")),
 ]
 
-orm.migrate(MODELS)
-orm.upgrade(MIGRATIONS)          # orm.apply_migrations is the same function
+orm.migrate(db.models)
+orm.upgrade(MIGRATIONS, db)      # orm.apply_migrations is the same function
 ```
 
 Applied names are recorded in the `orm_migrations` table, so each migration runs once per database. Never edit or reorder a migration that has run somewhere; add a new one.
@@ -385,17 +392,17 @@ On PostgreSQL, SQLite and SQL Server each migration runs in one transaction, up 
 Before you run migrations:
 
 - `hayabusa migrate --sql`, or `dry_run=True` on `orm.upgrade()` and `orm.downgrade()`, returns the SQL without running it.
-- `hayabusa migrate check` reports model changes without a file, files not applied, and columns that differ between the models and the database (`orm.diff(MODELS)`).
+- `hayabusa migrate check` reports model changes without a file, files not applied, and columns that differ between the models and the database (`orm.diff(db.models)`).
 - Back up the database before a migration that drops or alters anything.
 
 When several servers start at once, run migrations from one place (a release step, or one designated server), not from every server.
 
 ## Raw SQL
 
-For a query the ORM should not build, write SQL with named parameters and run it on the database object that `orm.connect()` returns. Every value is sent as a bound parameter, never pasted into the SQL, so user input cannot change the statement. Pick the method by what you expect back:
+For a query the ORM should not build, write SQL with named parameters and run it on the `orm.Database`. Every value is sent as a bound parameter, never pasted into the SQL, so user input cannot change the statement. Pick the method by what you expect back:
 
 ```python
-db = orm.connect(os.environ["DATABASE_URL"])
+db = orm.Database(os.environ["DATABASE_URL"])
 
 db.query("SELECT id, title FROM books WHERE author_id = :author AND price < :max", author=ann, max=20)
 # [{"id": 1, "title": "Go"}, {"id": 3, "title": "Zig"}]       every row, as a dict; [] when none

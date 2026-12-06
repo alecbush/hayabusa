@@ -175,7 +175,7 @@ def order(c):
 ```python
 from hayabusa import orm
 
-orm.connect("postgresql://app:secret@db/app")        # or sqlite:///app.db, mysql://, mssql://, oracle://
+db = orm.Database("postgresql://app:secret@db/app")  # or sqlite:///app.db, mysql://, mssql://, oracle://
 
 class Author(orm.Model):
     name = orm.Text(max_length=100)
@@ -185,7 +185,8 @@ class Book(orm.Model):
     price = orm.Decimal(10, 2)
     author = orm.ForeignKey(Author, related_name="books")
 
-orm.migrate([Author, Book])
+db.bind([Author, Book])                              # these models use db
+orm.migrate(db.models)
 
 Book.objects.filter(price__lt=20, author__name__icontains="ann").select_related("author").order_by("-price")[:10]
 ```

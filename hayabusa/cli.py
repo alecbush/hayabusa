@@ -3,7 +3,7 @@
     hayabusa new mysite        create a project folder (app.py, models.py, templates/, static/, Dockerfile)
     hayabusa dev [app.py]      run it for development: one worker, debug on, restart when a .py file changes
 
-Migration files (in the project folder: models.py with a MODELS list, DATABASE_URL for the database):
+Migration files (in the project folder: models.py with `db = orm.Database(url)` and `db.bind([...])`):
 
     hayabusa makemigrations [name]        write the next file in migrations/ from what changed in models.py
     hayabusa makemigrations --empty name  write an empty one, for changes to data you write yourself
@@ -26,9 +26,7 @@ import os
 from hayabusa import Hayabusa, HTTPException, orm, threaded
 from hayabusa import middleware as mw
 
-from models import MODELS, Note
-
-orm.connect(os.environ.get("DATABASE_URL", "sqlite:///app.db"))
+from models import Note, db
 
 app = Hayabusa()
 app.use(mw.secure_headers(hsts=False))   # set hsts=True once the site is HTTPS-only
@@ -56,10 +54,14 @@ app.get("/healthz", lambda c: c.text("ok"))   # for load balancers and container
 
 
 if __name__ == "__main__":
-    orm.migrate(MODELS)                  # creates tables and adds new columns; never drops anything
+    orm.migrate(db.models)               # creates tables and adds new columns; never drops anything
     app.listen()                         # PORT, HOST and WEB_CONCURRENCY environment variables apply
 ''',
-    "models.py": '''from hayabusa import orm
+    "models.py": '''import os
+
+from hayabusa import orm
+
+db = orm.Database(os.environ.get("DATABASE_URL", "sqlite:///app.db"))
 
 
 class Note(orm.Model):
@@ -67,7 +69,7 @@ class Note(orm.Model):
     created = orm.DateTime(auto_now_add=True)
 
 
-MODELS = [Note]
+db.bind([Note])
 ''',
     "templates/base.html": '''<!doctype html>
 <html lang="en">
@@ -187,32 +189,32 @@ def dev(script):
 
 
 def _project():
-    """the project as `hayabusa new` lays it out -> (orm, models.MODELS), with the database connected"""
+    """the project as `hayabusa new` lays it out -> (orm, models.db): the database and the models bound to it"""
     from hayabusa import orm
     sys.path.insert(0, os.getcwd())
     try:
-        models = __import__("models").MODELS
+        db = __import__("models").db
     except (ImportError, AttributeError) as e:
-        sys.exit("hayabusa: this needs models.py with a MODELS list in the current folder (%s)" % e)
-    if orm._default[0] is None:  # (models.py may have connected already)
-        orm.connect(os.environ.get("DATABASE_URL", "sqlite:///app.db"))
-    return orm, models
+        sys.exit("hayabusa: this needs models.py with db = orm.Database(url) in the current folder (%s)" % e)
+    if not isinstance(db, orm.Database) or not db.models:
+        sys.exit("hayabusa: models.db must be an orm.Database with models bound to it: db.bind([...])")
+    return orm, db
 
 
 def makemigrations(args):
-    orm, models = _project()
-    path = orm.make_migration(models, ([a for a in args if a != "--empty"] or [None])[0], empty="--empty" in args)
+    orm, db = _project()
+    path = orm.make_migration(db.models, ([a for a in args if a != "--empty"] or [None])[0], empty="--empty" in args)
     print("wrote %s: read it, then run `hayabusa migrate`" % path if path else "no changes: models.py matches migrations/")
 
 
 def migrate(args):
-    orm, models = _project()
+    orm, db = _project()
     sql = "--sql" in args
     args = [a for a in args if a != "--sql"] or ["up"]
     if args == ["check"]:
-        text = orm.make_migration(models, dry_run=True)
-        pending = list(orm.upgrade("migrations", dry_run=True))
-        drift = not text and not pending and {k: v for k, v in orm.diff(models).items() if v}
+        text = orm.make_migration(db.models, dry_run=True)
+        pending = list(orm.upgrade("migrations", db, dry_run=True))
+        drift = not text and not pending and {k: v for k, v in orm.diff(db.models, db).items() if v}
         if text:
             print("models.py has changes that no migration file holds (run `hayabusa makemigrations`):\n\n" + text)
         if pending:
@@ -224,7 +226,7 @@ def migrate(args):
         print("up to date")
     elif args[0] in ("up", "down") and len(args) <= 2:
         run = orm.upgrade if args[0] == "up" else orm.downgrade
-        done = run("migrations", dry_run=sql, to=args[1] if len(args) == 2 else None)
+        done = run("migrations", db, dry_run=sql, to=args[1] if len(args) == 2 else None)
         for name in done:
             print("-- %s\n%s" % (name, "\n".join(done[name])) if sql else
                   ("applied " if args[0] == "up" else "reverted ") + name)

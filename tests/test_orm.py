@@ -94,6 +94,11 @@ class ParentV4(orm.Model):
     label = orm.Text(max_length=100, null=True)
 
 
+def bind_all(db):
+    """bind every model these tests define to db (each suite runs on its own database)"""
+    db.bind([m for name, m in list(orm.Model._registry.items()) if not name.startswith("table:")])
+
+
 MIG_TABLES = ["mig_kids", "mig_children", "mig_parents", "orm_migrations"]
 
 
@@ -155,7 +160,7 @@ class Suite:
     @classmethod
     def setUpClass(cls):
         cls.db = orm.Database(cls.url)
-        orm._default[0] = cls.db
+        bind_all(cls.db)
         orm.drop_tables(MODELS + [Gadget], cls.db)
         orm.migrate(MODELS, cls.db)
 
@@ -165,7 +170,7 @@ class Suite:
         cls.db.close()
 
     def setUp(self):
-        orm._default[0] = self.db
+        bind_all(self.db)
         Book.objects.delete()
         Author.objects.delete()
         Publisher.objects.delete()
@@ -189,7 +194,8 @@ class Suite:
             name = orm.Text(max_length=50)
             color = orm.Text(max_length=20, default="red")
             weight = orm.Float(null=True, index=True)
-        plan = orm.migrate([Gadget2], self.db)
+        self.db.bind([Gadget2])
+        plan = orm.migrate([Gadget2])                                    # the database it is bound to
         self.assertEqual(len(plan), 3)  # two ADD COLUMNs and one index
         self.assertEqual(Gadget2.objects.get(name="g").color, "red")
         with self.assertRaises(ValueError):
@@ -617,6 +623,27 @@ class Suite:
         self.assertEqual(self.db.execute("UPDATE %s SET %s = :p WHERE %s = :a" % (books, q("pages"), q("author_id")),
                                          p=5, a=self.ann), 2)            # writes return the rows changed
 
+    def test_bind(self):
+        class Loose(orm.Model):
+            __table__ = "loose_test"
+            name = orm.Text()
+        with self.assertRaisesRegex(RuntimeError, r"Loose is not bound to a database: call db.bind\(\[Loose\]\)"):
+            Loose.objects.count()
+        with self.assertRaises(RuntimeError):
+            Loose(name="x").save()
+        with self.assertRaises(RuntimeError):
+            orm.upgrade([], None)                                          # the runner needs the database
+        other = orm.Database(self.url)
+        other.bind([Loose])
+        self.assertIs(Loose._meta.db, other)
+        self.assertEqual(other.models, [Loose])
+        other.bind([Loose])
+        self.assertEqual(other.models, [Loose])                            # binding twice adds it once
+        self.assertIs(Book._meta.m2m["labels"].through._meta.db, self.db)  # link tables are bound with their model
+        self.assertEqual(Loose.objects.using(self.db).sql()[0], 'SELECT t0.%s, t0.%s FROM %s t0' % (
+            self.db.dialect.quote("id"), self.db.dialect.quote("name"), self.db.dialect.quote("loose_test")))
+        other.close()
+
     def test_preconditions(self):
         db, q = self.db, self.db.dialect.quote
         for tname in ("mf_pre", "orm_migrations"):
@@ -697,7 +724,7 @@ class Integration(unittest.TestCase):
         import threading
         from hayabusa import Hayabusa
         db = orm.Database("postgresql://postgres@127.0.0.1:5433/postgres")
-        orm._default[0] = db
+        bind_all(db)
         orm.drop_tables(MODELS, db)
         orm.migrate(MODELS, db)
         a = Author.objects.create(name="T", email="t@x")

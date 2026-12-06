@@ -4,10 +4,11 @@ from common import TEMPLATE, ROWS
 from starlette.applications import Starlette
 from starlette.responses import PlainTextResponse, JSONResponse, HTMLResponse
 from starlette.routing import Route
-orm.connect("postgresql://postgres@127.0.0.1:5433/postgres")
+db = orm.Database("postgresql://postgres@127.0.0.1:5433/postgres")
 class Item(orm.Model):
     __table__ = "items"
     name = orm.Text(); price = orm.Int()
+db.bind([Item])
 def items(n): return list(Item.objects.order_by("id")[:n].values())
 page = jinja2.Environment(autoescape=True).from_string(TEMPLATE)
 # sync driver called inside async handlers: blocks the loop, same as any sync DB call without a threadpool

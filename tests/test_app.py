@@ -495,7 +495,7 @@ class ScaffoldTests(unittest.TestCase):
     def test_new_project_runs(self):
         root = os.path.join(tempfile.mkdtemp(), "mysite")
         cli.new(root)
-        code = ("import app, models; from hayabusa import orm; orm.migrate(models.MODELS)\n"
+        code = ("import app, models; from hayabusa import orm; orm.migrate(models.db.models)\n"
                 "st, h, b = app.app.request('/notes', method='POST', body='text=hi+%3Cb%3E',"
                 " headers={'Content-Type': 'application/x-www-form-urlencoded'})\n"
                 "assert (st, h['location']) == (303, '/'), st\n"
@@ -526,11 +526,11 @@ class ScaffoldTests(unittest.TestCase):
         self.assertIn("applied 0001_initial", run("migrate"))
         self.assertIn("up to date", run("migrate", "check"))
         with open(os.path.join(root, "models.py"), "w") as f:   # a lookup table, and notes that point at it
-            f.write("from hayabusa import orm\n\n\n"
+            f.write("from hayabusa import orm\n\ndb = orm.Database('sqlite:///app.db')\n\n\n"
                     "class Kind(orm.Model):\n    name = orm.Text(max_length=20)\n\n\n"
                     "class Note(orm.Model):\n    text = orm.Text(max_length=500)\n"
                     "    created = orm.DateTime(auto_now_add=True)\n    kind = orm.ForeignKey(Kind, null=True)\n\n\n"
-                    "MODELS = [Kind, Note]\n")
+                    "db.bind([Kind, Note])\n")
         self.assertIn("0002_kinds.py", run("makemigrations", "kinds"))
 
         def fill(name, up, pre=""):  # an empty migration, filled in by hand
@@ -550,7 +550,7 @@ class ScaffoldTests(unittest.TestCase):
         self.assertIn("applied 0004_retire_todo", run("migrate"))
         self.assertIn("no changes", run("makemigrations"))
         self.assertIn("up to date", run("migrate", "check"))
-        code = ("import models; from hayabusa import orm; orm.connect('sqlite:///app.db')\n"
+        code = ("import models\n"
                 "assert list(models.Kind.objects.values_list('name', flat=True)) == ['memo']\n"
                 "assert models.Note.objects.get(text='n').kind_id == 1\n")
         out = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True)

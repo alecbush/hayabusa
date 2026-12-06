@@ -1,7 +1,7 @@
 """orm: a full ORM for hayabusa that targets PostgreSQL, MySQL/MariaDB, SQLite, SQL Server and Oracle.
 
     from hayabusa import orm
-    db = orm.connect("postgresql://user:pass@localhost/app")     # or sqlite:///app.db, mysql://..., mssql://..., oracle://...
+    db = orm.Database("postgresql://user:pass@localhost/app")    # or sqlite:///app.db, mysql://..., mssql://..., oracle://...
 
     class Author(orm.Model):
         name = orm.Text(max_length=100)
@@ -14,6 +14,7 @@
         author = orm.ForeignKey(Author, related_name="books", on_delete="CASCADE")
         tags = orm.JSON(default=list)
 
+    db.bind([Author, Book])                                       # these models use db
     orm.migrate([Author, Book])                                   # create/add only; never drops
 
     a = Author.objects.create(name="Ann", email="ann@example.com")
@@ -24,6 +25,7 @@
     Book.objects.filter(author=a).update(price=orm.F("price") * 2)
     orm.Q(price__gt=10) | ~orm.Q(title__startswith="G")
     Book.objects.aggregate(n=orm.Count("id"), avg=orm.Avg("price"))
+    db.query("SELECT title FROM books WHERE price < :max", max=20)   # raw SQL -> [{"title": "Go"}]
     with db.transaction():
         ...
 
@@ -45,7 +47,7 @@ import time
 import uuid as _uuid
 from urllib.parse import parse_qsl, unquote, urlsplit
 
-__all__ = ["connect", "Database", "Model", "Int", "BigInt", "Float", "Decimal", "Text", "Bool", "DateTime",
+__all__ = ["Database", "Model", "Int", "BigInt", "Float", "Decimal", "Text", "Bool", "DateTime",
            "Date", "Time", "JSON", "Bytes", "UUID", "ForeignKey", "ManyToMany", "Q", "F", "Count", "Sum", "Avg",
            "Min", "Max",
            "migrate", "drop_tables", "diff", "Migration", "apply_migrations", "RenameColumn", "DropColumn",
@@ -398,6 +400,7 @@ class Database:
         self.scheme = u.scheme.split("+")[0]
         self.options = dict(parse_qsl(u.query), **options)
         self._tl = threading.local()
+        self.models = []  # the models bound to this database, in the order bind() got them
         self._down_until = 0.0
         if hasattr(os, "register_at_fork"):  # a forked worker must not talk on its parent's connection
             os.register_at_fork(after_in_child=self._forget)
@@ -552,6 +555,14 @@ class Database:
             if rel:
                 self.execute_raw(rel)
 
+    def bind(self, models):
+        """make these models (and their many-to-many link tables) use this database: db.bind([Author, Book]).
+        A model uses one database at a time: binding it again moves it. Bind at startup, before requests."""
+        models = list(models)
+        for m in _with_links(models):
+            m._meta.db = self
+        self.models += [m for m in models if m not in self.models]
+
     def query(self, sql, **params):
         """run a query with named parameters -> every row, as a dict:
         db.query("SELECT * FROM books WHERE author_id = :a AND price < :p", a=ann, p=20). Every value is
@@ -630,9 +641,6 @@ def _classify(msg, orig=None):
     return DatabaseError(msg)
 
 
-_default = [None]
-
-
 _QUOTED = re.compile(r"""('(?:[^']|'')*'|"(?:[^"]|"")*")""")
 _NAMED = re.compile(r"(?<![:\w]):([A-Za-z_]\w*)")  # :name, but not a PostgreSQL ::cast or Oracle's :1
 
@@ -655,16 +663,13 @@ def _parse_named(sql):
     return out
 
 
-def connect(url, **options):
-    """set the default database for all models: orm.connect("postgresql://u:p@host/db")"""
-    _default[0] = Database(url, **options)
-    return _default[0]
-
-
-def _db(db=None):
-    db = db or _default[0]
+def _db(db, model=None):
+    """the database to use: the one given, else the one the model is bound to"""
+    db = db or (model._meta.db if model is not None else None)
     if db is None:
-        raise RuntimeError("no database: call orm.connect(url) first")
+        if model is None:
+            raise RuntimeError("no database given")
+        raise RuntimeError("%s is not bound to a database: call db.bind([%s])" % (model.__name__, model.__name__))
     return db
 
 
@@ -1104,6 +1109,7 @@ class _Meta:
         self.m2m = {}           # many-to-many field name -> ManyToMany (this model owns it)
         self.m2m_reverse = {}   # reverse many-to-many accessor name -> ManyToMany (owned by the other model)
         self.unique_together = ()
+        self.db = None          # the Database this model is bound to (Database.bind)
 
 
 def _snake_plural(name):
@@ -1227,7 +1233,7 @@ class Model:
                 self.__dict__[f.attr] = now if f.tz else now.replace(tzinfo=None)
 
     def save(self, db=None, update_fields=None):
-        db = _db(db or self._db)
+        db = _db(db or self._db, type(self))
         meta = self._meta
         d = self.__dict__
         self._fill_auto()
@@ -1246,7 +1252,7 @@ class Model:
     def delete(self, db=None):
         if self.pk is None:
             raise ValueError("cannot delete an unsaved %s" % type(self).__name__)
-        QuerySet(self._meta.model, _db(db or self._db)).filter(**{self._meta.pk.name: self.pk}).delete()
+        QuerySet(self._meta.model, _db(db or self._db, type(self))).filter(**{self._meta.pk.name: self.pk}).delete()
         self.__dict__["_saved"] = False
 
     def refresh(self):
@@ -1620,7 +1626,7 @@ class QuerySet:
 
     @property
     def db(self):
-        return _db(self._dbobj)
+        return _db(self._dbobj, self.model)
 
     def _clone(self, **kw):
         qs = type(self).__new__(type(self))
@@ -2195,7 +2201,8 @@ def _ordered(models):
 def migrate(models, db=None, dry_run=False):
     """create missing tables, add missing columns and their indexes. Never drops or alters existing columns.
     Returns the SQL statements (run unless dry_run)."""
-    db = _db(db)
+    models = list(models)
+    db = _db(db, models[0] if models else None)  # (else the database the models are bound to)
     dia = db.dialect
     plan = []
     for m in _ordered(_with_links(models)):
@@ -2223,7 +2230,8 @@ def migrate(models, db=None, dry_run=False):
 
 def drop_tables(models, db=None):
     """DROP the given tables (dependents first). Destroys data: meant for tests."""
-    db = _db(db)
+    models = list(models)
+    db = _db(db, models[0] if models else None)  # (else the database the models are bound to)
     for m in reversed(_ordered(_with_links(models))):
         cols = db._execute(db.dialect.columns_sql(), [m._meta.table]).rows
         if cols:
@@ -2233,7 +2241,8 @@ def drop_tables(models, db=None):
 def diff(models, db=None):
     """compare models with the database -> {"missing_tables": [...], "missing_columns": {table: [...]},
     "extra_columns": {table: [...]}}. Extra columns are only reported: nothing is dropped automatically."""
-    db = _db(db)
+    models = list(models)
+    db = _db(db, models[0] if models else None)  # (else the database the models are bound to)
     out = {"missing_tables": [], "missing_columns": {}, "extra_columns": {}}
     for m in _ordered(_with_links(models)):
         meta = m._meta
@@ -2619,7 +2628,7 @@ def _run(db, name, ops, up):
             db.execute_raw("PRAGMA foreign_keys = ON")
 
 
-def upgrade(migrations, db=None, dry_run=False, to=None):
+def upgrade(migrations, db, dry_run=False, to=None):
     """apply each migration not yet recorded, in order -> names applied (or, with dry_run, {name: [sql]}).
     migrations is a list of Migration or the path of a folder of migration files; `to` stops after that one.
     Each migration runs in one transaction on PostgreSQL, SQLite and SQL Server (all-or-nothing). MySQL and
@@ -2650,10 +2659,10 @@ def upgrade(migrations, db=None, dry_run=False, to=None):
     return out
 
 
-apply_migrations = upgrade  # the name it had before downgrade() existed
+apply_migrations = upgrade  # the name it had before downgrade() existed (db is now required)
 
 
-def downgrade(migrations, db=None, dry_run=False, to=None):
+def downgrade(migrations, db, dry_run=False, to=None):
     """revert applied migrations, newest first, by running their `down` operations -> names reverted (or, with
     dry_run, {name: [sql]}). Without `to` only the last applied one is reverted; to=name goes back to that
     migration, which stays applied; to="base" reverts all. Nothing runs if one of them has no `down`."""

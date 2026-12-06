@@ -52,7 +52,7 @@ hayabusa dev         # one worker, debug on, restarts when a .py file changes
 ```
 mysite/
   app.py              routes, middleware, and the `app.listen()` entry point
-  models.py           ORM models and the MODELS list that migrations use
+  models.py           the database, the ORM models, and db.bind() for them
   templates/
     base.html         the page frame, with {% block %} regions
     index.html        extends base.html
@@ -64,6 +64,24 @@ mysite/
 
 The layout is a convention, not a requirement. The only fixed names are `templates/`, which `c.render()` reads, and whatever folder you pass to `app.static()`. Both resolve relative to the file that creates the app, so the app works from any working directory.
 
+The generated `models.py` opens the database and binds the models to it:
+
+```python
+import os
+
+from hayabusa import orm
+
+db = orm.Database(os.environ.get("DATABASE_URL", "sqlite:///app.db"))
+
+
+class Note(orm.Model):
+    text = orm.Text(max_length=500)
+    created = orm.DateTime(auto_now_add=True)
+
+
+db.bind([Note])
+```
+
 The generated `app.py` is a complete small site: a page that lists notes from the database and a form that adds one.
 
 ```python
@@ -72,9 +90,7 @@ import os
 from hayabusa import Hayabusa, HTTPException, orm, threaded
 from hayabusa import middleware as mw
 
-from models import MODELS, Note
-
-orm.connect(os.environ.get("DATABASE_URL", "sqlite:///app.db"))
+from models import Note, db
 
 app = Hayabusa()
 app.use(mw.secure_headers(hsts=False))
@@ -101,7 +117,7 @@ def add_note(c):
 app.get("/healthz", lambda c: c.text("ok"))
 
 if __name__ == "__main__":
-    orm.migrate(MODELS)
+    orm.migrate(db.models)
     app.listen()
 ```
 

@@ -9,7 +9,7 @@ from decimal import Decimal
 
 from hayabusa import Hayabusa, HTTPException, orm, schema
 
-orm.connect(os.environ.get("DATABASE_URL", "sqlite:///app.db"))
+db = orm.Database(os.environ.get("DATABASE_URL", "sqlite:///app.db"))
 
 
 class Author(orm.Model):
@@ -24,6 +24,9 @@ class Book(orm.Model):
     author = orm.ForeignKey(Author, related_name="books", on_delete="CASCADE")
     tags = orm.JSON(default=list)
     published = orm.Date(null=True)
+
+
+db.bind([Author, Book])
 
 
 class AuthorIn(schema.Schema):       # what a client may send: anything else is ignored, bad values answer 422
@@ -122,5 +125,5 @@ def stats(c):
 
 
 if __name__ == "__main__":
-    orm.migrate([Author, Book])   # creates tables / adds new columns; never drops anything
+    orm.migrate(db.models)        # creates tables / adds new columns; never drops anything
     app.listen(port=int(os.environ.get("PORT", 3000)))

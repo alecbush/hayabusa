@@ -11,7 +11,7 @@ from hayabusa import Hayabusa, orm
 from common import HOST, N_ITEMS, PG_URL, PORT, WORKERS
 
 app = Hayabusa(threaded=True)
-db = orm.connect(PG_URL + "?sslmode=disable")
+db = orm.Database(PG_URL + "?sslmode=disable")
 
 if os.environ.get("RAW") == "1":
     app.get("/db/one", lambda c: c.json(db.query_one("SELECT id, name, price FROM bench_items WHERE id = :id",
@@ -28,6 +28,7 @@ else:
         __table__ = "bench_items"
         name = orm.Text()
         price = orm.Int()
+    db.bind([Item])
 
     app.get("/db/one", lambda c: c.json(Item.objects.get(id=randint(1, N_ITEMS))))
     app.get("/db/many", lambda c: c.json(list(Item.objects.filter(id__gte=randint(1, N_ITEMS - 20)).order_by("id")[:20])))
