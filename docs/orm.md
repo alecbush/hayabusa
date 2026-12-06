@@ -277,8 +277,8 @@ Retiring a record that other rows point at is the same: move the references, the
 
 ```python
 up = [
-    orm.RunSQL("UPDATE tickets SET status_id = 'closed' WHERE status_id = 'legacy'"),
-    orm.RunSQL("DELETE FROM statuses WHERE code = 'legacy'"),
+    orm.RunSQL("UPDATE tickets SET status_id = :new WHERE status_id = :old", new="closed", old="legacy"),
+    orm.RunSQL("DELETE FROM statuses WHERE code = :old", old="legacy"),
 ]
 
 down = None  # one-way: nothing records which tickets moved
@@ -304,7 +304,7 @@ down = None
 
 Query through the `db` you are given. The models are imported as they are when the migration runs, so a migration that uses a column a later model drops stops working. Use `RunSQL` for a migration that has to keep running on new databases for years.
 
-Write values as SQL literals, and give a per-database statement where the SQL differs: `orm.RunSQL({"postgresql": "...", "*": "..."})`. A row with an explicit value in an auto-increment column works on SQLite and MySQL; PostgreSQL does not advance its sequence past it, and SQL Server refuses it. Give lookup tables a primary key you assign (a code, or `orm.Int(primary_key=True)`).
+`RunSQL` takes named parameters as `orm.query()` does (see [Raw SQL](#raw-sql)). Give a per-database statement where the SQL differs: `orm.RunSQL({"postgresql": "...", "*": "..."})`. A row with an explicit value in an auto-increment column works on SQLite and MySQL; PostgreSQL does not advance its sequence past it, and SQL Server refuses it. Give lookup tables a primary key you assign (a code, or `orm.Int(primary_key=True)`).
 
 ### Preconditions
 
@@ -372,7 +372,7 @@ Applied names are recorded in the `orm_migrations` table, so each migration runs
 | `AddIndex(Model, *fields, unique=False)` | add an index |
 | `DropIndex(Model, *columns, unique=False)` | drop an index made by `AddIndex` or `index=True` |
 | `RenameTable(old, new)` | rename a table |
-| `RunSQL(sql)` | your own statement; pass a dict keyed by database name for per-database SQL |
+| `RunSQL(sql, **params)` | your own statement, with named parameters; pass a dict keyed by database name for per-database SQL |
 | `RunPython(fn)` | call `fn(db)`, for changes to data written with the ORM |
 | `RebuildTable(Model)` | recreate the table from the model and copy the data |
 | `DropColumn(Model, column)` | **destroys the column's data** |
@@ -392,10 +392,20 @@ When several servers start at once, run migrations from one place (a release ste
 
 ## Raw SQL
 
-For a query the ORM should not build, run SQL on the database object. Placeholders are the database's own (`$1` on PostgreSQL, `?` on SQLite), and values are still sent as bound parameters:
+For a query the ORM should not build, use `orm.query()` with named parameters. Every value is sent as a bound parameter, never pasted into the SQL, so user input cannot change the statement:
 
 ```python
-db = orm.connect(os.environ["DATABASE_URL"])
-result = db.execute("SELECT id, name FROM users WHERE id = $1", (7,))
-result.columns, result.rows, result.rowcount      # ["id", "name"], [[7, "Ann"]], 1
+result = orm.query("SELECT id, title FROM books WHERE author_id = :author AND price < :max",
+                   author=ann, max=20)
+result.columns, result.rows, result.rowcount      # ["id", "title"], [[1, "Go"]], 1
+
+orm.query("DELETE FROM books WHERE id IN (:ids)", ids=[3, 4, 5])
 ```
+
+- A model instance stands for its primary key (`author=ann`).
+- A list or tuple expands to one parameter per item, for `IN (:ids)`. An empty list is an error.
+- A name in the SQL without a value, or a value whose name is not in the SQL, raises `ValueError`.
+- `:name` inside a quoted string is left alone, and so is a PostgreSQL cast such as `price::text`.
+- Table and column names cannot be parameters. Write them in the SQL.
+
+`db.query()` does the same on a database other than the default. `db.execute(sql, params)` takes the database's own placeholders (`$1` on PostgreSQL, `?` on SQLite) and a list of values.

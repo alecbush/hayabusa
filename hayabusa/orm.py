@@ -45,7 +45,7 @@ import time
 import uuid as _uuid
 from urllib.parse import parse_qsl, unquote, urlsplit
 
-__all__ = ["connect", "Database", "Model", "Int", "BigInt", "Float", "Decimal", "Text", "Bool", "DateTime",
+__all__ = ["connect", "query", "Database", "Model", "Int", "BigInt", "Float", "Decimal", "Text", "Bool", "DateTime",
            "Date", "Time", "JSON", "Bytes", "UUID", "ForeignKey", "ManyToMany", "Q", "F", "Count", "Sum", "Avg",
            "Min", "Max",
            "migrate", "drop_tables", "diff", "Migration", "apply_migrations", "RenameColumn", "DropColumn",
@@ -551,6 +551,36 @@ class Database:
             if rel:
                 self.execute_raw(rel)
 
+    def query(self, sql, **params):
+        """run SQL with named parameters -> Result: db.query("SELECT * FROM books WHERE author_id = :a AND
+        price < :p", a=ann, p=20). Every value is sent bound, never pasted into the SQL. A model instance
+        stands for its primary key; a list or tuple expands to one parameter per item, for IN (:ids)."""
+        out, args, used = [], [], set()
+        for part in _QUOTED.split(sql):  # (quoted strings and identifiers are kept as they are)
+            if part[:1] in ("'", '"'):
+                out.append(part)
+                continue
+
+            def bind(m):
+                name = m.group(1)
+                if name not in params:
+                    raise ValueError("query: no value for :%s" % name)
+                used.add(name)
+                v = params[name]
+                items = v if isinstance(v, (list, tuple)) else [v]
+                if not items:
+                    raise ValueError("query: :%s is an empty list" % name)
+                ph = []
+                for x in items:
+                    args.append(x.pk if isinstance(x, Model) else x)
+                    ph.append(self.dialect.param(len(args)))
+                return ", ".join(ph)
+            out.append(_NAMED.sub(bind, part))
+        extra = set(params) - used
+        if extra:
+            raise ValueError("query: %s not in the SQL" % ", ".join(sorted(":" + n for n in extra)))
+        return self.execute("".join(out), args)
+
     def execute_raw(self, sql):
         cur = self._conn().cursor()
         cur.execute(sql)
@@ -572,6 +602,15 @@ def _classify(msg, orig=None):
 
 
 _default = [None]
+
+
+_QUOTED = re.compile(r"""('(?:[^']|'')*'|"(?:[^"]|"")*")""")
+_NAMED = re.compile(r"(?<![:\w]):([A-Za-z_]\w*)")  # :name, but not a PostgreSQL ::cast or Oracle's :1
+
+
+def query(sql, **params):
+    """db.query() on the default database"""
+    return _db().query(sql, **params)
 
 
 def connect(url, **options):
@@ -2341,10 +2380,15 @@ class CreateTables(Operation):
 
 
 class RunSQL(Operation):
-    """RunSQL("UPDATE ...") or RunSQL({"postgresql": "...", "mysql": "...", "*": "..."})"""
+    """RunSQL("UPDATE tickets SET status_id = :new WHERE status_id = :old", new="closed", old="legacy"), run
+    as db.query(). Pass a dict for SQL that differs per database: RunSQL({"postgresql": "...", "*": "..."})"""
 
-    def __init__(self, sql):
-        self.statements = sql
+    def __init__(self, sql, **params):
+        self.statements, self.params = sql, params
+
+    def run(self, db):
+        for stmt in self.sql(db):
+            db.query(stmt, **self.params)
 
     def sql(self, db):
         s = self.statements

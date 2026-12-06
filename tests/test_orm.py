@@ -514,8 +514,13 @@ class Suite:
             orm.upgrade(d, db)
         self.assertEqual(names(), {"old": "Old", "open": "Open"})
         os.remove(os.path.join(d, "0003_retire_old.py"))
-        write("retire_old", ["UPDATE mf_tickets SET status_id = 'open' WHERE status_id = 'old'",
-                             "DELETE FROM mf_statuses WHERE code = 'old'"])
+        path = orm.make_migration(v1, "retire_old", d, empty=True)
+        with open(path) as f:
+            text = f.read()
+        with open(path, "w") as f:  # named parameters, as in db.query()
+            f.write(text.replace("up = [\n]", "up = [\n"
+                    "    orm.RunSQL('UPDATE mf_tickets SET status_id = :new WHERE status_id = :old', new='open', old='old'),\n"
+                    "    orm.RunSQL('DELETE FROM mf_statuses WHERE code = :old', old='old'),\n]"))
         self.assertEqual(orm.upgrade(d, db), ["0003_retire_old"])
         self.assertEqual(TicketV1.objects.get(id=t.id).status_id, "open")
         self.assertEqual(names(), {"open": "Open"})
@@ -580,6 +585,21 @@ class Suite:
         self.assertEqual(orm.upgrade(d, db), ["0001_initial", "0002_two"])
         for tname in ("mf_ix", "orm_migrations"):
             db.execute("DROP TABLE %s" % db.dialect.quote(tname))
+
+    def test_query_named_params(self):
+        q = self.db.dialect.quote
+        sql = "SELECT %s FROM %s WHERE author_id = :a AND title IN (:titles) AND title <> ':a' ORDER BY %s" % (
+            q("title"), q("books"), q("title"))
+        self.assertEqual(orm.query(sql, a=self.ann, titles=["Go 100%", "Rust_book", "Zig"]).rows,
+                         [["Go 100%"], ["Rust_book"]])                    # instance -> its pk; list -> IN
+        self.assertEqual(self.db.query("SELECT COUNT(*) FROM %s WHERE title = :t" % q("books"), t="x' OR '1'='1").rows,
+                         [[0]])                                           # values are bound, never pasted
+        with self.assertRaises(ValueError):
+            orm.query(sql, a=1)                                           # :titles missing
+        with self.assertRaises(ValueError):
+            orm.query(sql, a=1, titles=["x"], typo=2)                     # :typo not in the SQL
+        with self.assertRaises(ValueError):
+            orm.query(sql, a=1, titles=[])
 
     def test_preconditions(self):
         db, q = self.db, self.db.dialect.quote
