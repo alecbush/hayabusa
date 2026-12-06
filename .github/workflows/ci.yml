@@ -21,7 +21,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: pip install -e .
+      - run: pip install -e ".[postgres]"
       - name: PostgreSQL for the Postgres cases
         if: runner.os == 'Linux'
         run: bash tests/pg_setup.sh "$RUNNER_TEMP/pg"

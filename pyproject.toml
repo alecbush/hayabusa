@@ -19,6 +19,7 @@ classifiers = [
 
 [project.optional-dependencies]
 fast = ["orjson"]              # faster c.json()
+postgres = ["psycopg[binary]>=3.2"]
 mysql = ["pymysql"]
 mssql = ["pyodbc"]
 oracle = ["oracledb"]

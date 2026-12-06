@@ -26,7 +26,7 @@ GRANIAN_WSGI = GRANIAN + ["--interface", "wsgi", "--blocking-threads", "32"]
 SERVERS = [
     ("hayabusa ORM", "built in", [HPY, "db_hayabusa.py"], {"HAYABUSA_CORE": "0"}),
     ("hayabusa ORM + Rust core", "built in", [HPY, "db_hayabusa.py"], {}),
-    ("hayabusa, bare driver", "built in", [HPY, "db_hayabusa.py"], {"RAW": "1", "HAYABUSA_CORE": "0"}),
+    ("hayabusa, raw SQL", "built in", [HPY, "db_hayabusa.py"], {"RAW": "1", "HAYABUSA_CORE": "0"}),
     ("hayabusa ORM, default 64 threads", "built in", [HPY, "db_hayabusa.py"], {"THREADS": "64", "HAYABUSA_CORE": "0"}),
     ("django ORM", "gunicorn gthread", GTHREAD + ["db_django:app"], {}),
     ("django ORM", "granian", GRANIAN_WSGI + ["db_django:app"], {}),

@@ -9,7 +9,7 @@
         app.listen(port=3000)
 
 Batteries live in submodules and load only when imported:
-hayabusa.orm (ORM + migrations), hayabusa.pg (Postgres driver), hayabusa.view (SSR + SPA components),
+hayabusa.orm (ORM + migrations), hayabusa.view (SSR + SPA components),
 hayabusa.templates (HTML templates), hayabusa.middleware (CORS, sessions, CSRF, security headers).
 """
 from .server import (Context, Hayabusa, HTTPException, UploadFile, WebSocket, WSEvent, serve, threaded,

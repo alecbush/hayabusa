@@ -69,7 +69,7 @@ The pool has up to 64 threads per worker by default (`app.listen(threads=64)`); 
 The right number depends on how long handlers wait:
 
 - **Long waits** (a slow service, a report query, `time.sleep()`): a waiting thread costs nothing, and each one is a request in progress. Keep the default, or raise it.
-- **Short waits** (queries that return in under a millisecond): use fewer threads, about 8. Threads that all have work take turns on Python's interpreter lock, and every turn costs a switch. In the [PostgreSQL benchmark](benchmarks.md#postgresql) the ORM answered 22,700 single-row reads per second with 8 threads per worker and 20,000 with the default 64.
+- **Short waits** (queries that return in under a millisecond): use fewer threads, about 8. Threads that all have work take turns on Python's interpreter lock, and every turn costs a switch. In the [PostgreSQL benchmark](benchmarks.md#postgresql) the ORM ran 16,700 updates per second with 8 threads per worker and 11,900 with the default 64.
 
 If you do not know, keep the default: too many threads cost some throughput, too few make requests queue.
 

@@ -51,4 +51,4 @@ So WebSocket upgrades, chunked uploads, pipelined requests, HTTP/1.0, large uplo
 
 - No prebuilt wheels are published, so installing needs Rust.
 - Built and tested on Linux only. The code is written to compile on macOS and Windows, but that has not been tried.
-- The core speeds up the server's share of a request. A handler that spends its time in a database gains little: about 5% in the PostgreSQL benchmark. WebSocket messages do not pass through it.
+- The core speeds up the server's share of a request. A handler that spends its time in a database gains nothing measurable in the PostgreSQL benchmark. WebSocket messages do not pass through it.

@@ -5,7 +5,7 @@ import socket
 import time
 import unittest
 
-from hayabusa import pg
+from hayabusa import orm
 from hayabusa import Hayabusa, HTTPException, serve
 
 PORT = 8020
@@ -130,9 +130,12 @@ def crash(c):
     os._exit(3)
 
 
+DB = orm.Database("postgresql://bench_scram:s3cret-scram@127.0.0.1:5433/postgres?sslmode=require")
+
+
 @app.get("/db")
 def db(c):
-    return c.json(pg.conn().query("select count(*) from items")[1][0][0])
+    return c.json(DB.execute("select count(*) from items").rows[0][0])
 
 
 STREAM_MARK = "/tmp/hayabusa_stream_closed"
@@ -326,7 +329,6 @@ class InProcess(unittest.TestCase):
 class Server(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        pg.configure(port=5433, user="bench_scram", password="s3cret-scram", sslmode="require")
         cls.pid = os.fork()
         if cls.pid == 0:
             os.setsid()
@@ -539,8 +541,9 @@ class Server(unittest.TestCase):
     def test_db_scram_tls_and_reconnect(self):
         r = raw_request(b"GET /db HTTP/1.1\r\nHost: x\r\n\r\n")
         self.assertEqual(status_of(r), 200, r)
-        admin = pg.PG(port=5433)
-        admin.query("select pg_terminate_backend(pid) from pg_stat_activity where usename = 'bench_scram'")
+        admin = orm.Database("postgresql://postgres@127.0.0.1:5433/postgres")
+        admin.execute("select pg_terminate_backend(pid) from pg_stat_activity where usename = 'bench_scram'")
+        admin.close()
         r = raw_request(b"GET /db HTTP/1.1\r\nHost: x\r\n\r\n")  # may fail once per worker: never retried
         oks = sum(status_of(raw_request(b"GET /db HTTP/1.1\r\nHost: x\r\n\r\n")) == 200 for _ in range(6))
         self.assertGreaterEqual(oks, 4)  # every worker reconnects on its next request
@@ -548,31 +551,14 @@ class Server(unittest.TestCase):
 
 class Database(unittest.TestCase):
     @needs_pg
-    def test_query_timeout_marks_connection_broken(self):
-        c = pg.PG(port=5433, query_timeout=0.5)
+    def test_query_timeout_cancels_the_statement(self):
+        db = orm.Database("postgresql://postgres@127.0.0.1:5433/postgres?query_timeout=0.5")
         t0 = time.time()
-        with self.assertRaises(TimeoutError):
-            c.query("select pg_sleep(3)")
+        with self.assertRaises(orm.DatabaseError):
+            db.execute("select pg_sleep(3)")
         self.assertLess(time.time() - t0, 1.5)
-        self.assertTrue(c.broken)  # conn() will replace it on next use
-
-    def test_fail_fast_after_connect_failure(self):
-        saved = dict(pg._cfg)
-        try:
-            pg._tl.c = None
-            pg._down_until[0] = 0
-            pg.configure(port=1, host="127.0.0.1")  # nothing listens on port 1
-            with self.assertRaises(OSError):
-                pg.conn()
-            t0 = time.time()
-            with self.assertRaises(pg.PGError):
-                pg.conn()  # within the fail-fast window: no new connect attempt
-            self.assertLess(time.time() - t0, 0.05)
-        finally:
-            pg._cfg.clear()
-            pg._cfg.update(saved)
-            pg._down_until[0] = 0
-            pg._tl.c = None
+        self.assertEqual(db.execute("select 1").rows, [[1]])  # the connection survives the cancel
+        db.close()
 
     def test_default_workers_respects_cpu_quota(self):
         from hayabusa import server

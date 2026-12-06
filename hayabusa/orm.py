@@ -27,7 +27,7 @@
     with db.transaction():
         ...
 
-Drivers: PostgreSQL uses hayabusa.pg (built in). SQLite uses the stdlib sqlite3. MySQL/MariaDB needs PyMySQL
+Drivers: SQLite uses the stdlib sqlite3. PostgreSQL needs psycopg 3, MySQL/MariaDB needs PyMySQL
 (or mysqlclient), SQL Server needs pyodbc, Oracle needs python-oracledb. Identifiers only ever come from
 model definitions and are quoted; every value is sent as a bound parameter.
 """
@@ -151,7 +151,7 @@ class Dialect:
 class PostgresDialect(Dialect):
     name = "postgresql"
     ilike = True
-    # hayabusa.pg decodes every one of these itself (timestamps arrive in UTC: the session time zone)
+    # psycopg decodes every one of these itself (timestamps arrive in UTC: the session time zone)
     native = frozenset({"int", "bigint", "float", "text", "bool", "date", "time", "json", "bytes", "uuid", "decimal",
                         "datetime"})
 
@@ -176,6 +176,11 @@ class PostgresDialect(Dialect):
 
     def columns_sql(self):
         return "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1"
+
+    def to_db(self, f, v):
+        if f.kind == "json" and v is not None:  # psycopg would send a list as an array and refuse a dict
+            return _json.dumps(v, separators=(",", ":"))
+        return v
 
 
 class SQLiteDialect(Dialect):
@@ -396,11 +401,20 @@ class Database:
         user, pw = unquote(u.username or ""), unquote(u.password or "") or None
         dbname = unquote(u.path.lstrip("/"))
         if self.scheme in ("postgresql", "postgres"):
-            from hayabusa import pg
-            return pg.PG(host=u.hostname or "127.0.0.1", port=u.port or 5432, user=user or "postgres",
-                             database=dbname or "postgres", password=pw, sslmode=o.get("sslmode", "disable"),
-                             timeout=float(o.get("connect_timeout", 5)),
-                             query_timeout=float(o.get("query_timeout", 10)))
+            import psycopg
+            ssl = o.get("sslmode", "disable")
+            qt = float(o.get("query_timeout", 10))
+            # RawCursor: PostgreSQL's own $1 placeholders, and a literal % in SQL needs no escaping.
+            # query_timeout: the server cancels a statement that runs longer, and TCP keepalives drop a
+            # connection whose server stopped answering, so a worker never waits forever.
+            return psycopg.connect(
+                host=u.hostname or "127.0.0.1", port=u.port or 5432, user=user or "postgres",
+                dbname=dbname or "postgres", password=pw, sslmode=ssl,
+                sslrootcert=o.get("sslrootcert", "system" if ssl == "verify-full" else None),
+                connect_timeout=max(2, round(float(o.get("connect_timeout", 5)))),  # libpq's minimum is 2 s
+                options="-c timezone=UTC -c statement_timeout=%d" % (qt * 1000),
+                keepalives_idle=max(1, round(qt)), keepalives_interval=1, keepalives_count=3,
+                autocommit=True, cursor_factory=psycopg.RawCursor)
         if self.scheme == "sqlite":
             import sqlite3
             path = u.path[1:] if u.path.startswith("/") else u.path   # sqlite:///rel.db, sqlite:////abs.db
@@ -469,13 +483,6 @@ class Database:
 
     def execute(self, sql, params=()):
         c = self._conn()
-        if self.scheme in ("postgresql", "postgres"):
-            from hayabusa import pg
-            try:
-                names, rows = c.query(sql, params)
-            except pg.PGError as e:
-                raise _classify(str(e)) from None
-            return Result(names, rows, c.rowcount)
         cur = c.cursor()
         try:
             cur.execute(sql, list(params))
@@ -490,7 +497,8 @@ class Database:
                 with contextlib.suppress(Exception):
                     c.close()
                 self._tl.c = None  # reconnect on next use
-            raise _classify(str(e), e) from None
+            # psycopg appends DETAIL and CONTEXT lines to str(e): keep the server's one-line message
+            raise _classify(getattr(getattr(e, "diag", None), "message_primary", None) or str(e), e) from None
         finally:
             with contextlib.suppress(Exception):
                 cur.close()
@@ -529,13 +537,9 @@ class Database:
                 self.execute_raw(rel)
 
     def execute_raw(self, sql):
-        c = self._conn()
-        if self.scheme in ("postgresql", "postgres"):
-            c.query(sql)
-        else:
-            cur = c.cursor()
-            cur.execute(sql)
-            cur.close()
+        cur = self._conn().cursor()
+        cur.execute(sql)
+        cur.close()
 
 
 def _is_disconnect(e):

@@ -448,6 +448,8 @@ class Integration(unittest.TestCase):
                     Book.objects.filter(title__startswith="b%d-" % i).count()
             except Exception as e:  # each thread must get its own connection
                 errors.append(e)
+            finally:
+                db.close()
         ts = [threading.Thread(target=work, args=(i,)) for i in range(8)]
         [t.start() for t in ts]
         [t.join() for t in ts]
@@ -475,21 +477,6 @@ class SQLiteTests(Suite, unittest.TestCase):
 @needs_pg
 class PostgresTests(Suite, unittest.TestCase):
     url = "postgresql://postgres@127.0.0.1:5433/postgres"
-
-
-class PostgresText(unittest.TestCase):
-    def test_timestamps_as_postgres_writes_them(self):  # short fraction and '+00': fromisoformat rejects both before 3.11
-        from hayabusa import pg
-        tz = dt.timezone
-        self.assertEqual(pg._CONV[1184](b"2026-12-05 08:03:23.5+00"),
-                         dt.datetime(2026, 12, 5, 8, 3, 23, 500000, tzinfo=tz.utc))
-        self.assertEqual(pg._CONV[1184](b"2026-12-05 08:03:23-05"),
-                         dt.datetime(2026, 12, 5, 8, 3, 23, tzinfo=tz(dt.timedelta(hours=-5))))
-        self.assertEqual(pg._CONV[1184](b"2026-12-05 08:03:23.648861+05:30"),
-                         dt.datetime(2026, 12, 5, 8, 3, 23, 648861, tzinfo=tz(dt.timedelta(hours=5, minutes=30))))
-        self.assertEqual(pg._CONV[1114](b"2026-12-05 08:03:23.25"), dt.datetime(2026, 12, 5, 8, 3, 23, 250000))
-        self.assertEqual(pg._CONV[1083](b"08:03:23.1"), dt.time(8, 3, 23, 100000))
-        self.assertEqual(pg._CONV[1184](b"infinity"), "infinity")
 
 
 class GeneratedSQL(unittest.TestCase):

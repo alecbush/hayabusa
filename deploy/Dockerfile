@@ -8,7 +8,7 @@ WORKDIR /app
 RUN useradd --system --uid 10001 app && chown app /app
 COPY pyproject.toml README.md ./
 COPY hayabusa hayabusa
-RUN pip install --no-cache-dir .
+RUN pip install --no-cache-dir ".[postgres]"
 COPY --chown=app examples examples
 USER app
 EXPOSE 3000

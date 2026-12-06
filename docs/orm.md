@@ -11,7 +11,7 @@ db = orm.connect("sqlite:///app.db")
 | Database | URL | Extra package |
 |---|---|---|
 | SQLite | `sqlite:///app.db` (relative), `sqlite:////var/data/app.db` (absolute) | none |
-| PostgreSQL | `postgresql://user:password@host:5432/dbname?sslmode=verify-full` | none (built-in driver) |
+| PostgreSQL | `postgresql://user:password@host:5432/dbname?sslmode=verify-full` | `psycopg[binary]` (3.2 or newer) |
 | MySQL, MariaDB | `mysql://user:password@host/dbname` | `pymysql` |
 | SQL Server | `mssql://user:password@host/dbname` | `pyodbc` |
 | Oracle | `oracle://user:password@host/service` | `oracledb` |
@@ -198,7 +198,7 @@ The block commits when it ends and rolls back if an exception leaves it. Blocks 
 - Each worker process has its own connections. A connection opened before the workers start (by `orm.migrate()` in `__main__`, for instance) stays with the master and is never shared.
 - A connection that breaks is replaced on the next query. Queries are never retried automatically, because repeating a write is not always safe.
 - After a failed connection attempt, further attempts fail at once for two seconds with `orm.DatabaseError` instead of each request waiting for the timeout. This keeps the site responsive while the database is down.
-- PostgreSQL URLs accept `connect_timeout` (default 5 seconds), `query_timeout` (default 10 seconds) and `sslmode` (`disable`, `require`, `verify-full`) as query parameters. Use `sslmode=verify-full` across any network you do not control.
+- PostgreSQL URLs accept `connect_timeout` (default 5 seconds, at least 2), `query_timeout` (default 10 seconds) and `sslmode` (`disable`, `require`, `verify-full`) as query parameters. Use `sslmode=verify-full` across any network you do not control; it checks the server's certificate against the system's certificate authorities unless `sslrootcert` names a file. `query_timeout` makes the server cancel a statement that runs longer, and TCP keepalives drop a connection whose server no longer answers.
 - With SQLite, use a file. `sqlite:///:memory:` gives every thread its own separate empty database.
 
 To use more than one database, keep the object `orm.connect()` or `orm.Database(url)` returns and pass it on: `Book.objects.using(replica).filter(...)`, `book.save(db=archive)`.
@@ -243,13 +243,12 @@ Before you run migrations:
 
 When several servers start at once, run migrations from one place (a release step, or one designated server), not from every server.
 
-## The bare PostgreSQL driver
+## Raw SQL
 
-`hayabusa.pg` is the driver under the ORM. It speaks the PostgreSQL wire protocol directly, with SCRAM-SHA-256 authentication, TLS, prepared-statement caching, timeouts and reconnect. Use it when you want raw SQL and nothing else:
+For a query the ORM should not build, run SQL on the database object. Placeholders are the database's own (`$1` on PostgreSQL, `?` on SQLite), and values are still sent as bound parameters:
 
 ```python
-from hayabusa import pg
-
-pg.configure(host="db", user="app", password=os.environ["PGPASSWORD"], database="app", sslmode="verify-full")
-columns, rows = pg.conn().query("SELECT id, name FROM users WHERE id = $1", (7,))
+db = orm.connect(os.environ["DATABASE_URL"])
+result = db.execute("SELECT id, name FROM users WHERE id = $1", (7,))
+result.columns, result.rows, result.rowcount      # ["id", "name"], [[7, "Ann"]], 1
 ```

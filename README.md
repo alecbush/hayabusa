@@ -38,18 +38,18 @@ python app.py
 
 ## Why
 
-- **Fast.** With its optional [Rust core](docs/rust-core.md), the fastest of the 14 Python frameworks measured on plain text, JSON and templates: 221,000 requests/s on plain text against 175,000 for the next best. In pure Python it is still first on templates and second on plain text. It also leads the PostgreSQL benchmark and WebSocket echo, and broadcasts over 2 million WebSocket messages per second across 2 workers. See [Benchmarks](#benchmarks).
+- **Fast.** With its optional [Rust core](docs/rust-core.md), the fastest of the 14 Python frameworks measured on plain text, JSON and templates: 221,000 requests/s on plain text against 175,000 for the next best. In pure Python it is still first on templates and second on plain text. Running raw SQL it also leads the PostgreSQL benchmark, and it leads WebSocket echo and broadcasts over 2 million WebSocket messages per second across 2 workers. See [Benchmarks](#benchmarks).
 - **Synchronous.** No `async`, no `await`, no coloured functions. Handlers are plain functions and any blocking library works.
 - **Complete.** Routing, middleware, templates, an ORM with migrations for five databases, sessions, CSRF protection, static files, WebSockets with publish/subscribe, and server-rendered components.
 - **One process to deploy.** `python app.py` starts the pre-fork server. There is no gunicorn or uvicorn to install, configure and keep in step.
-- **No dependencies.** Python 3.10+ on Linux, macOS or Windows. The PostgreSQL driver is built in. The Rust core is an extra you can add; nothing needs it.
+- **No dependencies.** Python 3.10+ on Linux, macOS or Windows. Database drivers other than SQLite's and the Rust core are extras you add when you need them.
 - **Built to stay up.** Crashed and hung workers are replaced, slow clients time out, memory use is bounded, shutdown drains in-flight requests, and the HTTP parser is fuzzed against a reference implementation.
 
 ## Benchmarks
 
 All numbers are from one 4-core VM with Python 3.13: servers on two CPUs with 2 worker processes unless a column says otherwise, the load generator on the other two. Each number is the median of three 4-second runs, and every response was checked before measuring. Higher is better; latency is the 99th percentile. Method and caveats: [docs/benchmarks.md](docs/benchmarks.md).
 
-**Headlines:** 220,639 requests/s on plain text with the Rust core · 32,628 PostgreSQL reads/s · **2,022,428 WebSocket messages/s** broadcast across 2 workers.
+**Headlines:** 220,639 requests/s on plain text with the Rust core · 18,856 PostgreSQL reads/s · **2,022,428 WebSocket messages/s** broadcast across 2 workers.
 
 ### HTTP
 
@@ -92,24 +92,24 @@ Requests per second for routes that each run one query against PostgreSQL 16: re
 
 | Stack | Server | One row | 20 rows | Update | p99 ms (one / 20 / update) |
 |---|---|---:|---:|---:|---|
-| **Hayabusa**, built-in driver, no ORM | built in | **32,628** | **22,424** | **29,565** | 6.3 / 5.6 / 8.2 |
-| **Hayabusa ORM + Rust core** | built in | 24,005 | 14,504 | 24,899 | 5.8 / 8.8 / 8.0 |
-| **Hayabusa ORM** | built in | 22,712 | 13,772 | 23,889 | 5.8 / 9.5 / 7.7 |
-| BlackSheep + asyncpg | uvicorn | 21,303 | 17,093 | 21,971 | 6.2 / 6.4 / 5.9 |
-| Starlette + asyncpg | uvicorn | 20,275 | 15,482 | 16,891 | 5.8 / 7.7 / 11.9 |
-| **Hayabusa ORM, default 64 threads** | built in | 19,976 | 13,412 | 18,176 | 8.7 / 12.3 / 11.1 |
-| Falcon + psycopg | granian | 19,275 | 16,709 | 22,384 | 16.1 / 18.3 / 17.0 |
-| Sanic + asyncpg | built in | 19,198 | 16,359 | 19,032 | 6.8 / 7.6 / 7.9 |
-| aiohttp + asyncpg | gunicorn + uvloop | 18,911 | 14,010 | 19,673 | 6.5 / 10.7 / 7.6 |
-| FastAPI + asyncpg | uvicorn | 10,486 | 7,291 | 10,618 | 9.9 / 14.2 / 10.7 |
-| Falcon + psycopg | gunicorn gthread | 9,493 | 7,079 | 9,774 | 24.2 / 31.1 / 23.3 |
-| Django ORM | granian | 5,019 | 3,380 | 5,874 | 36.2 / 53.4 / 34.6 |
-| FastAPI + SQLAlchemy async ORM | uvicorn | 3,118 | 2,230 | 2,463 | 43.6 / 55.4 / 56.0 |
-| Flask + SQLAlchemy ORM | granian | 2,910 | 2,328 | 2,643 | 60.1 / 57.2 / 58.7 |
-| Flask + SQLAlchemy ORM | gunicorn gthread | 2,145 | 2,060 | 2,108 | 99.6 / 73.1 / 80.5 |
-| Django ORM | gunicorn gthread | 1,746 | 2,093 | 3,896 | 108.1 / 101.1 / 50.4 |
+| **Hayabusa**, raw SQL, no ORM | built in | **18,856** | **16,184** | **22,034** | 10.4 / 8.3 / 10.2 |
+| BlackSheep + asyncpg | uvicorn | 16,443 | 11,966 | 15,963 | 6.8 / 9.3 / 7.6 |
+| aiohttp + asyncpg | gunicorn + uvloop | 16,000 | 12,713 | 15,810 | 8.3 / 8.8 / 9.6 |
+| Starlette + asyncpg | uvicorn | 15,901 | 12,284 | 15,503 | 7.1 / 9.8 / 9.4 |
+| Falcon + psycopg | granian | 15,752 | 12,320 | 16,937 | 18.3 / 23.0 / 18.0 |
+| Sanic + asyncpg | built in | 15,347 | 13,090 | 16,618 | 7.3 / 8.8 / 7.2 |
+| **Hayabusa ORM + Rust core** | built in | 14,098 | 9,568 | 16,802 | 11.9 / 14.5 / 12.8 |
+| **Hayabusa ORM** | built in | 13,787 | 10,049 | 16,674 | 12.7 / 15.2 / 11.8 |
+| **Hayabusa ORM, default 64 threads** | built in | 13,224 | 8,891 | 11,863 | 12.8 / 19.1 / 17.4 |
+| FastAPI + asyncpg | uvicorn | 9,524 | 5,368 | 9,527 | 11.3 / 34.1 / 12.8 |
+| Falcon + psycopg | gunicorn gthread | 5,069 | 6,469 | 5,066 | 47.6 / 31.6 / 47.9 |
+| Django ORM | granian | 3,609 | 2,775 | 4,560 | 52.4 / 66.1 / 41.3 |
+| FastAPI + SQLAlchemy async ORM | uvicorn | 2,579 | 1,965 | 2,110 | 54.5 / 64.4 / 59.1 |
+| Flask + SQLAlchemy ORM | granian | 2,230 | 1,884 | 1,993 | 72.4 / 72.8 / 83.4 |
+| Django ORM | gunicorn gthread | 1,705 | 1,969 | 2,035 | 136.4 / 81.3 / 114.0 |
+| Flask + SQLAlchemy ORM | gunicorn gthread | 1,441 | 1,246 | 506 | 137.6 / 156.2 / 185.1 |
 
-Hayabusa ran 8 pool threads per worker; the other stacks had up to 32 database connections per worker. Each side got the setting that did best in trial runs.
+Hayabusa ran 8 pool threads per worker; the other stacks had up to 32 database connections per worker. Each side got the setting that did best in trial runs. Hayabusa and Falcon use psycopg. This table was measured later than the others, on a slower machine: compare rows within it.
 
 ### WebSockets
 
@@ -130,7 +130,7 @@ Messages per second with 64 connections sending 32-byte text messages. Echo: eac
 
 Hayabusa relays published messages between its own workers, so a room spans every worker with no external service. The other frameworks keep rooms in one process's memory: spreading a room over two workers needs a broker such as Redis, which this benchmark did not set up. "Late" counts Tornado messages that took over 2 seconds to come back. Django Channels used its in-memory channel layer.
 
-The Rust core adds 59 to 85% on plain text and JSON, 16% on templates, about 5% on PostgreSQL routes, and nothing on WebSockets.
+The Rust core adds 59 to 85% on plain text and JSON, 16% on templates, and nothing measurable on PostgreSQL routes or WebSockets.
 
 Reproduce with `python bench/python/run.py`, `run_db.py` and `run_ws.py`.
 
@@ -285,7 +285,7 @@ python examples/ssr/demo_server.py    # server-rendered components that hydrate 
 ## Repository layout
 
 ```
-hayabusa/     the framework: server.py, orm.py, pg.py, templates.py, middleware.py, view.py, cli.py
+hayabusa/     the framework: server.py, orm.py, templates.py, middleware.py, view.py, cli.py
 core/         the optional Rust core (hayabusa-core)
 docs/         documentation
 examples/     runnable apps
