@@ -205,40 +205,140 @@ To use more than one database, keep the object `orm.connect()` or `orm.Database(
 
 ## Migrations
 
-`orm.migrate()` covers adding tables and columns. Everything else is an explicit, named migration that runs once:
+`orm.migrate()` covers adding tables and columns, and is enough while a project is young. For everything else there are migration files: one file per change, each with an `up` list and a `down` list, applied in order of file name and recorded in the `orm_migrations` table.
+
+### Migration files
+
+`hayabusa makemigration` compares the models with the schema that the files in `migrations/` already build, and writes the next file. It needs no database.
+
+```
+hayabusa makemigration add_slug      # writes migrations/0002_add_slug.py
+hayabusa migrate                     # applies every file not yet applied
+hayabusa migrate down                # reverts the last applied file
+hayabusa migrate down 0001           # reverts back to 0001 (0001 stays applied); "base" reverts all
+hayabusa migrate up 0003             # applies up to and including 0003
+hayabusa migrate --sql               # prints the statements, runs nothing
+hayabusa migrate check               # exit 1 if models, files and database disagree: for CI
+```
+
+The commands expect the layout `hayabusa new` creates: `models.py` with a `MODELS` list, and the database in `DATABASE_URL`. A generated file looks like this:
+
+```python
+"""add_slug"""
+from hayabusa import orm
+
+t_books = orm.table('books', {
+    'id': orm.AutoField(),
+    'title': orm.Text(max_length=200, index=True),
+    'slug': orm.Text(max_length=200, null=True),
+})
+
+up = [
+    orm.CreateTables(t_books),          # adds the missing column
+]
+
+down = [
+    orm.DropColumn('books', 'slug'),
+]
+```
+
+`orm.table()` freezes a table definition into the file, so the file keeps its meaning after the model changes again. Read every generated file before you apply it, and edit `up` and `down` freely until it has run somewhere. After that, add a new file instead.
+
+What the generator detects: new and dropped tables, new and dropped columns, changed type, length and nullability, `index=True` added or removed, and changed seed rows. What it cannot know:
+
+- A rename looks like a drop and an add, which loses the data. Replace the pair with `orm.RenameColumn('books', 'name', 'title')` in `up` and the reverse in `down`.
+- A changed `unique` is applied only on SQLite, and a changed `__unique_together__` is not detected. Add or drop those with `AddIndex(..., unique=True)`, `DropIndex` or `RunSQL`.
+- Changes made with `RunSQL` are invisible to it.
+- A new `NOT NULL` column on an existing table needs a constant default; the generator refuses without one.
+
+Reverting a dropped column or table brings back the structure, not the data.
+
+From Python, the same functions are `orm.make_migration(MODELS, name)`, `orm.upgrade("migrations")` and `orm.downgrade("migrations")`. Once a project has migration files, call `orm.upgrade("migrations")` where it called `orm.migrate(MODELS)`, or run `hayabusa migrate` as a release step.
+
+### Seed data
+
+A table whose rows are constants (statuses, kinds, roles) lists them on the model. Every row names its primary key:
+
+```python
+class Status(orm.Model):
+    code = orm.Text(max_length=20, primary_key=True)
+    name = orm.Text(max_length=50)
+    __seed__ = [
+        {"code": "open", "name": "Open"},
+        {"code": "closed", "name": "Closed"},
+    ]
+```
+
+`makemigration` turns added and changed rows into `orm.Seed(table, rows)`, which inserts a missing row and updates an existing one, so it is safe to run twice. Give seeded tables a primary key you assign (a code, or `orm.Int(primary_key=True)`): PostgreSQL and SQL Server do not accept or track explicit values in an auto-increment column the way SQLite and MySQL do.
+
+### Retiring a record
+
+When a record that other rows point at is deprecated, move its references and delete it in one migration:
+
+```
+hayabusa retire Status legacy closed     # writes migrations/0005_retire_statuses_legacy.py
+hayabusa migrate
+```
+
+The file holds one operation:
+
+```python
+up = [
+    orm.Retire('statuses', 'legacy', 'closed', key='code', refs=[('tickets', 'status_id')]),
+]
+```
+
+`Retire` updates every listed foreign key from the old record to the new one, then deletes the old record. Many-to-many links the new record already has are dropped instead of duplicated. The foreign keys are those of `MODELS`; a table outside that list that also references the record is not moved, and its `on_delete` rule applies. The migration is one-way (`down = None`), because nothing records which rows were reassigned.
+
+A row removed from `__seed__` becomes `orm.Retire(table, key)` without a replacement. That form only deletes, and refuses while anything still references the row. So to retire a seeded row, remove it from `__seed__` and run `hayabusa retire`.
+
+For other one-off changes to data, `orm.RunPython(fn)` calls `fn(db)` inside the migration, and `orm.RunSQL(sql)` runs a statement.
+
+### Migrations in code
+
+Migrations can also be a list in code. `down=` is optional; a migration without it cannot be reverted:
 
 ```python
 MIGRATIONS = [
-    orm.Migration("0001_rename_title", orm.RenameColumn(Book, "name", "title")),
+    orm.Migration("0001_rename_title", orm.RenameColumn(Book, "name", "title"),
+                  down=[orm.RenameColumn(Book, "title", "name")]),
     orm.Migration("0002_price_to_decimal", orm.AlterColumn(Book, "price")),
     orm.Migration("0003_backfill_slugs", orm.RunSQL("UPDATE books SET slug = lower(title) WHERE slug IS NULL")),
     orm.Migration("0004_drop_legacy", orm.DropColumn(Book, "legacy_code")),
 ]
 
 orm.migrate(MODELS)
-orm.apply_migrations(MIGRATIONS)
+orm.upgrade(MIGRATIONS)          # orm.apply_migrations is the same function
 ```
 
 Applied names are recorded in the `orm_migrations` table, so each migration runs once per database. Never edit or reorder a migration that has run somewhere; add a new one.
 
+### Operations
+
 | Operation | Effect |
 |---|---|
+| `CreateTables(*models)` | create missing tables and add missing columns, as `migrate()` does |
 | `RenameColumn(Model, old, new)` | rename, keeping the data |
 | `AlterColumn(Model, field)` | change a column's type and nullability to match the model |
 | `AddIndex(Model, *fields, unique=False)` | add an index |
+| `DropIndex(Model, *columns, unique=False)` | drop an index made by `AddIndex` or `index=True` |
 | `RenameTable(old, new)` | rename a table |
-| `CreateTables(*models)` | same as `migrate()`, at a fixed point in the sequence |
+| `Seed(Model, rows)` | insert or update constant rows by primary key |
+| `Retire(Model, old, new=None)` | move references from one record to another, then delete it |
 | `RunSQL(sql)` | your own statement; pass a dict keyed by database name for per-database SQL |
+| `RunPython(fn)` | call `fn(db)` |
 | `RebuildTable(Model)` | recreate the table from the model and copy the data |
 | `DropColumn(Model, column)` | **destroys the column's data** |
 | `DropTable(Model)` | **destroys the table and its data** |
 
-On PostgreSQL, SQLite and SQL Server each migration runs in one transaction: it applies fully or not at all. MySQL and Oracle commit schema changes immediately, so a failure there can leave a migration half applied.
+Each operation takes a model, a table frozen with `orm.table()`, or, where only the name matters, a table name.
+
+On PostgreSQL, SQLite and SQL Server each migration runs in one transaction, up or down: it applies fully or not at all. MySQL and Oracle commit schema changes immediately, so a failure there can leave a migration half applied.
 
 Before you run migrations:
 
-- `orm.apply_migrations(MIGRATIONS, dry_run=True)` returns the SQL without running it.
-- `orm.diff(MODELS)` reports tables and columns that differ between the models and the database.
+- `hayabusa migrate --sql`, or `dry_run=True` on `orm.upgrade()` and `orm.downgrade()`, returns the SQL without running it.
+- `hayabusa migrate check` reports model changes without a file, files not applied, and columns that differ between the models and the database (`orm.diff(MODELS)`).
 - Back up the database before a migration that drops or alters anything.
 
 When several servers start at once, run migrations from one place (a release step, or one designated server), not from every server.

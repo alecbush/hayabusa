@@ -509,6 +509,44 @@ class ScaffoldTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             cli.new(root)  # never overwrites
 
+    def test_migration_commands(self):
+        root = os.path.join(tempfile.mkdtemp(), "mysite")
+        cli.new(root)
+
+        def run(*args, code=0):
+            out = subprocess.run([sys.executable, "-m", "hayabusa", *args], cwd=root, capture_output=True, text=True)
+            self.assertEqual(out.returncode, code, out.stdout + out.stderr)
+            return out.stdout + out.stderr
+
+        self.assertIn("no migration file holds", run("migrate", "check", code=1))
+        self.assertIn("0001_initial.py", run("makemigration"))
+        self.assertIn("no changes", run("makemigration"))
+        self.assertIn("not applied", run("migrate", "check", code=1))
+        self.assertIn("CREATE TABLE", run("migrate", "--sql"))
+        self.assertIn("applied 0001_initial", run("migrate"))
+        self.assertIn("up to date", run("migrate", "check"))
+        with open(os.path.join(root, "models.py"), "w") as f:   # a seeded table, and notes that point at it
+            f.write("from hayabusa import orm\n\n\n"
+                    "class Kind(orm.Model):\n    name = orm.Text(max_length=20)\n"
+                    "    __seed__ = [{'id': 1, 'name': 'memo'}, {'id': 2, 'name': 'todo'}]\n\n\n"
+                    "class Note(orm.Model):\n    text = orm.Text(max_length=500)\n"
+                    "    created = orm.DateTime(auto_now_add=True)\n    kind = orm.ForeignKey(Kind, null=True)\n\n\n"
+                    "MODELS = [Kind, Note]\n")
+        self.assertIn("0002_kinds.py", run("makemigration", "kinds"))
+        self.assertIn("applied 0002_kinds", run("migrate"))
+        code = ("import models; from hayabusa import orm; orm.connect('sqlite:///app.db')\n"
+                "models.Note.objects.create(text='n', kind_id=2)\n")
+        subprocess.run([sys.executable, "-c", code], cwd=root, check=True)
+        self.assertIn("0003_retire_kinds_2.py", run("retire", "Kind", "2", "1"))
+        self.assertIn("applied 0003", run("migrate"))
+        self.assertIn("no down operations", run("migrate", "down", code=1))
+        self.assertIn("no model or table", run("retire", "Nope", "2", "1", code=1))
+        code = ("import models; from hayabusa import orm; orm.connect('sqlite:///app.db')\n"
+                "assert list(models.Kind.objects.values_list('name', flat=True)) == ['memo']\n"
+                "assert models.Note.objects.get(text='n').kind_id == 1\n")
+        out = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

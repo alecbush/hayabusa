@@ -97,6 +97,57 @@ class ParentV4(orm.Model):
 MIG_TABLES = ["mig_kids", "mig_children", "mig_parents", "orm_migrations"]
 
 
+# two versions of a seeded table and a table that references it, for the migration file tests
+class StatusV1(orm.Model):
+    __table__ = "mf_statuses"
+    code = orm.Text(max_length=10, primary_key=True)
+    name = orm.Text(max_length=20)
+    __seed__ = [{"code": "open", "name": "Open"}, {"code": "old", "name": "Old"}]
+
+
+class TicketV1(orm.Model):
+    __table__ = "mf_tickets"
+    title = orm.Text(max_length=20)
+    legacy = orm.Int(null=True)
+    status = orm.ForeignKey(StatusV1, related_name="+", on_delete="RESTRICT")
+
+
+class StatusV2(orm.Model):
+    __table__ = "mf_statuses"
+    code = orm.Text(max_length=10, primary_key=True)
+    name = orm.Text(max_length=20)
+    __seed__ = [{"code": "open", "name": "Opened"}, {"code": "done", "name": "Done"}]
+
+
+class TicketV2(orm.Model):
+    __table__ = "mf_tickets"
+    title = orm.Text(max_length=100, null=True)
+    note = orm.Text(max_length=50, null=True, index=True)
+    status = orm.ForeignKey(StatusV2, related_name="+", on_delete="RESTRICT")
+
+
+class TicketV3(orm.Model):
+    __table__ = "mf_tickets"
+    title = orm.Text(max_length=100, null=True)
+    note = orm.Text(max_length=50, null=True, index=True)
+    status = orm.ForeignKey(StatusV2, related_name="+", on_delete="RESTRICT")
+    rank = orm.Int()
+
+
+class IxV1(orm.Model):
+    __table__ = "mf_ix"
+    a = orm.Int(null=True)
+    b = orm.Text(max_length=10, null=True, index=True)
+    name = orm.Text(max_length=10, null=True)
+
+
+class IxV2(orm.Model):
+    __table__ = "mf_ix"
+    a = orm.BigInt(null=True, index=True)        # type changed, index added
+    b = orm.Text(max_length=10, null=True)       # index removed
+    title = orm.Text(max_length=10, null=True)   # "name" renamed
+
+
 class Suite:
     url = None
 
@@ -422,6 +473,119 @@ class Suite:
         for tname in MIG_TABLES:
             if db.execute(db.dialect.columns_sql(), [tname]).rows:
                 db.execute("DROP TABLE %s" % q(tname))
+
+    def test_migration_files(self):
+        db, q = self.db, self.db.dialect.quote
+        tables = ["mf_tickets", "mf_statuses", "orm_migrations"]
+
+        def clear():
+            for tname in tables:
+                if db.execute(db.dialect.columns_sql(), [tname]).rows:
+                    db.execute("DROP TABLE %s" % q(tname))
+
+        def names():
+            return dict(StatusV1.objects.order_by("code").values_list("code", "name"))
+        clear()
+        d = os.path.join(tempfile.mkdtemp(), "migrations")
+        v1, v2 = [StatusV1, TicketV1], [StatusV2, TicketV2]
+        first = orm.make_migration(v1, path=d)
+        self.assertEqual(os.path.basename(first), "0001_initial.py")
+        self.assertIsNone(orm.make_migration(v1, path=d))                 # the models and the files agree
+        self.assertEqual(orm.upgrade(d, db), ["0001_initial"])
+        self.assertEqual(names(), {"old": "Old", "open": "Open"})         # seeded
+        t = TicketV1.objects.create(title="t1", legacy=7, status_id="old")
+        # v2 drops the seed row "old", which a ticket still uses: the generated migration refuses to delete it
+        text = orm.make_migration(v2, path=d, dry_run=True)
+        self.assertIn("orm.Retire('mf_statuses', 'old', key='code', refs=[('mf_tickets', 'status_id')])", text)
+        with open(os.path.join(d, "0002_unsafe.py"), "w") as f:
+            f.write(text)
+        with self.assertRaises(orm.IntegrityError):
+            orm.upgrade(d, db)
+        self.assertEqual(orm.diff(v1, db), {"missing_tables": [], "missing_columns": {}, "extra_columns": {}})  # rolled back
+        os.remove(os.path.join(d, "0002_unsafe.py"))
+        # so retire it first: tickets move to "open", then the row goes
+        self.assertEqual(os.path.basename(orm.make_retirement(v2, StatusV2, "old", "open", path=d)),
+                         "0002_retire_mf_statuses_old.py")
+        self.assertEqual(os.path.basename(orm.make_migration(v2, "Add note", d)), "0003_add_note.py")
+        self.assertIsNone(orm.make_migration(v2, path=d))
+        self.assertEqual(list(orm.upgrade(d, db, dry_run=True)), ["0002_retire_mf_statuses_old", "0003_add_note"])
+        self.assertEqual(orm.upgrade(d, db, to="0002"), ["0002_retire_mf_statuses_old"])
+        self.assertEqual(TicketV1.objects.get(id=t.id).status_id, "open")
+        self.assertEqual(names(), {"open": "Open"})
+        self.assertEqual(orm.upgrade(d, db), ["0003_add_note"])
+        self.assertEqual(names(), {"done": "Done", "open": "Opened"})
+        self.assertEqual(orm.diff(v2, db), {"missing_tables": [], "missing_columns": {}, "extra_columns": {}})
+        TicketV2.objects.filter(id=t.id).update(note="n" * 50, title="x" * 100)   # new column, widened column
+        TicketV2.objects.create(title=None, status_id="open").delete()             # now nullable
+        TicketV2.objects.create(title="t2", status_id="done")
+        # down: "done" is in use, so the downgrade refuses and changes nothing
+        with self.assertRaises(orm.IntegrityError):
+            orm.downgrade(d, db)
+        self.assertEqual(names(), {"done": "Done", "open": "Opened"})
+        TicketV2.objects.filter(status_id="done").delete()
+        TicketV2.objects.filter(id=t.id).update(title="t1")
+        self.assertEqual(orm.downgrade(d, db), ["0003_add_note"])
+        self.assertEqual(names(), {"open": "Open"})
+        self.assertEqual(orm.diff(v1, db), {"missing_tables": [], "missing_columns": {}, "extra_columns": {}})
+        with self.assertRaises(orm.ValidationError):
+            TicketV1.objects.create(title=None, status_id="open")
+        with self.assertRaises(ValueError):                               # the retirement is one-way
+            orm.downgrade(d, db, to="base")
+        self.assertEqual(orm.downgrade(d, db, to="0002"), [])
+        self.assertEqual(orm.upgrade(d, db), ["0003_add_note"])           # and up again
+        with self.assertRaises(ValueError):                               # NOT NULL without a default
+            orm.make_migration([StatusV2, TicketV3], path=d)
+        # a list of Migration objects takes down= too
+        steps = [orm.Migration("9001_py", orm.RunPython(lambda db: StatusV2.objects.using(db).create(code="x", name="X")),
+                               down=[orm.Retire(StatusV2, "x")])]
+        self.assertEqual(orm.upgrade(steps, db), ["9001_py"])
+        self.assertEqual(names()["x"], "X")
+        self.assertEqual(orm.downgrade(steps, db), ["9001_py"])
+        self.assertNotIn("x", names())
+        clear()
+
+    def test_migration_file_edited_into_a_rename(self):
+        db = self.db
+        for tname in ("mf_ix", "orm_migrations"):
+            if db.execute(db.dialect.columns_sql(), [tname]).rows:
+                db.execute("DROP TABLE %s" % db.dialect.quote(tname))
+        d = os.path.join(tempfile.mkdtemp(), "migrations")
+        orm.make_migration([IxV1], path=d)
+        orm.upgrade(d, db)
+        IxV1.objects.create(a=1, b="x", name="keep")
+        path = orm.make_migration([IxV2], "two", d)
+        with open(path) as f:
+            up, down = f.read().split("down = [")
+        for want in ("orm.AddIndex(t_mf_ix, 'a'),", "orm.DropIndex('mf_ix', 'b'),", "orm.AlterColumn(t_mf_ix, 'a'),"):
+            self.assertIn(want, up)
+        # as generated, name -> title is a drop and an add: make it a rename in both directions
+        up = up.replace("    orm.CreateTables(t_mf_ix),\n", "").replace(
+            "orm.DropColumn('mf_ix', 'name')", "orm.RenameColumn('mf_ix', 'name', 'title')")
+        down = down.replace("    orm.CreateTables(t_mf_ix_old),\n", "").replace(
+            "orm.DropColumn('mf_ix', 'title')", "orm.RenameColumn('mf_ix', 'title', 'name')")
+        self.assertIn("RenameColumn", up)
+        self.assertIn("RenameColumn", down)
+        with open(path, "w") as f:
+            f.write(up + "down = [" + down)
+        self.assertIsNone(orm.make_migration([IxV2], path=d))            # the edited file still adds up to the models
+        self.assertEqual(orm.upgrade(d, db), ["0002_two"])
+        self.assertEqual(IxV2.objects.get().title, "keep")
+        IxV2.objects.create(a=2 ** 40).delete()                           # the column is a BIGINT now
+        self.assertEqual(orm.downgrade(d, db), ["0002_two"])
+        self.assertEqual(IxV1.objects.get().name, "keep")
+        self.assertEqual(orm.downgrade(d, db, to="base"), ["0001_initial"])
+        self.assertEqual(db.execute(db.dialect.columns_sql(), ["mf_ix"]).rows, [])
+        self.assertEqual(orm.upgrade(d, db), ["0001_initial", "0002_two"])
+        for tname in ("mf_ix", "orm_migrations"):
+            db.execute("DROP TABLE %s" % db.dialect.quote(tname))
+
+    def test_retire_merges_many_to_many_links(self):
+        a, b = Label.objects.create(name="a"), Label.objects.create(name="b")
+        self.b1.labels.add(a, b)
+        self.b2.labels.add(a)
+        orm.Retire(Label, a.id, b.id).run(self.db)
+        self.assertEqual(list(Label.objects.values_list("name", flat=True)), ["b"])
+        self.assertEqual([[x.name for x in bk.labels.all()] for bk in (self.b1, self.b2)], [["b"], ["b"]])
 
     def test_transactions(self):
         with self.assertRaises(RuntimeError):

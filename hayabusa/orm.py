@@ -32,11 +32,13 @@ Drivers: SQLite uses the stdlib sqlite3. PostgreSQL needs psycopg 3, MySQL/Maria
 model definitions and are quoted; every value is sent as a bound parameter.
 """
 import contextlib
+import copy
 import datetime as _dt
 import decimal as _decimal
 import json as _json
 import os
 import re
+import runpy
 import threading
 import time
 import uuid as _uuid
@@ -47,6 +49,8 @@ __all__ = ["connect", "Database", "Model", "Int", "BigInt", "Float", "Decimal", 
            "Min", "Max",
            "migrate", "drop_tables", "diff", "Migration", "apply_migrations", "RenameColumn", "DropColumn",
            "AlterColumn", "RenameTable", "DropTable", "AddIndex", "CreateTables", "RunSQL", "RebuildTable",
+           "upgrade", "downgrade", "DropIndex", "RunPython", "Seed", "Retire", "table", "make_migration",
+           "make_retirement",
            "ValidationError", "DoesNotExist", "MultipleObjectsReturned",
            "IntegrityError", "DatabaseError"]
 
@@ -1180,7 +1184,7 @@ def _hydrate(model, db, cols, row, conv):
 
 def _converters(meta, dia):
     """per (model, dialect): None if no value needs converting, else a list with None for pass-through fields"""
-    key = ("conv", meta.table)
+    key = ("conv", meta)
     c = dia._qc.get(key, False)
     if c is False:
         c = [None if f.kind in dia.native and not (f.kind == "decimal" and dia.name != "postgresql") else f.to_python
@@ -1655,7 +1659,7 @@ class QuerySet:
                 cols.append(c)
                 fields.append(f)
             return cols, fields
-        key = (meta.table, comp.base)
+        key = (self.model, comp.base)  # by model, not table: a table frozen in a migration has other columns
         cols = comp.dia._qc.get(key)
         if cols is None:
             cols = comp.dia._qc[key] = [comp.col(comp.base, f) for f in meta.fields]
@@ -2172,6 +2176,13 @@ class Operation:
         """-> list of SQL statements for this database"""
         raise NotImplementedError
 
+    def run(self, db):
+        for stmt in self.sql(db):
+            db.execute(stmt)
+
+    def state(self, state):
+        """apply this operation to a schema state {table: {"cols", "unique", "seed"}} (see make_migration)"""
+
     def __repr__(self):
         return "%s(%s)" % (type(self).__name__, ", ".join("%s=%r" % kv for kv in vars(self).items()))
 
@@ -2186,6 +2197,11 @@ class RenameColumn(Operation):
             return ["EXEC sp_rename N'%s.%s', N'%s', N'COLUMN'" % (self.table.replace("'", "''"),
                                                                   self.old.replace("'", "''"), self.new.replace("'", "''"))]
         return ["ALTER TABLE %s RENAME COLUMN %s TO %s" % (d.quote(self.table), d.quote(self.old), d.quote(self.new))]
+
+    def state(self, state):
+        t = _entry(state, self.table)
+        t["cols"] = {self.new if c == self.old else c: f for c, f in t["cols"].items()}
+        t["unique"] = tuple(tuple(self.new if c == self.old else c for c in g) for g in t["unique"])
 
 
 class DropColumn(Operation):
@@ -2204,6 +2220,11 @@ class DropColumn(Operation):
             out.append("DROP INDEX IF EXISTS %s ON %s" % (ix, d.quote(self.table)))
         out.append("ALTER TABLE %s DROP COLUMN %s" % (d.quote(self.table), d.quote(self.column)))
         return out
+
+    def state(self, state):
+        t = _entry(state, self.table)
+        t["cols"].pop(self.column, None)
+        t["unique"] = tuple(g for g in t["unique"] if self.column not in g)
 
 
 class AlterColumn(Operation):
@@ -2229,6 +2250,10 @@ class AlterColumn(Operation):
             return ["ALTER TABLE %s ALTER COLUMN %s %s %sNULL" % (t, c, typ, "" if f.null else "NOT ")]
         return ["ALTER TABLE %s MODIFY (%s %s %sNULL)" % (t, c, typ, "" if f.null else "NOT ")]  # oracle
 
+    def state(self, state):
+        f = self.model._meta.by_name[self.field]
+        _entry(state, self.model._meta.table)["cols"][f.column] = f
+
 
 class RenameTable(Operation):
     def __init__(self, old, new):
@@ -2242,6 +2267,9 @@ class RenameTable(Operation):
             return ["EXEC sp_rename N'%s', N'%s'" % (self.old.replace("'", "''"), self.new.replace("'", "''"))]
         return ["ALTER TABLE %s RENAME TO %s" % (d.quote(self.old), d.quote(self.new))]
 
+    def state(self, state):
+        state[self.new] = state.pop(self.old, None) or _entry(state, self.new)
+
 
 class DropTable(Operation):
     """destroys the table and its data"""
@@ -2251,6 +2279,9 @@ class DropTable(Operation):
 
     def sql(self, db):
         return ["DROP TABLE %s" % db.dialect.quote(self.table)]
+
+    def state(self, state):
+        state.pop(self.table, None)
 
 
 class AddIndex(Operation):
@@ -2265,6 +2296,27 @@ class AddIndex(Operation):
         return ["CREATE %sINDEX %s ON %s (%s)" % ("UNIQUE " if self.unique else "", d.quote(name), d.quote(meta.table),
                                                  ", ".join(d.quote(c) for c in cols))]
 
+    def state(self, state):
+        if len(self.fields) == 1 and not self.unique:
+            _set_index(state, self.model._meta.table, self.model._meta.by_name[self.fields[0]].column, True)
+
+
+class DropIndex(Operation):
+    """drop an index that AddIndex or index=True made: DropIndex(Book, "title") takes column names"""
+
+    def __init__(self, model_or_table, *columns, unique=False, name=None):
+        self.table, self.columns, self.unique, self.name = _table(model_or_table), columns, unique, name
+
+    def sql(self, db):
+        d = db.dialect
+        name = self.name or ("%s_%s_%s" % ("ux" if self.unique else "ix", self.table, "_".join(self.columns)))[:30]
+        on = " ON %s" % d.quote(self.table) if d.name in ("mysql", "mssql") else ""
+        return ["DROP INDEX %s%s" % (d.quote(name), on)]
+
+    def state(self, state):
+        if len(self.columns) == 1 and not self.unique:
+            _set_index(state, self.table, self.columns[0], False)
+
 
 class CreateTables(Operation):
     """create missing tables / add missing columns for these models (same as migrate())"""
@@ -2274,6 +2326,12 @@ class CreateTables(Operation):
 
     def sql(self, db):
         return migrate(self.models, db, dry_run=True)
+
+    def state(self, state):
+        for m in _ordered(_with_links(self.models)):
+            new = _snapshot(m)
+            for c, f in new["cols"].items():
+                state.setdefault(m._meta.table, new)["cols"].setdefault(c, f)
 
 
 class RunSQL(Operation):
@@ -2289,6 +2347,20 @@ class RunSQL(Operation):
             if s is None:
                 raise ValueError("RunSQL has no statement for %s" % db.dialect.name)
         return [s] if isinstance(s, str) else list(s)
+
+
+class RunPython(Operation):
+    """RunPython(fn) calls fn(db) inside the migration: for changes to data that SQL alone does not express.
+    Query through the database you are given: Book.objects.using(db), db.execute(...)."""
+
+    def __init__(self, fn):
+        self.fn = fn
+
+    def sql(self, db):
+        return ["-- python: %s" % getattr(self.fn, "__name__", self.fn)]
+
+    def run(self, db):
+        self.fn(db)
 
 
 class RebuildTable(Operation):
@@ -2327,12 +2399,87 @@ class RebuildTable(Operation):
                 out.append(_index_sql(d, meta, f))
         return out
 
+    def state(self, state):
+        state[self.model._meta.table] = dict(_snapshot(self.model), seed=_entry(state, self.model._meta.table)["seed"])
+
+
+class Seed(Operation):
+    """the constant rows of a table: Seed(Status, [{"code": "open", "name": "Open"}, ...]). Every row names its
+    primary key. A row that is missing is inserted; one that exists gets the given values. Running it twice
+    changes nothing. Remove a seeded row with Retire."""
+
+    def __init__(self, model, rows):
+        self.model, self.rows = model, _seed_rows(model, rows)
+
+    def sql(self, db):
+        return ["-- seed %s: %s" % (self.model._meta.table, ", ".join(map(repr, self.rows)))]
+
+    def run(self, db):
+        meta = self.model._meta
+        attr = {f.column: f.attr for f in meta.fields}
+        qs = QuerySet(self.model, db)
+        for key, row in self.rows.items():
+            values = {attr[c]: v for c, v in row.items() if c != meta.pk.column}
+            one = qs.filter(**{meta.pk.attr: key})
+            if not one.exists():
+                qs.create(**{meta.pk.attr: key}, **values)
+            elif values:
+                one.update(**values)
+
+    def state(self, state):
+        _entry(state, self.model._meta.table)["seed"].update(self.rows)
+
+
+class Retire(Operation):
+    """retire a record that other rows point at: Retire(Status, "legacy", "closed") moves every foreign key
+    from the old record to the new one, then deletes the old record. Without a new record it only deletes,
+    and refuses while anything still references the old one.
+
+    refs lists the foreign keys to move as (table, column) tuples. A third item names the other column of a
+    unique pair (a many-to-many link): links the new record already has are dropped, not duplicated. Left
+    out, refs are the foreign keys of every model loaded when the migration runs; `hayabusa retire` writes
+    them into the file, so the migration does not depend on later models."""
+
+    def __init__(self, model_or_table, old, new=None, key=None, refs=None):
+        self.table, self.old, self.new, self.refs = _table(model_or_table), old, new, refs
+        self.key = key or ("id" if isinstance(model_or_table, str) else model_or_table._meta.pk.column)
+
+    def _refs(self):
+        if self.refs is None:
+            self.refs = _refs(_state([m for n, m in list(Model._registry.items()) if not n.startswith("table:")]),
+                              self.table)
+        return self.refs
+
+    def sql(self, db):
+        q = db.dialect.quote
+        old, new, out = _literal(self.old), self.new is not None and _literal(self.new), []
+        for t, c, *pair in self._refs() if new else ():
+            t, c = q(t), q(c)
+            for o in map(q, pair):  # (the double SELECT is for MySQL, which cannot read the table it deletes from)
+                out.append("DELETE FROM %s WHERE %s = %s AND %s IN (SELECT %s FROM (SELECT %s FROM %s WHERE %s = %s) dup)"
+                           % (t, c, old, o, o, o, t, c, new))
+            out.append("UPDATE %s SET %s = %s WHERE %s = %s" % (t, c, new, c, old))
+        return out + ["DELETE FROM %s WHERE %s = %s" % (q(self.table), q(self.key), old)]
+
+    def run(self, db):
+        q = db.dialect.quote
+        for t, c, *_ in self._refs() if self.new is None else ():
+            if db.execute("SELECT COUNT(*) FROM %s WHERE %s = %s" % (q(t), q(c), _literal(self.old))).rows[0][0]:
+                raise IntegrityError("%s %r is still referenced by %s.%s: name the record that replaces it, "
+                                     "Retire(%r, %r, new)" % (self.table, self.old, t, c, self.table, self.old))
+        super().run(db)
+
+    def state(self, state):
+        _entry(state, self.table)["seed"].pop(self.old, None)
+
 
 class Migration:
-    def __init__(self, name, *operations):
+    """Migration(name, *operations, down=[operations that undo them]). Without down it cannot be reverted."""
+
+    def __init__(self, name, *operations, down=None):
         if not name or len(name) > 200:
             raise ValueError("migration name must be 1-200 characters")
-        self.name, self.operations = name, operations
+        self.name, self.operations, self.down = name, operations, down
 
 
 class _AppliedMigration(Model):
@@ -2341,37 +2488,280 @@ class _AppliedMigration(Model):
     applied = DateTime(auto_now_add=True)
 
 
-def apply_migrations(migrations, db=None, dry_run=False):
-    """apply each Migration not yet recorded, in order -> names applied (or, with dry_run, {name: [sql]}).
+def _load(migrations):
+    """a list of Migration, or the path of a folder of migration files, which run in order of file name.
+    A file sets `up` (a list of operations) and `down` (the operations that undo them, or None)."""
+    if not isinstance(migrations, (str, os.PathLike)):
+        out = list(migrations)
+    else:
+        out = []
+        for stem in _stems(migrations):
+            ns = runpy.run_path(os.path.join(migrations, stem + ".py"))
+            out.append(Migration(stem, *ns.get("up", ()), down=ns.get("down")))
+    if len({m.name for m in out}) != len(out):
+        raise ValueError("duplicate migration names")
+    return out
+
+
+def _stems(path):
+    return sorted(f[:-3] for f in os.listdir(path) if f.endswith(".py") and f[0] not in "_.") if os.path.isdir(path) else []
+
+
+def _find(migs, to):
+    """the migration with this name, or the only one whose name starts with it ("0003")"""
+    hits = [m for m in migs if m.name == to] or [m for m in migs if m.name.startswith(to)]
+    if len(hits) != 1:
+        raise ValueError("%r matches %s" % (to, "several migrations" if hits else "no migration"))
+    return hits[0]
+
+
+def _applied(db):
+    migrate([_AppliedMigration], db)
+    return set(QuerySet(_AppliedMigration, db).values_list("name", flat=True))
+
+
+def _run(db, name, ops, up):
+    """run one migration's operations, then record it (up) or forget it (down)"""
+    d = db.dialect
+    if d.name == "sqlite":  # table rebuilds must not fire ON DELETE CASCADE: FK enforcement off, checked at the end
+        db.execute_raw("PRAGMA foreign_keys = OFF")
+    try:
+        with db.transaction() if d.name in ("postgresql", "sqlite", "mssql") else contextlib.nullcontext():
+            for op in ops:  # one at a time: later operations see earlier changes
+                op.run(db)
+            if d.name == "sqlite":
+                bad = db.execute("PRAGMA foreign_key_check").rows
+                if bad:
+                    raise IntegrityError("migration %s breaks foreign keys: %r" % (name, bad[:5]))
+            if up:
+                _AppliedMigration(name=name).save(db)
+            else:
+                QuerySet(_AppliedMigration, db).filter(name=name).delete()
+    finally:
+        if d.name == "sqlite":
+            db.execute_raw("PRAGMA foreign_keys = ON")
+
+
+def upgrade(migrations, db=None, dry_run=False, to=None):
+    """apply each migration not yet recorded, in order -> names applied (or, with dry_run, {name: [sql]}).
+    migrations is a list of Migration or the path of a folder of migration files; `to` stops after that one.
     Each migration runs in one transaction on PostgreSQL, SQLite and SQL Server (all-or-nothing). MySQL and
     Oracle commit DDL immediately, so a failure there can leave a migration half-applied."""
     db = _db(db)
-    d = db.dialect
-    migrate([_AppliedMigration], db)
-    done = set(QuerySet(_AppliedMigration, db).values_list("name", flat=True))
-    names = [m.name for m in migrations]
-    if len(set(names)) != len(names):
-        raise ValueError("duplicate migration names")
-    pending = [m for m in migrations if m.name not in done]
+    migs = _load(migrations)
+    if to is not None:
+        migs = migs[:migs.index(_find(migs, to)) + 1]
+    done = _applied(db)
+    pending = [m for m in migs if m.name not in done]
     if dry_run:
         return {m.name: [s for op in m.operations for s in op.sql(db)] for m in pending}
-    applied = []
     for m in pending:
-        transactional = d.name in ("postgresql", "sqlite", "mssql")
-        if d.name == "sqlite":  # table rebuilds must not fire ON DELETE CASCADE: FK enforcement off, checked at the end
-            db.execute_raw("PRAGMA foreign_keys = OFF")
-        try:
-            with db.transaction() if transactional else contextlib.nullcontext():
-                for op in m.operations:
-                    for stmt in op.sql(db):  # computed per op: later ops see earlier changes
-                        db.execute(stmt)
-                if d.name == "sqlite":
-                    bad = db.execute("PRAGMA foreign_key_check").rows
-                    if bad:
-                        raise IntegrityError("migration %s breaks foreign keys: %r" % (m.name, bad[:5]))
-                _AppliedMigration(name=m.name).save(db)
-        finally:
-            if d.name == "sqlite":
-                db.execute_raw("PRAGMA foreign_keys = ON")
-        applied.append(m.name)
-    return applied
+        _run(db, m.name, m.operations, True)
+    return [m.name for m in pending]
+
+
+apply_migrations = upgrade  # the name it had before downgrade() existed
+
+
+def downgrade(migrations, db=None, dry_run=False, to=None):
+    """revert applied migrations, newest first, by running their `down` operations -> names reverted (or, with
+    dry_run, {name: [sql]}). Without `to` only the last applied one is reverted; to=name goes back to that
+    migration, which stays applied; to="base" reverts all. Nothing runs if one of them has no `down`."""
+    db = _db(db)
+    migs = _load(migrations)
+    done = _applied(db)
+    todo = [m for m in (migs if to in (None, "base") else migs[migs.index(_find(migs, to)) + 1:]) if m.name in done]
+    todo = todo[::-1][:1] if to is None else todo[::-1]
+    for m in todo:
+        if m.down is None:
+            raise ValueError("migration %s has no down operations: it cannot be reverted" % m.name)
+    if dry_run:
+        return {m.name: [s for op in m.down for s in op.sql(db)] for m in todo}
+    for m in todo:
+        _run(db, m.name, m.down, False)
+    return [m.name for m in todo]
+
+
+# =====================================================================================================
+# migration files: written from the difference between the models and the schema the files already build
+# =====================================================================================================
+def table(name, columns, unique=()):
+    """a table as a migration file freezes it: table("books", {"id": AutoField(), "title": Text()}), keyed by
+    column. The result stands in for a model in every operation, so the file keeps its meaning after the
+    model it was written from changes. unique lists the column groups of __unique_together__."""
+    attrs = {"__table__": name, "__unique_together__": unique}
+    for col, f in columns.items():
+        if isinstance(f, ForeignKey):
+            if not col.endswith("_id"):
+                raise ValueError("foreign key column %r must end in _id" % col)
+            f.related_name, col = "+", col[:-3]  # no reverse accessor on the target
+        attrs[col] = f
+    return type("table:" + name, (Model,), attrs)  # (":" keeps it apart from real models in the registry)
+
+
+def _entry(state, table):
+    return state.setdefault(table, {"cols": {}, "unique": (), "seed": {}})
+
+
+def _set_index(state, table, column, on):
+    cols = _entry(state, table)["cols"]
+    if column in cols:
+        cols[column] = copy.copy(cols[column])  # (the field may belong to a model: change a copy)
+        cols[column].index = on
+
+
+def _snapshot(model):
+    meta = model._meta
+    return {"cols": {f.column: f for f in meta.fields}, "seed": {},
+            "unique": tuple(tuple(meta.by_name[n].column for n in g) for g in meta.unique_together)}
+
+
+def _seed_rows(model, rows):
+    """seed rows keyed by field name -> {primary key: {column: value}}"""
+    meta, out = model._meta, {}
+    for r in rows:
+        r = {meta.by_name[k].column: v for k, v in r.items()}
+        if meta.pk.column not in r:
+            raise ValueError("%s: every seed row needs its primary key %r" % (meta.table, meta.pk.name))
+        out[r[meta.pk.column]] = r
+    return out
+
+
+def _state(models):
+    """the schema and seed rows (__seed__) that models describe, in the form the files are replayed into"""
+    state = {}
+    CreateTables(*models).state(state)
+    for m in models:
+        state[m._meta.table]["seed"] = _seed_rows(m, m.__dict__.get("__seed__", ()))
+    return state
+
+
+def _refs(state, table):
+    """the foreign keys that point at a table -> [(table, column)], plus the other column where the two form
+    a unique pair (a many-to-many link)"""
+    out = []
+    for name, t in state.items():
+        for col, f in t["cols"].items():
+            if isinstance(f, ForeignKey) and f.target._meta.table == table:
+                pair = next((g for g in t["unique"] if col in g and len(g) == 2), None)
+                out.append((name, col) + ((pair[1 - pair.index(col)],) if pair else ()))
+    return out
+
+
+def _indexed(f):
+    return (f.index or isinstance(f, ForeignKey)) and not f.unique and not f.primary_key
+
+
+def _field_src(f, full=True):
+    """a field as the source text a migration file rebuilds it from. full=False leaves out what AlterColumn
+    does not apply (index, default): two fields with the same short text need no AlterColumn."""
+    a = []
+    if isinstance(f, ForeignKey):
+        t = f.target._meta
+        a.append("orm.table(%r, {%r: %s})" % (t.table, t.pk.column, _field_src(t.pk, False)))
+        if f.on_delete != "CASCADE":
+            a.append("on_delete=%r" % f.on_delete)
+    elif isinstance(f, AutoField):
+        a += ["big=True"] * f.big
+    elif isinstance(f, Decimal):
+        a += [str(f.max_digits), str(f.places)]
+    elif isinstance(f, Text) and f.max_length:
+        a.append("max_length=%d" % f.max_length)
+    elif isinstance(f, DateTime):  # (auto_now is kept for Seed, which saves rows through the frozen table)
+        a += ["tz=False"] * (not f.tz) + [k + "=True" for k in ("auto_now", "auto_now_add") if full and getattr(f, k)]
+    a += [k + "=True" for k in ("null", "unique", "index")[:3 if full else 2] if getattr(f, k)]
+    if f.primary_key and not isinstance(f, AutoField):
+        a.append("primary_key=True")
+    d = f.default
+    if full and isinstance(d, (int, float, str, _decimal.Decimal)):  # the constant defaults ADD COLUMN can carry
+        a.append("default=%r" % (float(d) if isinstance(d, _decimal.Decimal) else d))
+    cls = next(c for c in type(f).__mro__ if c.__module__ == __name__)  # a custom field freezes as its orm base
+    return "orm.%s(%s)" % (cls.__name__, ", ".join(a))
+
+
+def _table_src(name, t):
+    cols = "".join("    %r: %s,\n" % (c, _field_src(f)) for c, f in t["cols"].items())
+    return "orm.table(%r, {\n%s}%s)" % (name, cols, ", unique=%r" % (list(t["unique"]),) if t["unique"] else "")
+
+
+def _ops(a, b, defs, suffix="", strict=True):
+    """the operations, as lines of source, that take schema state a to state b. Order: new tables and columns,
+    dropped columns, indexes, type changes, seed rows, retired seed rows, dropped tables. The tables they
+    use are added to defs as {variable: source}."""
+    def var(name):
+        v = "t_" + re.sub(r"\W", "_", name) + suffix
+        defs[v] = _table_src(name, b[name])
+        return v
+
+    schema, seeds, retired = [], [], []
+    for name, t in b.items():  # (b lists foreign key targets first)
+        was = a.get(name) or {"cols": {}, "seed": {}}
+        cols, had = t["cols"], was["cols"] or t["cols"]
+        new = [c for c in cols if c not in had]
+        for c in new if strict else ():
+            if not cols[c].null and "default=" not in _field_src(cols[c]):
+                raise ValueError("%s.%s: a new NOT NULL column on an existing table needs a constant default "
+                                 "(or null=True)" % (name, c))
+        if new or not was["cols"]:
+            schema.append("orm.CreateTables(%s)," % var(name))
+        schema += ["orm.DropColumn(%r, %r)," % (name, c) for c in had if c not in cols]
+        both = [(c, f, had[c]) for c, f in cols.items() if c in had]
+        for c, f, old in both:  # before the type changes: on SQLite those rebuild the table with b's indexes
+            if _indexed(f) != _indexed(old):
+                schema.append("orm.AddIndex(%s, %r)," % (var(name), c) if _indexed(f) else
+                              "orm.DropIndex(%r, %r)," % (name, c))
+        for c, f, old in both:
+            if _field_src(f, False) != _field_src(old, False):
+                note = "  # unique changed: only SQLite applies that here" if f.unique != old.unique else ""
+                schema.append("orm.AlterColumn(%s, %r),%s" % (var(name), c, note))
+        rows = [r for k, r in t["seed"].items() if was["seed"].get(k) != r]
+        if rows:
+            seeds.append("orm.Seed(%s, [\n%s    ])," % (var(name), "".join("        %r,\n" % r for r in rows)))
+        key = next(c for c, f in cols.items() if f.primary_key)
+        retired += ["orm.Retire(%r, %r, key=%r, refs=%r)," % (name, k, key, _refs(b, name))
+                    for k in was["seed"] if k not in t["seed"]]
+    return schema + seeds + retired[::-1] + ["orm.DropTable(%r)," % n for n in reversed(list(a)) if n not in b]
+
+
+def _write(path, name, defs, up, down, dry_run=False):
+    body = "".join("%s = %s\n\n" % kv for kv in defs.items()) + "up = [\n%s]\n\n" % "".join("    %s\n" % x for x in up)
+    body += "down = None  # one-way. Set down = [] to let a downgrade pass over this file.\n" if down is None else \
+        "down = [\n%s]\n" % "".join("    %s\n" % x for x in down)
+    head = '"""%s"""\n' % name.replace('"', "'")
+    for token, line in (("datetime.", "import datetime"), ("Decimal('", "from decimal import Decimal"),
+                        ("UUID('", "from uuid import UUID")):  # what repr() of a seed value needs
+        if token in body:
+            head += line + "\n"
+    text = head + "from hayabusa import orm\n\n" + body
+    if dry_run:
+        return text
+    os.makedirs(path, exist_ok=True)
+    n = max([int(x[:4]) for x in _stems(path) if x[:4].isdigit()], default=0) + 1
+    file = os.path.join(path, "%04d_%s.py" % (n, re.sub(r"\W+", "_", name).strip("_").lower() or "auto"))
+    with open(file, "x", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+    return file
+
+
+def make_migration(models, name=None, path="migrations", dry_run=False):
+    """compare the models with the schema the migration files in `path` build, and write the next file: `up`
+    closes the difference, `down` undoes it. Both are plain lists to edit (a rename shows up as a drop and
+    an add: replace the pair with RenameColumn). Returns the new file's path (with dry_run its text, and
+    nothing is written), or None when the models and the files agree. No database is needed."""
+    migs, old, new, defs = _load(path), {}, _state(models), {}
+    for m in migs:
+        for op in m.operations:
+            op.state(old)
+    up = _ops(old, new, defs)
+    if not up:
+        return None
+    return _write(path, name or ("auto" if migs else "initial"), defs, up, _ops(new, old, defs, "_old", False), dry_run)
+
+
+def make_retirement(models, model_or_table, old, new, path="migrations"):
+    """write a migration file that moves every reference from record `old` to record `new` of a table and then
+    deletes `old` (see Retire) -> the file's path. The foreign keys are taken from models and written out."""
+    state, name = _state(models), _table(model_or_table)
+    key = next(c for c, f in state[name]["cols"].items() if f.primary_key)
+    return _write(path, "retire %s %s" % (name, old), {},
+                  ["orm.Retire(%r, %r, %r, key=%r, refs=%r)," % (name, old, new, key, _refs(state, name))], None)
