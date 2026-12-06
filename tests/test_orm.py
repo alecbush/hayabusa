@@ -601,6 +601,14 @@ class Suite:
             self.db.query(sql, a=1, titles=["x"], typo=2)                      # :typo not in the SQL
         with self.assertRaises(ValueError):
             self.db.query(sql, a=1, titles=[])
+        self.assertIs(orm.db, self.db)                                     # the database orm.connect() opened
+        self.assertEqual(orm.db.query_value("SELECT COUNT(*) FROM %s" % books), 3)
+        saved, orm._default[0] = orm._default[0], None
+        try:
+            with self.assertRaises(RuntimeError):
+                orm.db
+        finally:
+            orm._default[0] = saved
         one = "SELECT %s AS t, %s AS p FROM %s WHERE %s = :t" % (q("title"), q("pages"), books, q("title"))
         self.assertEqual(self.db.query_one(one, t="Zig"), {"t": "Zig", "p": None})
         self.assertIsNone(self.db.query_one(one, t="nope"))
