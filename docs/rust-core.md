@@ -1,6 +1,6 @@
 # The Rust core
 
-`hayabusa-core` is an optional extension written in Rust. When it is installed, Hayabusa uses it automatically and serves simple requests up to 1.6 times faster: 219,000 requests per second on plain text instead of 136,000 ([Benchmarks](benchmarks.md)). When it is not installed, nothing changes: the framework is pure Python and has no dependencies.
+`hayabusa-core` is an optional extension written in Rust. When it is installed, Hayabusa uses it automatically and serves simple requests up to 1.8 times faster: 221,000 requests per second on plain text instead of 120,000 ([Benchmarks](benchmarks.md)). When it is not installed, nothing changes: the framework is pure Python and has no dependencies.
 
 Your code is the same either way. Handlers stay plain synchronous Python functions.
 
@@ -51,4 +51,4 @@ So WebSocket upgrades, chunked uploads, pipelined requests, HTTP/1.0, large uplo
 
 - No prebuilt wheels are published, so installing needs Rust.
 - Built and tested on Linux only. The code is written to compile on macOS and Windows, but that has not been tried.
-- The core speeds up the server's share of a request. A handler that spends its time in a database gains little.
+- The core speeds up the server's share of a request. A handler that spends its time in a database gains little: about 5% in the PostgreSQL benchmark. WebSocket messages do not pass through it.

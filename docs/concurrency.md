@@ -50,7 +50,7 @@ For an app where nearly every handler does this, set it once:
 app = Hayabusa(threaded=True)
 ```
 
-The cost is a thread hand-off per request. In the [benchmarks](benchmarks.md) a trivial handler runs about three times slower threaded than inline, which is still faster than most frameworks run inline. Next to a database query the difference disappears.
+The cost is a thread hand-off per request. In the [benchmarks](benchmarks.md) a trivial handler answers about 30% fewer requests threaded than inline (85,000 per second against 120,000 in pure Python), which is still more than half of the other frameworks manage inline. Next to a database query the difference disappears.
 
 ### Thread safety
 
@@ -60,7 +60,16 @@ Threaded handlers in one worker run at the same time, so code they share must be
 - Module-level dicts and lists that handlers change need a `threading.Lock`.
 - Each worker is a separate process with its own memory. A cache held in a Python variable exists once per worker.
 
-The pool has 64 threads per worker by default (`app.listen(threads=64)`). Each thread that has used the database holds one connection, so the most connections an app opens is `workers x threads`. Lower `threads` if your database allows fewer.
+### How many threads
+
+The pool has up to 64 threads per worker by default (`app.listen(threads=64)`); threads start as requests need them. Each thread that has used the database holds one connection, so the most connections an app opens is `workers x threads`. Lower `threads` if your database allows fewer.
+
+The right number depends on how long handlers wait:
+
+- **Long waits** (a slow service, a report query, `time.sleep()`): a waiting thread costs nothing, and each one is a request in progress. Keep the default, or raise it.
+- **Short waits** (queries that return in under a millisecond): use fewer threads, about 8. Threads that all have work take turns on Python's interpreter lock, and every turn costs a switch. In the [PostgreSQL benchmark](benchmarks.md#postgresql) the ORM answered 22,700 single-row reads per second with 8 threads per worker and 20,000 with the default 64.
+
+If you do not know, keep the default: too many threads cost some throughput, too few make requests queue.
 
 ## Workers
 

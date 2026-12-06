@@ -1,50 +1,57 @@
 # Benchmarks
 
-These numbers compare Hayabusa with 13 other Python web frameworks on three small routes. They come from one run on one machine, on a shared virtual machine whose speed changes from hour to hour (an earlier run of the same harness was about 20% slower across the board). Compare rows with each other, not with numbers from elsewhere. Treat them as a ranking for this workload, not as a promise for yours, and rerun them on your own hardware: `python bench/python/run.py`.
+Three benchmarks compare Hayabusa with other Python web frameworks: small HTTP routes, routes that query PostgreSQL, and WebSockets. The numbers come from one run of each on one machine, a shared virtual machine whose speed changes from hour to hour (between two runs of the HTTP benchmark most rows moved by less than 15%, and a few by far more: Flask on granian went from 17,478 to 27,980 requests per second on plain text). Compare rows within a table, not with numbers from elsewhere. Treat them as a ranking for these workloads, not as a promise for yours, and rerun them on your own hardware.
 
 ## Summary
 
-- **With the [Rust core](rust-core.md):** Hayabusa is the fastest framework measured on all three routes: 219,178 requests per second on plain text, 163,823 on JSON and 61,845 on the template route. The next best are socketify (165,933 text, 111,722 JSON) and Falcon on granian (41,910 template).
-- **Pure Python, no dependencies:** Hayabusa is still first on the template route (51,868). On plain text (136,101) it is second to socketify, a binding to the C++ uWebSockets server. On JSON (102,584) it is second to socketify too, and first with `orjson` installed (124,077).
-- **Against Django** (which ran without any middleware): about 4 to 5 times faster on text and JSON and 10 times faster on templates in pure Python; about 6 to 8 times and 12 times with the Rust core.
-- **`@threaded` handlers** cost a thread hand-off: 42,000 to 59,000 requests per second. That is the number to expect for handlers that talk to a database, before the database's own time. The Rust core does not change it.
+- **HTTP, with the [Rust core](rust-core.md):** Hayabusa is the fastest framework measured on all three routes: 220,639 requests per second on plain text, 166,460 on JSON and 56,545 on the template route. The next best are socketify (174,677 text, 118,244 JSON) and Falcon on granian (37,544 template).
+- **HTTP, pure Python, no dependencies:** Hayabusa is still first on the template route (48,722). On plain text (119,540) and JSON (104,784) it is second to socketify, a binding to the C++ uWebSockets server. With `orjson` installed its JSON (118,133) equals socketify's.
+- **Against Django** (which ran without any middleware): about 4 to 6 times faster on text and JSON and 11 times faster on templates in pure Python; about 7 to 9 times and 13 times with the Rust core.
+- **`@threaded` handlers**, the kind that talk to a database, do 54,000 to 86,000 requests per second before the database's own time.
+- **PostgreSQL:** Hayabusa's built-in driver is first on all three query routes (32,628 single-row reads per second against 21,303 for the next stack). Its ORM does about 4 times the work of Django's ORM and keeps up with stacks that use asyncpg or psycopg directly, except on a query that returns 20 rows.
+- **WebSockets:** Hayabusa echoes the most messages (262,385 per second against 216,818 for aiohttp). Broadcasting to rooms of 16 it delivers 1,408,635 messages per second with one worker, second to socketify (1,494,028), and 2,022,428 with two workers.
+- **The Rust core matters for small HTTP responses only.** It adds 59 to 85% on the text and JSON routes, 16% on the template route, about 5% on the PostgreSQL routes and nothing on WebSockets.
 
-## Results
+## HTTP routes
+
+### Results
 
 Requests per second (median of three runs) and 99th-percentile latency in milliseconds for text / JSON / HTML. Sorted by the HTML column.
 
 | Framework | Server | text | json | html (template) | p99 ms |
 |---|---|---:|---:|---:|---|
-| **hayabusa + Rust core** | built in | 219,178 | 163,823 | 61,845 | 0.7 / 0.8 / 1.9 |
-| **hayabusa + Rust core + orjson** | built in | 217,314 | 199,259 | 59,281 | 0.7 / 0.8 / 2.1 |
-| **hayabusa + orjson** | built in | 122,829 | 124,077 | 52,775 | 1.2 / 1.4 / 2.3 |
-| **hayabusa** | built in | 136,101 | 102,584 | 51,868 | 1.2 / 1.4 / 2.4 |
-| **hayabusa, `@threaded` handlers** | built in | 58,940 | 55,100 | 42,051 | 2.7 / 3.4 / 3.0 |
-| falcon | granian | 81,079 | 92,566 | 41,910 | 6.8 / 6.8 / 3.0 |
-| blacksheep | uvicorn | 100,882 | 84,893 | 36,850 | 1.4 / 1.6 / 3.6 |
-| socketify | built in (C++) | 165,933 | 111,722 | 35,081 | 0.9 / 1.1 / 2.9 |
-| blacksheep | granian | 58,191 | 53,149 | 35,043 | 2.2 / 2.4 / 4.1 |
-| starlette | uvicorn | 86,387 | 72,808 | 33,464 | 1.6 / 2.1 / 3.7 |
-| aiohttp | gunicorn uvloop worker | 80,594 | 71,413 | 33,250 | 1.6 / 1.9 / 3.9 |
-| sanic | built in | 73,920 | 68,896 | 30,910 | 2.0 / 2.0 / 4.6 |
-| starlette | granian | 51,654 | 48,048 | 29,861 | 2.5 / 2.7 / 5.0 |
-| bottle | granian | 91,426 | 79,918 | 28,093 | 5.3 / 11.3 / 17.0 |
-| litestar | uvicorn | 46,864 | 46,870 | 25,174 | 2.9 / 2.9 / 5.2 |
-| robyn | built in (Rust) | 45,428 | 46,234 | 24,153 | 2.1 / 2.1 / 4.5 |
-| litestar | granian | 40,974 | 38,810 | 22,342 | 3.5 / 4.0 / 6.4 |
-| fastapi | uvicorn | 24,076 | 23,193 | 17,335 | 6.0 / 5.9 / 7.6 |
-| fastapi | granian | 22,227 | 20,624 | 14,596 | 6.4 / 6.7 / 9.4 |
-| falcon | gunicorn gthread | 19,940 | 17,623 | 14,461 | 22.8 / 29.1 / 36.8 |
-| bottle | gunicorn gthread | 18,322 | 18,355 | 14,239 | 24.9 / 23.9 / 33.5 |
-| flask | granian | 17,478 | 16,746 | 12,588 | 18.4 / 19.1 / 24.7 |
-| tornado | built in | 15,315 | 14,656 | 11,591 | 6.2 / 6.5 / 8.8 |
-| flask | gunicorn gthread | 12,248 | 11,868 | 9,090 | 39.8 / 42.0 / 50.4 |
-| django | granian | 28,235 | 25,492 | 5,229 | 14.5 / 17.9 / 69.4 |
-| django | gunicorn gthread | 11,952 | 10,798 | 3,905 | 38.6 / 44.0 / 91.0 |
+| **hayabusa + Rust core** | built in | 220,639 | 166,460 | 56,545 | 0.7 / 0.9 / 2.1 |
+| **hayabusa + Rust core + orjson** | built in | 219,846 | 200,891 | 54,763 | 0.7 / 0.8 / 2.0 |
+| **hayabusa, `@threaded` handlers** | built in | 85,380 | 85,923 | 53,624 | 2.5 / 1.5 / 2.3 |
+| **hayabusa** | built in | 119,540 | 104,784 | 48,722 | 2.0 / 1.6 / 2.7 |
+| **hayabusa + orjson** | built in | 122,563 | 118,133 | 46,901 | 2.5 / 1.1 / 2.8 |
+| falcon | granian | 90,396 | 81,680 | 37,544 | 6.0 / 7.7 / 12.1 |
+| bottle | granian | 85,453 | 92,998 | 36,345 | 1.7 / 1.4 / 4.8 |
+| socketify | built in (C++) | 174,677 | 118,244 | 36,274 | 0.8 / 1.0 / 3.1 |
+| blacksheep | granian | 59,064 | 51,870 | 34,006 | 2.4 / 2.2 / 4.6 |
+| blacksheep | uvicorn | 97,267 | 78,050 | 33,709 | 1.7 / 2.1 / 3.8 |
+| aiohttp | gunicorn uvloop worker | 85,501 | 76,124 | 33,474 | 1.5 / 1.8 / 3.9 |
+| sanic | built in | 79,201 | 70,647 | 32,369 | 1.7 / 1.9 / 3.9 |
+| starlette | uvicorn | 87,022 | 71,317 | 32,352 | 1.5 / 2.3 / 4.0 |
+| starlette | granian | 54,401 | 51,960 | 30,882 | 2.6 / 2.8 / 4.9 |
+| litestar | uvicorn | 47,236 | 47,210 | 25,907 | 3.1 / 3.0 / 5.4 |
+| robyn | built in (Rust) | 46,693 | 45,008 | 24,298 | 2.0 / 2.0 / 4.1 |
+| litestar | granian | 42,955 | 43,566 | 21,324 | 3.3 / 3.1 / 7.0 |
+| fastapi | uvicorn | 24,398 | 22,930 | 16,507 | 5.3 / 5.6 / 8.0 |
+| fastapi | granian | 20,426 | 19,966 | 14,125 | 7.6 / 7.2 / 8.5 |
+| falcon | gunicorn gthread | 20,102 | 18,519 | 13,560 | 21.6 / 25.5 / 38.6 |
+| bottle | gunicorn gthread | 18,240 | 16,107 | 12,831 | 26.4 / 35.3 / 43.2 |
+| tornado | built in | 15,659 | 14,823 | 12,109 | 6.0 / 10.8 / 12.6 |
+| flask | granian | 27,980 | 15,808 | 11,742 | 11.8 / 21.5 / 26.7 |
+| flask | gunicorn gthread | 12,045 | 11,335 | 9,102 | 39.1 / 37.6 / 47.0 |
+| django | granian | 29,714 | 17,937 | 4,444 | 5.0 / 20.0 / 78.1 |
+| django | gunicorn gthread | 11,136 | 11,435 | 1,251 | 38.5 / 44.4 / 62.5 |
 
-For scale, Node.js 22 with its built-in `http` module and two `cluster` workers, measured the same way on the same machine (`bench/xlang/node-cluster.js`), did about 132,000 / 125,000 / 74,000.
+For scale, Node.js 22 with its built-in `http` module and two `cluster` workers did about 132,000 / 125,000 / 74,000 in an earlier run of this harness on the same machine (`bench/xlang/node-cluster.js`).
 
-## What was measured
+The `@threaded` row beats the inline pure-Python row on the template route. Rendering then runs on a pool thread while the event loop reads and writes sockets, and those system calls do not hold the interpreter lock.
+
+### What was measured
 
 Every app serves the same three routes (`bench/python/common.py`):
 
@@ -56,7 +63,7 @@ Every app serves the same three routes (`bench/python/common.py`):
 
 Hayabusa renders with its own template engine. Django renders with Django templates. Every other framework renders the same template with Jinja2, compiled once at start.
 
-## Method
+### Method
 
 - Machine: a 4-core virtual machine (Intel Xeon, 2.1 GHz), Linux 6.18, Python 3.13.18.
 - Every server runs 2 worker processes pinned to CPUs 0 and 1. The load generator, `wrk` 4.1 with 2 threads and 64 keep-alive connections, is pinned to CPUs 2 and 3.
@@ -69,14 +76,122 @@ Versions: Django 6.1.4, Flask 3.1.3, Falcon 4.4.0, Bottle 0.13.5, FastAPI 0.165.
 
 Servers: WSGI frameworks run on gunicorn (threaded workers, 8 threads each) and on granian. ASGI frameworks run on uvicorn (uvloop and httptools) and on granian. Frameworks that ship a server use it.
 
+## PostgreSQL
+
+Requests per second (median of three runs) and 99th-percentile latency in milliseconds for three routes that each run one query against PostgreSQL 16. Sorted by `/db/one`.
+
+| Stack | Server | /db/one | /db/many | /db/update | p99 ms |
+|---|---|---:|---:|---:|---|
+| **hayabusa, bare driver** | built in | 32,628 | 22,424 | 29,565 | 6.3 / 5.6 / 8.2 |
+| **hayabusa ORM + Rust core** | built in | 24,005 | 14,504 | 24,899 | 5.8 / 8.8 / 8.0 |
+| **hayabusa ORM** | built in | 22,712 | 13,772 | 23,889 | 5.8 / 9.5 / 7.7 |
+| blacksheep + asyncpg | uvicorn | 21,303 | 17,093 | 21,971 | 6.2 / 6.4 / 5.9 |
+| starlette + asyncpg | uvicorn | 20,275 | 15,482 | 16,891 | 5.8 / 7.7 / 11.9 |
+| **hayabusa ORM, default 64 threads** | built in | 19,976 | 13,412 | 18,176 | 8.7 / 12.3 / 11.1 |
+| falcon + psycopg | granian | 19,275 | 16,709 | 22,384 | 16.1 / 18.3 / 17.0 |
+| sanic + asyncpg | built in | 19,198 | 16,359 | 19,032 | 6.8 / 7.6 / 7.9 |
+| aiohttp + asyncpg | gunicorn uvloop worker | 18,911 | 14,010 | 19,673 | 6.5 / 10.7 / 7.6 |
+| fastapi + asyncpg | uvicorn | 10,486 | 7,291 | 10,618 | 9.9 / 14.2 / 10.7 |
+| falcon + psycopg | gunicorn gthread | 9,493 | 7,079 | 9,774 | 24.2 / 31.1 / 23.3 |
+| django ORM | granian | 5,019 | 3,380 | 5,874 | 36.2 / 53.4 / 34.6 |
+| fastapi + SQLAlchemy async ORM | uvicorn | 3,118 | 2,230 | 2,463 | 43.6 / 55.4 / 56.0 |
+| flask + SQLAlchemy ORM | granian | 2,910 | 2,328 | 2,643 | 60.1 / 57.2 / 58.7 |
+| flask + SQLAlchemy ORM | gunicorn gthread | 2,145 | 2,060 | 2,108 | 99.6 / 73.1 / 80.5 |
+| django ORM | gunicorn gthread | 1,746 | 2,093 | 3,896 | 108.1 / 101.1 / 50.4 |
+
+Hayabusa's handlers are `@threaded` here, as every handler that queries a database should be.
+
+- **Hayabusa's ORM** is level with or slightly ahead of the fastest stacks that use a driver directly, with no ORM, on single-row reads and updates. On the 20-row query it is behind five of those driver-only stacks: turning 20 rows into model objects costs more than they spend handing back plain records.
+- **Against the other ORMs** it is about 4 times faster than Django's ORM on granian, and 6 to 10 times faster than SQLAlchemy's ORM under Flask or FastAPI.
+- **Hayabusa's built-in driver without the ORM** is first on all three routes.
+- **The Rust core** adds about 5%: it only removes HTTP parsing, which is a small part of a request that runs a query.
+
+### What was measured
+
+A table of 10,000 rows (`id`, `name`, `price`). Each request runs one query (`bench/python/db_*.py`):
+
+| Route | Query | Response |
+|---|---|---|
+| `/db/one` | one row by primary key, a random id per request | the row as JSON |
+| `/db/many` | 20 rows starting at a random id, ordered by id | 20 rows as JSON |
+| `/db/update` | set the price of one random row, committed | `{"updated": 1}` |
+
+The stacks:
+
+| Row | Database code |
+|---|---|
+| hayabusa ORM | Hayabusa's ORM on its built-in driver |
+| hayabusa, bare driver | the built-in driver (`hayabusa.pg`) without the ORM |
+| django ORM | Django's ORM on psycopg 3, connections kept open |
+| flask + SQLAlchemy ORM | SQLAlchemy's ORM on psycopg 3 |
+| fastapi + SQLAlchemy async ORM | SQLAlchemy's async ORM on asyncpg |
+| falcon + psycopg | psycopg 3 with `psycopg_pool`, no ORM |
+| the `+ asyncpg` rows | an asyncpg pool, no ORM |
+
+### Method
+
+The harness is the one used for the HTTP routes: 2 workers on CPUs 0 and 1, `wrk` with 64 connections, one warm-up and three 4-second runs per route, every response checked before the measurement. In addition:
+
+- PostgreSQL 16.15 runs on the same machine, pinned to CPUs 2 and 3, which it shares with `wrk`. Connections use TCP on the loopback interface without TLS. `fsync` is off, so the update route measures the stacks and not the disk.
+- In Hayabusa's runs the web workers were the limit, not the database: CPUs 0 and 1 were fully used while the two that PostgreSQL shares with `wrk` were about half idle.
+- The table is vacuumed before each stack, so the updates of one stack do not slow the next one down.
+- **Connections.** Every other stack may open 32 database connections per worker, and gunicorn and granian run 32 threads per worker. Hayabusa runs 8 pool threads per worker, each with one connection. Both settings were chosen from short trial runs: the others did the same or better with 32 than with 8 (Starlette on asyncpg: 20,000 against 16,700 requests per second on `/db/one`), and Hayabusa did better with 8 than with 32 (bare driver: 42,900 against 26,400). The row "default 64 threads" shows Hayabusa without that tuning. [Concurrency](concurrency.md#how-many-threads) explains the effect.
+
+Versions: asyncpg 0.32.0, psycopg 3.3.9 (binary) with psycopg-pool 3.3.3, SQLAlchemy 2.1.10.
+
+## WebSockets
+
+Messages per second (median of three runs) and 99th-percentile latency in milliseconds. Sorted by the echo column.
+
+| Framework | Server | echo, 2 workers | p99 ms | room of 16, 1 worker | p99 ms |
+|---|---|---:|---:|---:|---:|
+| **hayabusa** | built in | 262,385 | 0.5 | 1,408,635 | 1.3 |
+| aiohttp | gunicorn uvloop worker | 216,818 | 0.8 | 844,934 | 2.3 |
+| socketify | built in (C++) | 148,965 | 0.8 | 1,494,028 | 1.3 |
+| blacksheep | uvicorn | 140,880 | 1.0 | 380,218 | 5.1 |
+| fastapi | uvicorn | 132,337 | 1.3 | 348,880 | 5.1 |
+| starlette | uvicorn | 107,041 | 1.6 | 374,420 | 4.8 |
+| litestar | uvicorn | 88,078 | 1.2 | 363,750 | 5.5 |
+| sanic | built in | 65,520 | 2.1 | 202,944 | 8.2 |
+| tornado | built in | 47,311 | 37.0 | 29,044 (293 late) | 2.3 |
+| django channels | uvicorn | 14,432 | 6.5 | 9,318 | 133.2 |
+
+Hayabusa with the room spread over **2 workers** delivered 2,022,428 messages per second (p99 1.0 ms). The other frameworks keep rooms in the memory of one process, so two workers would need a broker such as Redis between them; Hayabusa relays between its own workers.
+
+- **Echo:** Hayabusa is first, ahead of aiohttp and socketify.
+- **Room:** with one worker Hayabusa is second to socketify, whose publish/subscribe runs in C++, and ahead of the rest by a factor of 1.6 or more.
+- **Tornado** delivered every message, but unevenly: under this load it served a few connections again and again while others waited. "(293 late)" counts the messages that took longer than 2 seconds to come back, over the three runs.
+- **Django Channels** used its in-memory channel layer. With the Redis layer that a multi-process deployment needs, it would be slower.
+
+### What was measured
+
+A load generator written for this benchmark (`bench/wsload`, Rust) opens 64 connections and sends 32-byte text messages (`bench/python/ws_*.py` are the servers):
+
+| Test | Workers | What happens | The number |
+|---|---|---|---|
+| echo | 2 | each connection sends a message, waits for it to come back, and sends the next | messages echoed per second |
+| room | 1 | the connections sit in 4 rooms of 16; a message must reach all 16 members, the sender included; each connection sends its next message when its own has come back | messages delivered per second |
+
+Latency is the time from sending a message to receiving one's own copy.
+
+### Method
+
+- Servers are pinned to CPUs 0 and 1, the load generator (2 threads) to CPUs 2 and 3. Each test has a 1-second warm-up and three 4-second runs.
+- A run fails if an echo differs from what was sent, or if a room message reaches fewer than all 16 members. No framework failed.
+- uvicorn serves WebSockets with the `websockets` library (17.4). Django Channels is 4.3.2. No framework had per-message compression in use: the load generator does not offer it.
+- The Rust core plays no part: it handles plain HTTP requests only.
+- Echo numbers vary more between runs than the HTTP numbers do. FastAPI and Starlette run the same WebSocket code and differ by more than 20% here. Treat differences below a quarter as noise.
+
 ## Caveats
 
-- **These are small routes.** They measure the framework and its server: parsing, routing, building the response, writing it. A real handler spends most of its time in your code and your database, and the gap between frameworks shrinks accordingly.
-- **Inline handlers are the fast path.** The top Hayabusa rows run handlers on the event loop, which is right for handlers that do not wait on anything. Handlers that query a database run `@threaded`; use that row for them.
+- **The HTTP routes are small.** They measure the framework and its server: parsing, routing, building the response, writing it. A real handler spends most of its time in your code and your database, and the gap between frameworks shrinks accordingly. The PostgreSQL table shows by how much.
+- **Inline handlers are the fast path.** The top Hayabusa rows of the HTTP table run handlers on the event loop, which is right for handlers that do not wait on anything. Handlers that query a database run `@threaded`; use that row, or the PostgreSQL table, for them.
 - **Django ran with no middleware.** A default Django project runs seven middleware classes, so a real project is slower than the Django rows here. Hayabusa ran with no middleware either.
-- **The load generator shares the machine.** It runs on separate cores, but it shares memory bandwidth and the kernel's loopback path with the servers. Absolute numbers on bare metal with a separate client machine will differ.
+- **The load generator and the database share the machine.** They run on separate cores from the servers, but they share memory bandwidth and the kernel's loopback path with them. Absolute numbers on bare metal with a separate client machine will differ.
+- **The database is a loopback hop away.** A query here takes well under a millisecond. Over a real network each query waits longer, which favours more threads and connections than these runs used and shrinks the differences between stacks.
+- **One query per request, and `fsync` off.** Requests that run several queries, or wait for a disk, spend less of their time in the framework.
 - **Two workers only.** Scaling with core count was not measured here.
-- **One run.** Variation between runs on this machine was a few percent. Differences smaller than that mean nothing.
+- **One run of each benchmark.** Between two runs on this machine most HTTP rows moved by less than 15%, a few by far more, and WebSocket echo rows by 20% or more. Differences of that size mean nothing.
 - **socketify and Robyn are not pure Python.** Their servers are C++ and Rust, and granian is Rust. Hayabusa's server is Python on top of the standard library, which is why it installs anywhere Python does; its Rust core is optional and takes over only the read, parse and write of simple requests.
 
 ## Reproduce
@@ -85,8 +200,12 @@ Servers: WSGI frameworks run on gunicorn (threaded workers, 8 threads each) and 
 python -m venv bench-env
 bench-env/bin/pip install -r bench/python/requirements.txt orjson
 bench-env/bin/pip install -e . ./core          # ./core is the Rust core; it needs a Rust toolchain
-PY=bench-env/bin/python python bench/python/run.py            # everything
-PY=bench-env/bin/python python bench/python/run.py hayabusa django   # only the names given
+export PY=bench-env/bin/python
+python bench/python/run.py                     # HTTP routes; add names to run only those: run.py hayabusa django
+python bench/python/run_db.py                  # PostgreSQL
+python bench/python/run_ws.py                  # WebSockets
 ```
 
-`wrk` and `taskset` must be installed, so the harness needs Linux. Results print as a table and are saved to `bench/python/results.json`.
+`wrk` and `taskset` must be installed, so the harness needs Linux. `run_db.py` needs `psql` and a PostgreSQL on 127.0.0.1:5433 that user `postgres` can reach without a password (`tests/pg_setup.sh` starts one) with `max_connections` above 128; pin it to CPUs 2 and 3. `run_ws.py` needs `cargo` to build the load generator.
+
+Results print as tables and are saved to `bench/python/results.json`, `results_db.json` and `results_ws.json`.

@@ -22,7 +22,7 @@ Hayabusa (隼, the peregrine falcon) is a fast, fully synchronous Python web fra
 
 - [Deployment](deployment.md): configuration, health checks, shutdown, Docker, systemd, reverse proxies, platforms
 - [The Rust core](rust-core.md): an optional extension that makes the server faster
-- [Benchmarks](benchmarks.md): numbers against other Python frameworks, and how to reproduce them
+- [Benchmarks](benchmarks.md): HTTP, PostgreSQL and WebSocket numbers against other Python frameworks, and how to reproduce them
 
 ## Background
 

@@ -8,7 +8,7 @@ Hayabusa needs Python 3.10 or newer and nothing else. It runs on Linux, macOS an
 pip install git+https://github.com/alecbush/fastsync
 ```
 
-Optional extras: the [Rust core](rust-core.md) makes the server up to 1.6 times faster, and `orjson` makes `c.json()` faster. Both are used automatically when installed. MySQL needs `pymysql`, SQL Server needs `pyodbc`, and Oracle needs `oracledb`. PostgreSQL and SQLite need nothing.
+Optional extras: the [Rust core](rust-core.md) makes the server up to 1.8 times faster, and `orjson` makes `c.json()` faster. Both are used automatically when installed. MySQL needs `pymysql`, SQL Server needs `pyodbc`, and Oracle needs `oracledb`. PostgreSQL and SQLite need nothing.
 
 ## Hello world
 

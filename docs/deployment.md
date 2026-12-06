@@ -28,7 +28,7 @@ Arguments to `app.listen()` override the environment. All of them are optional.
 | Argument | Default | Meaning |
 |---|---|---|
 | `port`, `host`, `workers` | see above | |
-| `threads` | 64 | thread-pool size per worker, for `@threaded` handlers and streams |
+| `threads` | 64 | most threads per worker for `@threaded` handlers and streams; see [how many](concurrency.md#how-many-threads) |
 | `worker_timeout` | 30 s | replace a worker whose event loop has been stuck this long; 0 disables |
 | `request_timeout` | 30 s | time a client has to send a complete request |
 | `idle_timeout` | 15 s | time a keep-alive connection may sit idle |
