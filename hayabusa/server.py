@@ -1080,12 +1080,12 @@ class Hayabusa:
                             pass
                     except OSError:
                         pass
-                    while hub.outq:  # sends and publishes requested from other threads
-                        item, data = hub.outq.popleft()
-                        if data is None:
-                            hub.publish(item[1], item[2], item[3])
-                        else:
-                            hub.write(item, data)
+                    while hub.outq:  # sends, publishes and subscriptions requested from other threads
+                        fn, args = hub.outq.popleft()
+                        try:
+                            fn(*args)
+                        except Exception:
+                            log.error("WebSocket call from another thread failed", exc_info=True)
                     while done:
                         st, (kind, val) = done.popleft()
                         busy -= 1
@@ -1433,7 +1433,7 @@ class WebSocket:
         return True
 
     def close(self, code=1000, reason=""):
-        if self.readyState != 1:
+        if self._hub.later(self.close, code, reason) or self.readyState != 1:
             return
         self.readyState = 2
         self._close_sent = True
@@ -1441,10 +1441,14 @@ class WebSocket:
         self._hub.write(self._st, _ws_frame(8, code.to_bytes(2, "big") + reason.encode()[:123]))
 
     def subscribe(self, topic):
+        if self._hub.later(self.subscribe, topic) or self.readyState == 3:
+            return
         self.topics.add(topic)
         self._hub.topics.setdefault(topic, set()).add(self)
 
     def unsubscribe(self, topic):
+        if self._hub.later(self.unsubscribe, topic):
+            return
         self.topics.discard(topic)
         subs = self._hub.topics.get(topic)
         if subs is not None:
@@ -1564,13 +1568,21 @@ class _Hub:
                 x.setblocking(False)
                 self.peers.append(_Peer(x))
 
+    def later(self, fn, *args):
+        """called from another thread: have the loop run fn(*args) and return True. On the loop thread: False.
+        Sockets and subscriptions belong to the loop thread, so other threads change them only this way."""
+        if __import__("threading").get_ident() == self.tid:
+            return False
+        self.outq.append((fn, args))
+        try:
+            self.wake_w.send(b"\0")
+        except OSError:
+            pass
+        return True
+
     def write(self, st, data):
-        if __import__("threading").get_ident() != self.tid:  # from another thread: hand it to the loop
-            self.outq.append((st, data))
-            try:
-                self.wake_w.send(b"\0")
-            except OSError:
-                pass
+        if __import__("threading").get_ident() != self.tid:  # checked here too: no extra call on the loop's hot path
+            self.later(self.write, st, data)
             return
         # Frames wait for the end of the loop turn (drain()): a broadcast that reaches one connection
         # many times in a turn then costs one send() for it, not one for each message.
@@ -1610,24 +1622,20 @@ class _Hub:
                 self.dead.append(st)
 
     def publish(self, topic, data, exclude=None, relay=True):
-        if __import__("threading").get_ident() != self.tid:
-            self.outq.append((("pub", topic, data, exclude), None))
-            try:
-                self.wake_w.send(b"\0")
-            except OSError:
-                pass
-            return
         binary = not isinstance(data, str)
         payload = bytes(data) if binary else data.encode()
+        t = topic.encode()
+        # refused here, in the caller's thread: raised later on the loop it would take the worker down
+        if relay and self.peers and 3 + len(t) + len(payload) > self.RELAY_MAX:
+            raise ValueError("published message too large to relay between workers (max 512 KB)")
+        if self.later(self.publish, topic, data, exclude):
+            return
         frame = _ws_frame(2 if binary else 1, payload)
         for ws in tuple(self.topics.get(topic, ())):
             if ws is not exclude and ws.readyState == 1:
                 self.write(ws._st, frame)
         if relay and self.peers:
-            t = topic.encode()
             msg = bytes((binary,)) + len(t).to_bytes(2, "big") + t + payload
-            if len(msg) > self.RELAY_MAX:
-                raise ValueError("published message too large to relay between workers (max 512 KB)")
             if not self.seq:
                 msg = len(msg).to_bytes(4, "big") + msg  # stream channel: length-prefix framing
             for p in self.peers:
@@ -1905,12 +1913,16 @@ def _serve_fork(app, socks, workers, opts, relay=None, worker_timeout=0):
     import multiprocessing
     kids = {}  # pid -> (start time, worker index)
     stopping = [False]
+    STOP = (signal.SIGTERM, signal.SIGINT)
     master = os.getpid()
     beats = multiprocessing.RawArray("d", workers)  # shared memory: each worker's last loop turn (monotonic)
 
     def spawn(i):
         ls = socks[i % len(socks)]
         beats[i] = time.monotonic()
+        # Stop signals wait while a worker is forked. One that arrived in between would miss the new worker,
+        # or reach it while it still has the master's handler; either way that worker would never stop.
+        signal.pthread_sigmask(signal.SIG_BLOCK, STOP)
         pid = os.fork()
         if pid == 0:
             for j, other in enumerate(socks):  # each worker keeps only its own socket
@@ -1918,6 +1930,9 @@ def _serve_fork(app, socks, workers, opts, relay=None, worker_timeout=0):
                     other.close()
             code = 0
             try:
+                for sig in STOP:  # until the loop installs its handlers, a stop signal ends this new worker
+                    signal.signal(sig, signal.SIG_DFL)
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP)
                 pubsub = None
                 if relay:
                     mesh, seq = relay
@@ -1935,6 +1950,7 @@ def _serve_fork(app, socks, workers, opts, relay=None, worker_timeout=0):
             finally:
                 os._exit(code)
         kids[pid] = (time.monotonic(), i)
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP)
 
     def stop(*_):
         if not stopping[0]:
@@ -1974,7 +1990,8 @@ def _serve_fork(app, socks, workers, opts, relay=None, worker_timeout=0):
             log.warning("worker %d exited (status %d); restarting", pid, status)
             if time.monotonic() - info[0] < 1:
                 time.sleep(1)  # crash loop: don't spin
-            spawn(info[1])
+            if not stopping[0]:  # a stop signal may have come during that sleep
+                spawn(info[1])
     if worker_timeout:
         signal.setitimer(signal.ITIMER_REAL, 0)
     for ls in socks:

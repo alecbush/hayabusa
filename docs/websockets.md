@@ -96,7 +96,7 @@ Other options: `protocols=["v1"]` to negotiate a subprotocol, and `max_message=1
 
 ## Rules for callbacks
 
-Callbacks run on the worker's event loop, like inline handlers. Keep them quick. For slow work, hand off to a thread and reply from there; `ws.send()` and `app.publish()` are thread-safe.
+Callbacks run on the worker's event loop, like inline handlers. Keep them quick. For slow work, hand off to a thread and reply from there: every method of `ws` (`send`, `close`, `subscribe`, `unsubscribe`, `publish`) and `app.publish()` may be called from any thread. A call from another thread is carried out by the event loop a moment later, in the order the calls were made.
 
 ```python
 def on_message(event, ws):

@@ -41,6 +41,20 @@ def echo_events(c):
                     ws.send("pushed %d" % i)
             threading.Thread(target=later, daemon=True).start()
             return
+        if evt.data == "bigpub":  # a thread publishes more than the relay carries: its error, not the worker's crash
+            def big():
+                try:
+                    app.publish("nobody", "x" * (600 * 1024))
+                    ws.send("published")
+                except ValueError:
+                    ws.send("refused")
+                ws.subscribe("thr")  # subscriptions changed from a thread take effect in call order
+                app.publish("thr", "via thread")
+                ws.unsubscribe("thr")
+                app.publish("thr", "not delivered")
+                ws.send("end")
+            threading.Thread(target=big, daemon=True).start()
+            return
         if evt.data == "bye":
             ws.close(4000, "server says bye")
             return
@@ -268,6 +282,13 @@ class WebSockets(unittest.TestCase):
         c = self.ws()
         c.send("push")
         self.assertEqual([c.text() for _ in range(3)], ["pushed 0", "pushed 1", "pushed 2"])
+
+    def test_publish_and_subscribe_from_thread(self):
+        c = self.ws()
+        c.send("bigpub")
+        self.assertEqual([c.text() for _ in range(3)], ["refused", "via thread", "end"])
+        c.send("still here")
+        self.assertEqual(c.text(), "still here")
 
     def test_pubsub_across_workers(self):
         clients, pids = [], set()

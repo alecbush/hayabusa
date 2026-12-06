@@ -395,6 +395,40 @@ def test_import_is_wasm_safe():
     assert top <= {"json", "re", "sys"}  # module import never touches anything else
 
 
+def test_render_from_several_threads():
+    import sys
+    import threading
+
+    def Cell(n):
+        v, _ = use_state(n)
+        return el.li(str(v))
+
+    def Rows(tag):
+        t, _ = use_state(tag)
+        return el.ul([h(Cell, {"n": "%s%d" % (t, i)}) for i in range(20)], class_=t)
+    want = {t: render_to_string(h(Rows, {"tag": t})) for t in "ab"}
+    wrong = []
+
+    def run(t):
+        for _ in range(300):
+            try:
+                if render_to_string(h(Rows, {"tag": t})) != want[t]:  # the node is built outside the render
+                    wrong.append(t)
+            except Exception as e:
+                wrong.append(repr(e))
+    old = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)  # switch threads as often as possible
+    try:
+        ts = [threading.Thread(target=run, args=(t,)) for t in "abab"]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+    finally:
+        sys.setswitchinterval(old)
+    assert not wrong, wrong[:3]
+
+
 # ---- server + client navigation -------------------------------------------------------------------
 def server():
     import importlib

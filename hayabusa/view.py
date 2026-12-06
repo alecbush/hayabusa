@@ -230,7 +230,7 @@ def _pname(k):
 
 def h(tag, props=None, *children):
     """h("div", {"class_": "x", "on_click": fn}, child, ...) or h(Component, {"prop": 1}, child)"""
-    if _ssr:
+    if _ssr and _tid() == _ssr_tid:
         return _ssr_h(tag, props or {}, children)
     key = None
     if props:
@@ -279,7 +279,7 @@ class _El:
         start, end, void = f"<{tag}>", f"</{tag}>", tag in _VOID
 
         def make(*children, **props):
-            if _ssr:
+            if _ssr and _tid() == _ssr_tid:
                 if not props and len(children) == 1 and not void:  # hot path: <td>text</td>
                     c = children[0]
                     t = type(c)
@@ -309,6 +309,12 @@ def static(vnode):
 # ---- component instances + hooks ----------------------------------------------------------------
 _inst = None   # component currently rendering
 _ssr = 0       # >0 while rendering to a string: effects are not run
+_ssr_tid = 0   # the thread that is rendering to a string; other threads still build ordinary nodes meanwhile
+_tid = int     # -> id of the current thread (browser: one thread, always 0)
+_render_lock = None  # server: the renderer keeps its state in module globals, so renders take turns
+if not IS_BROWSER:   # handlers on several threads may render; the browser has one thread and imports nothing more
+    import threading
+    _tid, _render_lock = threading.get_ident, threading.RLock()
 
 
 class _Instance(_Observer):
@@ -593,8 +599,13 @@ def _ssr_node(v, out):
 
 
 def render_to_string(vnode):
-    global _ssr, _observer
+    """-> HTML. Safe to call from several threads: renders take turns."""
+    global _ssr, _ssr_tid, _observer
     buf = []
+    lock = _render_lock
+    if lock:
+        lock.acquire()
+    _ssr_tid = _tid()  # before the count: another thread must never see a render in progress as its own
     _ssr += 1
     prev, _observer = _observer, None  # SSR never subscribes (no leak on the server)
     try:
@@ -602,6 +613,8 @@ def render_to_string(vnode):
     finally:
         _ssr -= 1
         _observer = prev
+        if lock:
+            lock.release()
     return "".join(buf)
 
 
@@ -925,7 +938,7 @@ def use_router():
 
 def Link(*children, href, prefetch=True, **props):
     """<a> that navigates client-side; data is prefetched on hover/focus"""
-    if _ssr:  # server: plain <a>, no handlers
+    if _ssr and _tid() == _ssr_tid:  # server: plain <a>, no handlers
         return _ssr_h("a", dict(props, href=href) if props else {"href": href}, children)
 
     def click(e):
@@ -1050,9 +1063,6 @@ class _Page:
     __slots__ = ("status", "title", "body", "data")
 
 
-_render_lock = None  # set by mount(): loaders run on pool threads, rendering is serialized
-
-
 def render_page(ui, path, query=None):
     """server: resolve + load + render. Returns _Page (status 404 when no route matches)."""
     p = _Page()
@@ -1064,7 +1074,7 @@ def render_page(ui, path, query=None):
     loc = _Loc()
     loc.path, loc.route, loc.params, loc.data = path, r, params, data
     global _location
-    lock = _render_lock  # the renderer keeps its state in module globals: one render at a time per worker
+    lock = _render_lock  # loaders run on pool threads; the location is module state like the renderer's
     if lock:
         lock.acquire()
     saved, _location = _location, Signal(loc)
@@ -1087,11 +1097,7 @@ def mount(app, ui, module, attr="ui", client=True, pyodide=PYODIDE, extra_module
     Register loaders before calling mount(): a page with a loader is served as a @threaded handler,
     so the loader may query a database without stalling the worker."""
     import importlib
-    import threading
     import time
-    global _render_lock
-    if _render_lock is None:
-        _render_lock = threading.Lock()
     from urllib.parse import parse_qsl
     srcs = {}
     for m in (__name__, module, *extra_modules):

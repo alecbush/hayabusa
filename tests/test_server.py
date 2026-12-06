@@ -640,6 +640,31 @@ class GracefulShutdown(unittest.TestCase):
         with self.assertRaises(OSError):
             socket.create_connection(("127.0.0.1", port), timeout=1)
 
+    def test_stop_while_a_crashed_worker_is_restarted(self):
+        port = PORT + 3
+        for delay in (0.3, 1.0):  # during the master's pause before the restart, and as it forks the new worker
+            pid = os.fork()
+            if pid == 0:
+                os.setsid()
+                import logging
+                logging.getLogger("hayabusa").setLevel(logging.CRITICAL)
+                serve(app, port=port, workers=1, grace=2)
+                os._exit(0)
+            time.sleep(0.5)
+            try:
+                socket.create_connection(("127.0.0.1", port)).sendall(b"GET /crash HTTP/1.1\r\nHost: x\r\n\r\n")
+                time.sleep(delay)
+                os.kill(pid, signal.SIGTERM)
+                end = time.time() + 6
+                while time.time() < end and not os.waitpid(pid, os.WNOHANG)[0]:
+                    time.sleep(0.05)
+                self.assertLess(time.time(), end, "server did not stop (signal sent %.1f s after the crash)" % delay)
+            finally:
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

@@ -59,6 +59,8 @@ Threaded handlers in one worker run at the same time, so code they share must be
 - The [ORM](orm.md) gives each thread its own database connection. You do not need a lock around queries.
 - Module-level dicts and lists that handlers change need a `threading.Lock`.
 - Each worker is a separate process with its own memory. A cache held in a Python variable exists once per worker.
+- [WebSocket](websockets.md) methods and `app.publish()` may be called from any thread.
+- Hayabusa is tested on standard CPython, which runs one thread at a time. The free-threaded build (`python3.13t`) is not tested.
 
 ### How many threads
 
