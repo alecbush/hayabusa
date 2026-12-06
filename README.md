@@ -40,7 +40,7 @@ python app.py
 
 - **Fast.** With its optional [Rust core](docs/rust-core.md), the fastest of the 14 Python frameworks measured on plain text, JSON and templates: 221,000 requests/s on plain text against 175,000 for the next best. In pure Python it is still first on templates and second on plain text. Running raw SQL it also leads the PostgreSQL benchmark, and it leads WebSocket echo and broadcasts over 2 million WebSocket messages per second across 2 workers. See [Benchmarks](#benchmarks).
 - **Synchronous.** No `async`, no `await`, no coloured functions. Handlers are plain functions and any blocking library works.
-- **Complete.** Routing, middleware, templates, an ORM with migrations for five databases, sessions, CSRF protection, static files, and WebSockets with publish/subscribe.
+- **Complete.** Routing, middleware, templates, an ORM with migrations for five databases, typed schemas that validate requests and responses, sessions, CSRF protection, static files, and WebSockets with publish/subscribe.
 - **One process to deploy.** `python app.py` starts the pre-fork server. There is no gunicorn or uvicorn to install, configure and keep in step.
 - **No dependencies.** Python 3.10+ on Linux, macOS or Windows. Database drivers other than SQLite's and the Rust core are extras you add when you need them.
 - **Built to stay up.** Crashed and hung workers are replaced, slow clients time out, memory use is bounded, shutdown drains in-flight requests, and the HTTP parser is fuzzed against a reference implementation.
@@ -190,6 +190,29 @@ orm.migrate([Author, Book])
 Book.objects.filter(price__lt=20, author__name__icontains="ann").select_related("author").order_by("-price")[:10]
 ```
 
+### Schemas
+
+Declare what a request must look like and what a response may contain. Bad input is answered with a 422 that names every wrong field.
+
+```python
+from hayabusa import schema
+
+class NoteIn(schema.Schema):
+    text: str = schema.field(min_length=1, max_length=500)
+    tags: list[str] = []
+
+class NoteOut(schema.Schema):
+    id: int
+    text: str
+
+@app.post("/notes")
+@threaded
+def create_note(c):
+    data = NoteIn.parse(c.req.json())           # 422 {"errors": {"text": "is required"}}
+    note = Note.objects.create(**data.to_dict())
+    return c.json(NoteOut.dump(note), 201)      # only the declared fields leave the server
+```
+
 ### Templates
 
 ```html
@@ -256,6 +279,7 @@ mysite/
 | [Concurrency](docs/concurrency.md) | workers, inline handlers, `@threaded`, safety nets |
 | [Routing](docs/routing.md) | routes, parameters, sub-apps, middleware, errors |
 | [Requests and responses](docs/requests-and-responses.md) | the context, forms, uploads, cookies, streaming, static files |
+| [Schemas](docs/schemas.md) | typed validation of request data and responses |
 | [Templates](docs/templates.md) | syntax, layouts, escaping |
 | [ORM](docs/orm.md) | models, queries, relations, transactions, migrations |
 | [Middleware](docs/middleware.md) | security headers, CSRF, sessions, CORS |
@@ -283,7 +307,7 @@ python examples/chat/app.py           # WebSocket chat rooms
 ## Repository layout
 
 ```
-hayabusa/     the framework: server.py, orm.py, templates.py, middleware.py, cli.py
+hayabusa/     the framework: server.py, orm.py, schema.py, templates.py, middleware.py, cli.py
 core/         the optional Rust core (hayabusa-core)
 docs/         documentation
 examples/     runnable apps
@@ -298,7 +322,7 @@ deploy/       Dockerfile and Compose file for the examples
 pip install -e . -r requirements-dev.txt
 bash tests/pg_setup.sh                # optional: the PostgreSQL the Postgres cases use
 python tests/test_app.py && python tests/test_server.py && python tests/test_ws.py
-python tests/test_orm.py
+python tests/test_orm.py && python tests/test_schema.py
 ```
 
 ## License

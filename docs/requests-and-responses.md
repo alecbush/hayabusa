@@ -17,7 +17,7 @@ Every handler and middleware receives the context `c`. The request is at `c.req`
 | `c.req.text()` | the body as a string |
 | `c.req.body` | the raw body bytes |
 
-All values that come from the client are strings. Convert and validate them yourself:
+All values that come from the client are strings. Declare a [schema](schemas.md) to convert and validate them, or do it yourself:
 
 ```python
 @app.get("/search")

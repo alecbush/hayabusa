@@ -112,6 +112,7 @@ _COOKIE_VALUE = re.compile(r"[!#-+\--:<-\[\]-~]*").fullmatch    # RFC 6265 cooki
 
 class HTTPException(Exception):
     """raise HTTPException(404, "no such user") from a handler or middleware."""
+    ctype = _TEXT  # content type of the message; schema.ValidationError answers in JSON
 
     def __init__(self, status=500, message=None):
         super().__init__(message)
@@ -644,7 +645,7 @@ class Hayabusa:
             res = self._chain(c, mws, 0, fn) if mws else _norm(fn(c))
         except HTTPException as e:
             msg = e.message if e.message is not None else _REASON.get(e.status, b"Error").decode()
-            res = (e.status, msg.encode(), _TEXT)
+            res = (e.status, msg.encode(), e.ctype)
         except Exception as e:
             c.error = e
             try:

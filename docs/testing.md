@@ -68,6 +68,7 @@ python tests/test_app.py        # templates, static files, middleware, @threaded
 python tests/test_server.py     # HTTP server and routing    (some cases need Postgres on 127.0.0.1:5433)
 python tests/test_ws.py         # WebSockets
 python tests/test_orm.py        # ORM on SQLite              (the Postgres half needs 127.0.0.1:5433)
+python tests/test_schema.py     # schemas: validation of input and output
 python tests/fuzz_parser.py 60  # HTTP parser against h11 for 60 seconds
 python tests/soak.py 120        # mixed hostile traffic for 2 minutes (needs Postgres)
 ```

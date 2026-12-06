@@ -4,8 +4,10 @@
     (mysql://..., mssql://..., oracle://... work too with their drivers installed)
 """
 import os
+from datetime import date
+from decimal import Decimal
 
-from hayabusa import Hayabusa, HTTPException, orm
+from hayabusa import Hayabusa, HTTPException, orm, schema
 
 orm.connect(os.environ.get("DATABASE_URL", "sqlite:///app.db"))
 
@@ -24,6 +26,28 @@ class Book(orm.Model):
     published = orm.Date(null=True)
 
 
+class AuthorIn(schema.Schema):       # what a client may send: anything else is ignored, bad values answer 422
+    name: str = schema.field(min_length=1, max_length=100)
+    email: str = schema.field(max_length=200, pattern=r"[^@\s]+@[^@\s]+")
+
+
+class BookIn(schema.Schema):
+    title: str = schema.field(min_length=1, max_length=200)
+    price: Decimal = schema.field(min=0)
+    author_id: int
+    tags: list[str] = []
+    published: date | None = None
+
+
+class BookOut(schema.Schema):        # what a client gets back
+    id: int
+    title: str
+    price: Decimal
+    author_id: int
+    tags: list[str]
+    published: date | None
+
+
 app = Hayabusa(threaded=True)   # every handler queries the database: run them on the thread pool
 
 
@@ -38,16 +62,9 @@ def errors(err, c):
     raise err
 
 
-def json_body(c, *allowed):
-    data = c.req.json()
-    if not isinstance(data, dict):
-        raise HTTPException(422, "expected a JSON object")
-    return {k: data[k] for k in allowed if k in data}  # only whitelisted fields reach the model
-
-
 @app.post("/authors")
 def create_author(c):
-    return c.json(Author.objects.create(**json_body(c, "name", "email")).to_dict(), 201)
+    return c.json(Author.objects.create(**AuthorIn.parse(c.req.json()).to_dict()).to_dict(), 201)
 
 
 @app.get("/authors/:id{[0-9]+}")
@@ -58,11 +75,8 @@ def get_author(c):
 
 @app.post("/books")
 def create_book(c):
-    data = json_body(c, "title", "price", "author_id", "tags", "published")
-    if "published" in data and data["published"] is not None:
-        import datetime
-        data["published"] = datetime.date.fromisoformat(data["published"])
-    return c.json(Book.objects.create(**data).to_dict(), 201)
+    book = Book.objects.create(**BookIn.parse(c.req.json()).to_dict())
+    return c.json(BookOut.dump(book), 201)
 
 
 @app.get("/books")
@@ -83,15 +97,15 @@ def list_books(c):
     total = qs.count()
     items = qs.order_by(order, "id")[(page - 1) * size: page * size]
     return c.json({"total": total, "page": page,
-                   "items": [{**b.to_dict(), "author": b.author.name} for b in items]})
+                   "items": [{**BookOut.dump(b), "author": b.author.name} for b in items]})
 
 
 @app.patch("/books/:id{[0-9]+}")
 def update_book(c):
     b = Book.objects.get(id=int(c.req.param("id")))
-    for k, v in json_body(c, "title", "price", "tags").items():
+    for k, v in BookIn.partial(c.req.json()).items():   # only the fields that were sent
         setattr(b, k, v)
-    return c.json(b.save().to_dict())
+    return c.json(BookOut.dump(b.save()))
 
 
 @app.delete("/books/:id{[0-9]+}")
