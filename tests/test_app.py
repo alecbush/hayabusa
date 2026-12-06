@@ -1,6 +1,7 @@
 """Framework features above the HTTP core: templates, static files, cookies, middleware, @threaded
 handlers, the worker watchdog, fork-safe database connections, the project scaffold.
 Runs on Linux, macOS and Windows:   python tests/test_app.py"""
+import html
 import http.client
 import os
 import signal
@@ -41,6 +42,15 @@ class TemplateTests(unittest.TestCase):
     def test_escaping_and_raw(self):
         r = template("{{ a }}|{{! a }}|{{ n }}|{% if n > 1 %}big{% else %}small{% end %}")
         self.assertEqual(r(a="<b>&\"'", n=2), "&lt;b&gt;&amp;&quot;&#x27;|<b>&\"'|2|big")
+
+    def test_text_and_values_join_into_one_string(self):
+        # each run of text and {{ }} is built with one "%s" format: a literal % or %s in the text stays as written
+        self.assertEqual(template("100% {{ a }} %s {{! b }}%d")(a="<x>", b="<y>"), "100% &lt;x&gt; %s <y>%d")
+        self.assertEqual(template("50% off %s")(), "50% off %s")
+        r = template("{{ (a,\n b)[1] }}{% for i in range(3) %}{{ i }},{% end %}{{ 'q\"' + \"'\" }}")
+        self.assertEqual(r(a=1, b=2), "20,1,2,q&quot;&#x27;")
+        for v in ("a&b<c>d\"e'f", "", "&amp;", 5, 5.5, None, True):
+            self.assertEqual(template("{{ v }}")(v=v), html.escape(str(v)))
 
     def test_inheritance_blocks_and_include(self):
         self.assertEqual(self.t.render("base.html"), "<title>Site</title><main><p>in</p></main>")

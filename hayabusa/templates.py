@@ -18,7 +18,6 @@ escaped on output, so user *data* is safe to pass in.
 """
 import os
 import re
-from html import escape
 
 __all__ = ["template", "Templates", "TemplateError"]
 
@@ -33,30 +32,46 @@ class TemplateError(Exception):
 
 
 def _e(v):
-    return str(v) if type(v) is int else escape(str(v))
+    if type(v) is int:
+        return str(v)
+    # html.escape(str(v)) written out: one call less on the hottest path of a render
+    return (str(v).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            .replace('"', "&quot;").replace("'", "&#x27;"))
 
 
 def template(src, name="template"):
     """compile template source -> render(**values) -> str"""
-    lines, ind = ["_o = []", "_a = _o.append"], 0
+    lines, ind, run = ["_o = []", "_a = _o.append"], 0, []  # run: adjacent output tokens as (is expr, text)
+
+    def flush():
+        # one append per run: 'text%stext' % (expr,) compiles to a single string build (Python 3.11+)
+        args = ", ".join(t for x, t in run if x)
+        if args:
+            fmt = "".join("%s" if x else t.replace("%", "%%") for x, t in run)
+            lines.append("%s_a(%r %% (%s,))" % (" " * ind, fmt, args))
+        elif run:
+            lines.append("%s_a(%r)" % (" " * ind, "".join(t for _, t in run)))
+        run.clear()
+
     for tok in _split(src):
-        pad = " " * ind
         if tok.startswith("{{"):
             x = tok[2:-2].strip()
-            lines.append(pad + ("_a(str(%s))" % x[1:] if x[:1] == "!" else "_a(_e(%s))" % x))
+            run.append((True, "str(%s)" % x[1:] if x[:1] == "!" else "_e(%s)" % x))
         elif tok.startswith("{%"):
+            flush()
             s = tok[2:-2].strip()
             if s.startswith("end"):
                 ind -= 1
             elif s == "else" or s.startswith("elif "):
                 lines.append(" " * (ind - 1) + s + ":")
             else:
-                lines.append(pad + s + ":")
+                lines.append(" " * ind + s + ":")
                 ind += 1
             if ind < 0 or (ind == 0 and not s.startswith("end")):
                 raise TemplateError("%s: {%% %s %%} has no open block" % (name, s))
         elif tok:
-            lines.append(pad + "_a(%r)" % tok)
+            run.append((False, tok))
+    flush()
     if ind:
         raise TemplateError("%s: %d block(s) not closed with {%% end %%}" % (name, ind))
     try:
