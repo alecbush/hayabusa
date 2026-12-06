@@ -1,4 +1,4 @@
-"""hayabusa.server: the HTTP/1.1 + WebSocket server and the Hono-style application class.
+"""hayabusa.server: the HTTP/1.1 + WebSocket server and the application class.
 
     from hayabusa import Hayabusa, HTTPException, threaded
 
@@ -521,7 +521,7 @@ class Hayabusa:
         serve_file._threaded = True
         return self.get(prefix + "/*", serve_file)
 
-    # -- registration (Hono style: app.get(path, handler) or @app.get(path)) --
+    # -- registration: app.get(path, handler) or @app.get(path) --
     def on(self, methods, path, handler=None):
         if isinstance(methods, str):
             methods = [methods]
@@ -843,7 +843,7 @@ class Hayabusa:
             out.append(b"HTTP/1.1 100 Continue\r\n\r\n")
             st.cont = True
 
-    # -- testing helper, like Hono's app.request() ------------------------------
+    # -- testing helper: run a request in process, no socket --------------------
     def request(self, path, method="GET", headers=None, body=b""):
         """run one request in-process -> (status int, headers dict, body bytes)"""
         if isinstance(body, str):

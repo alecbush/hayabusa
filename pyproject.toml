@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "hayabusa"
 dynamic = ["version"]
-description = "A fast, fully synchronous Python web framework: Hono-style routing, ORM, templates, WebSockets, pre-fork workers. No dependencies."
+description = "A fast, fully synchronous Python web framework: routing, ORM, templates, WebSockets, pre-fork workers. No dependencies."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"

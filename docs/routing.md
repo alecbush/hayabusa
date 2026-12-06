@@ -1,6 +1,6 @@
 # Routing
 
-The routing API follows [Hono](https://hono.dev). A handler takes one argument, the context `c`, and returns a response.
+A handler takes one argument, the context `c`, and returns a response.
 
 ## Routes
 

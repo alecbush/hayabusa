@@ -1,6 +1,6 @@
 # ORM
 
-`hayabusa.orm` maps classes to tables with an API close to Django's. It works with PostgreSQL, SQLite, MySQL/MariaDB, SQL Server and Oracle.
+`hayabusa.orm` maps classes to tables. It works with PostgreSQL, SQLite, MySQL/MariaDB, SQL Server and Oracle.
 
 ```python
 from hayabusa import orm

@@ -1,4 +1,4 @@
-"""Hayabusa: a fast, fully synchronous Python web framework with a Hono-style API.
+"""Hayabusa: a fast, fully synchronous Python web framework.
 
     from hayabusa import Hayabusa
 

@@ -5,7 +5,7 @@
 1. rendered to HTML on the server for every first request, and
 2. run again in the browser (through [Pyodide](https://pyodide.org), Python compiled to WebAssembly), where they take over the page: clicks update state, and links switch pages without a full reload.
 
-It plays the role Next.js plays for React. It is optional: ordinary sites use [templates](templates.md).
+It is optional: ordinary sites use [templates](templates.md).
 
 ## Two files
 
@@ -84,7 +84,7 @@ Strings are escaped when rendered, on the server and in the browser.
 
 ## State
 
-Hooks work as in React and must be called in the same order on every render.
+Hooks must be called in the same order on every render.
 
 | Hook | Purpose |
 |---|---|

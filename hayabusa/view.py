@@ -1,4 +1,4 @@
-"""hayabusa.view: Next.js-style SSR + SPA components in pure Python.
+"""hayabusa.view: components rendered on the server that then run as a single-page app, in pure Python.
 
 One file, standard library only (json, re, sys), no threads, sockets or C extensions, so the same
 module runs on the server (CPython) and in the browser (Pyodide / WebAssembly).
@@ -19,7 +19,7 @@ Server:   view.mount(app, ui, "my_ui_module")   + ui.loader("/users/:id")(fn)
 Browser: the page boots Pyodide, hydrates the server HTML, and from then on <Link> navigation is
 client-side (SPA): it fetches only the loader JSON (prefetched on hover) and patches the DOM.
 
-Reactivity: Signal / computed / effect (fine-grained) and React-style hooks (use_state, use_effect,
+Reactivity: Signal / computed / effect (fine-grained) and hooks (use_state, use_effect,
 use_memo, use_ref, use_signal). A component re-renders when state or a signal it read changes, or
 when its parent passes different props (shallow compare: unchanged props skip the subtree).
 Keyed children (key=...) keep identity across reorders.
@@ -885,7 +885,7 @@ class App:
 
     def page(self, path, title=None, revalidate=None, prerender=None):
         """@ui.page("/x/:id", title="X" or lambda data: ..., revalidate=seconds) def X(data, params)
-        prerender: None = automatic static optimization (like Next.js): a page with no loader and no
+        prerender: None = automatic static optimization: a page with no loader and no
         path params is rendered once per worker and served from memory. False = render every request."""
         def deco(fn):
             self.routes.append(Route(path, fn, title, revalidate, prerender))
