@@ -253,7 +253,7 @@ class AppTests(unittest.TestCase):
 
 
 SERVER = '''
-import os, sys, time
+import os, random, sys, time
 from hayabusa import Hayabusa, threaded
 app = Hayabusa()
 app.get("/ping", lambda c: c.text("pong"))
@@ -282,6 +282,29 @@ def tstream(c):
 app.get("/big", lambda c: c.body(b"x" * (8 << 20)))
 app.post("/iecho", lambda c: c.body(c.req.body))
 app.get("/istream", lambda c: c.stream(iter(("a", "b"))))
+
+# isolation: each echoes the caller's token from query, header and body, and sets it as a header
+def iso(c):
+    c.header("X-Tok", c.req.header("X-Tok"))
+    return c.text("%s|%s|%s" % (c.req.query("tok"), c.req.header("X-Tok"), c.req.text()))
+app.post("/iso", iso)
+
+@app.post("/tiso")
+@threaded
+def tiso(c):
+    time.sleep(random.random() / 100)  # shuffle completion order across pool threads
+    return iso(c)
+
+@app.post("/siso")
+@threaded
+def siso(c):
+    c.header("X-Tok", c.req.header("X-Tok"))
+    tok = "%s|%s|%s" % (c.req.query("tok"), c.req.header("X-Tok"), c.req.text())
+    def gen():
+        for i in range(0, len(tok), 4):
+            time.sleep(random.random() / 200)
+            yield tok[i:i + 4]
+    return c.stream(gen())
 
 @app.get("/malformed")
 def malformed(c):
@@ -370,6 +393,34 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(len(bodies), 5, got)
         self.assertEqual((bodies[0], bodies[1], bodies[2], bodies[4]), (b"slow", b"pong", b"abc", b"pong"))
         self.assertIn(b"1\r\na\r\n1\r\nb\r\n1\r\nc\r\n0\r\n\r\n", got)
+
+    def test_concurrent_clients_never_see_each_others_data(self):
+        # 50 clients x 20 keep-alive requests, mixed inline / @threaded / threaded-stream routes
+        # across both workers; every response must carry only its own client's token
+        bad, errors = [], []
+
+        def client(n):
+            c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+            try:
+                for i in range(20):
+                    tok = "c%d-r%d-%s" % (n, i, os.urandom(4).hex())
+                    route = ("/iso", "/tiso", "/siso")[(n + i) % 3]
+                    c.request("POST", "%s?tok=%s" % (route, tok), body=tok, headers={"X-Tok": tok})
+                    r = c.getresponse()
+                    got = (r.status, r.getheader("X-Tok"), r.read().decode())
+                    if got != (200, tok, "%s|%s|%s" % (tok, tok, tok)):
+                        bad.append((route, tok, got))
+            except Exception as e:
+                errors.append(repr(e))
+            finally:
+                c.close()
+        ts = [threading.Thread(target=client, args=(n,)) for n in range(50)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(bad, [])
 
     def test_inline_big_response_post_and_stream_on_one_connection(self):
         # inline routes: with hayabusa_core installed these requests take the Rust fast path
