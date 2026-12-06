@@ -50,7 +50,7 @@ __all__ = ["connect", "Database", "Model", "Int", "BigInt", "Float", "Decimal", 
            "Min", "Max",
            "migrate", "drop_tables", "diff", "Migration", "apply_migrations", "RenameColumn", "DropColumn",
            "AlterColumn", "RenameTable", "DropTable", "AddIndex", "CreateTables", "RunSQL", "RebuildTable",
-           "upgrade", "downgrade", "DropIndex", "RunPython", "Seed", "table", "make_migration",
+           "upgrade", "downgrade", "DropIndex", "RunPython", "table", "make_migration",
            "TableExists", "ColumnExists", "SQLCheck", "Not", "PreconditionFailed",
            "ValidationError", "DoesNotExist", "MultipleObjectsReturned",
            "IntegrityError", "DatabaseError"]
@@ -2187,7 +2187,7 @@ class Operation:
             db.execute(stmt)
 
     def state(self, state):
-        """apply this operation to a schema state {table: {"cols", "unique", "seed"}} (see make_migration)"""
+        """apply this operation to a schema state {table: {"cols", "unique"}} (see make_migration)"""
 
     def __repr__(self):
         return "%s(%s)" % (type(self).__name__, ", ".join("%s=%r" % kv for kv in vars(self).items()))
@@ -2356,8 +2356,9 @@ class RunSQL(Operation):
 
 
 class RunPython(Operation):
-    """RunPython(fn) calls fn(db) inside the migration: for changes to data that SQL alone does not express.
-    Query through the database you are given: Book.objects.using(db), db.execute(...)."""
+    """RunPython(fn) calls fn(db) inside the migration, for changes to data written with the ORM. Query through
+    the database you are given, Status.objects.using(db), and use the models as they are when the migration
+    runs: a model that later loses a column the code reads breaks the old migration."""
 
     def __init__(self, fn):
         self.fn = fn
@@ -2406,42 +2407,7 @@ class RebuildTable(Operation):
         return out
 
     def state(self, state):
-        state[self.model._meta.table] = dict(_snapshot(self.model), seed=_entry(state, self.model._meta.table)["seed"])
-
-
-class Seed(Operation):
-    """the constant rows of a table: Seed(Status, [{"code": "open", "name": "Open"}, ...]). Every row names its
-    primary key. A row that is missing is inserted; one that exists gets the given values. Running it twice
-    changes nothing. delete lists primary keys of rows to delete (Seed(Status, delete=["legacy"])): the
-    database's foreign keys apply, so move references to them first."""
-
-    def __init__(self, model, rows=(), delete=()):
-        self.model, self.rows, self.delete = model, _seed_rows(model, rows), list(delete)
-
-    def sql(self, db):
-        t = self.model._meta.table
-        return ["-- seed %s: %r" % (t, list(self.rows))] * bool(self.rows) + \
-            ["-- delete from %s: %r" % (t, self.delete)] * bool(self.delete)
-
-    def run(self, db):
-        meta = self.model._meta
-        attr = {f.column: f.attr for f in meta.fields}
-        qs = QuerySet(self.model, db)
-        for key, row in self.rows.items():
-            values = {attr[c]: v for c, v in row.items() if c != meta.pk.column}
-            one = qs.filter(**{meta.pk.attr: key})
-            if not one.exists():
-                qs.create(**{meta.pk.attr: key}, **values)
-            elif values:
-                one.update(**values)
-        for key in self.delete:
-            qs.filter(**{meta.pk.attr: key}).delete()
-
-    def state(self, state):
-        seed = _entry(state, self.model._meta.table)["seed"]
-        seed.update(self.rows)
-        for key in self.delete:
-            seed.pop(key, None)
+        state[self.model._meta.table] = _snapshot(self.model)
 
 
 class Precondition:
@@ -2638,7 +2604,7 @@ def table(name, columns, unique=()):
 
 
 def _entry(state, table):
-    return state.setdefault(table, {"cols": {}, "unique": (), "seed": {}})
+    return state.setdefault(table, {"cols": {}, "unique": ()})
 
 
 def _set_index(state, table, column, on):
@@ -2650,34 +2616,15 @@ def _set_index(state, table, column, on):
 
 def _snapshot(model):
     meta = model._meta
-    return {"cols": {f.column: f for f in meta.fields}, "seed": {},
+    return {"cols": {f.column: f for f in meta.fields},
             "unique": tuple(tuple(meta.by_name[n].column for n in g) for g in meta.unique_together)}
 
 
-def _seed_rows(model, rows):
-    """seed rows keyed by field name -> {primary key: {column: value}}"""
-    meta, out = model._meta, {}
-    for r in rows:
-        r = {meta.by_name[k].column: v for k, v in r.items()}
-        if meta.pk.column not in r:
-            raise ValueError("%s: every seed row needs its primary key %r" % (meta.table, meta.pk.name))
-        out[r[meta.pk.column]] = r
-    return out
-
-
 def _state(models):
-    """the schema and seed rows (__seed__) that models describe, in the form the files are replayed into"""
+    """the schema that models describe, in the form the files are replayed into"""
     state = {}
     CreateTables(*models).state(state)
-    for m in models:
-        state[m._meta.table]["seed"] = _seed_rows(m, m.__dict__.get("__seed__", ()))
     return state
-
-
-def _refs(state, table):
-    """the foreign keys that point at a table -> [(table, column)]"""
-    return [(name, col) for name, t in state.items() for col, f in t["cols"].items()
-            if isinstance(f, ForeignKey) and f.target._meta.table == table]
 
 
 def _indexed(f):
@@ -2699,8 +2646,8 @@ def _field_src(f, full=True):
         a += [str(f.max_digits), str(f.places)]
     elif isinstance(f, Text) and f.max_length:
         a.append("max_length=%d" % f.max_length)
-    elif isinstance(f, DateTime):  # (auto_now is kept for Seed, which saves rows through the frozen table)
-        a += ["tz=False"] * (not f.tz) + [k + "=True" for k in ("auto_now", "auto_now_add") if full and getattr(f, k)]
+    elif isinstance(f, DateTime) and not f.tz:
+        a.append("tz=False")
     a += [k + "=True" for k in ("null", "unique", "index")[:3 if full else 2] if getattr(f, k)]
     if f.primary_key and not isinstance(f, AutoField):
         a.append("primary_key=True")
@@ -2718,16 +2665,16 @@ def _table_src(name, t):
 
 def _ops(a, b, defs, suffix="", strict=True):
     """the operations, as lines of source, that take schema state a to state b. Order: new tables and columns,
-    dropped columns, indexes, type changes, seed rows, deleted seed rows, dropped tables. The tables they
+    dropped columns, indexes, type changes, dropped tables. The tables they
     use are added to defs as {variable: source}."""
     def var(name):
         v = "t_" + re.sub(r"\W", "_", name) + suffix
         defs[v] = _table_src(name, b[name])
         return v
 
-    schema, seeds, deleted = [], [], []
+    schema = []
     for name, t in b.items():  # (b lists foreign key targets first)
-        was = a.get(name) or {"cols": {}, "seed": {}}
+        was = a.get(name) or {"cols": {}}
         cols, had = t["cols"], was["cols"] or t["cols"]
         new = [c for c in cols if c not in had]
         for c in new if strict else ():
@@ -2746,28 +2693,13 @@ def _ops(a, b, defs, suffix="", strict=True):
             if _field_src(f, False) != _field_src(old, False):
                 note = "  # unique changed: only SQLite applies that here" if f.unique != old.unique else ""
                 schema.append("orm.AlterColumn(%s, %r),%s" % (var(name), c, note))
-        rows = [r for k, r in t["seed"].items() if was["seed"].get(k) != r]
-        if rows:
-            seeds.append("orm.Seed(%s, [\n%s    ])," % (var(name), "".join("        %r,\n" % r for r in rows)))
-        gone = [k for k in was["seed"] if k not in t["seed"]]
-        if gone:
-            deleted.append(["# %s.%s may still point at them: move it first, e.g. orm.RunSQL(\"UPDATE %s SET %s = ... "
-                            "WHERE %s = %s\")," % (rt, rc, rt, rc, rc, _literal(gone[0])) for rt, rc in _refs(b, name)]
-                           + ["orm.Seed(%s, delete=%r)," % (var(name), gone)])
-    return schema + seeds + [x for d in deleted[::-1] for x in d] + \
-        ["orm.DropTable(%r)," % n for n in reversed(list(a)) if n not in b]
+    return schema + ["orm.DropTable(%r)," % n for n in reversed(list(a)) if n not in b]
 
 
 def _write(path, name, defs, up, down, dry_run=False):
     body = "".join("%s = %s\n\n" % kv for kv in defs.items()) + "up = [\n%s]\n\n" % "".join("    %s\n" % x for x in up)
-    body += "down = None  # one-way. Set down = [] to let a downgrade pass over this file.\n" if down is None else \
-        "down = [\n%s]\n" % "".join("    %s\n" % x for x in down)
-    head = '"""%s"""\n' % name.replace('"', "'")
-    for token, line in (("datetime.", "import datetime"), ("Decimal('", "from decimal import Decimal"),
-                        ("UUID('", "from uuid import UUID")):  # what repr() of a seed value needs
-        if token in body:
-            head += line + "\n"
-    text = head + "from hayabusa import orm\n\n" + body
+    body += "down = [\n%s]\n" % "".join("    %s\n" % x for x in down)
+    text = '"""%s"""\nfrom hayabusa import orm\n\n' % name.replace('"', "'") + body
     if dry_run:
         return text
     os.makedirs(path, exist_ok=True)

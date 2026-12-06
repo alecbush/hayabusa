@@ -525,35 +525,31 @@ class ScaffoldTests(unittest.TestCase):
         self.assertIn("CREATE TABLE", run("migrate", "--sql"))
         self.assertIn("applied 0001_initial", run("migrate"))
         self.assertIn("up to date", run("migrate", "check"))
-        with open(os.path.join(root, "models.py"), "w") as f:   # a seeded table, and notes that point at it
+        with open(os.path.join(root, "models.py"), "w") as f:   # a lookup table, and notes that point at it
             f.write("from hayabusa import orm\n\n\n"
-                    "class Kind(orm.Model):\n    name = orm.Text(max_length=20)\n"
-                    "    __seed__ = [{'id': 1, 'name': 'memo'}, {'id': 2, 'name': 'todo'}]\n\n\n"
+                    "class Kind(orm.Model):\n    name = orm.Text(max_length=20)\n\n\n"
                     "class Note(orm.Model):\n    text = orm.Text(max_length=500)\n"
                     "    created = orm.DateTime(auto_now_add=True)\n    kind = orm.ForeignKey(Kind, null=True)\n\n\n"
                     "MODELS = [Kind, Note]\n")
         self.assertIn("0002_kinds.py", run("makemigrations", "kinds"))
-        self.assertIn("applied 0002_kinds", run("migrate"))
-        code = ("import models; from hayabusa import orm; orm.connect('sqlite:///app.db')\n"
-                "models.Note.objects.create(text='n', kind_id=2)\n")
-        subprocess.run([sys.executable, "-c", code], cwd=root, check=True)
-        with open(os.path.join(root, "models.py")) as f:              # retire kind 2: notes move to kind 1
-            src = f.read()
-        with open(os.path.join(root, "models.py"), "w") as f:
-            f.write(src.replace(", {'id': 2, 'name': 'todo'}", ""))
-        self.assertIn("0003_retire_todo.py", run("makemigrations", "retire_todo"))
-        path = os.path.join(root, "migrations", "0003_retire_todo.py")
-        with open(path) as f:
-            text = f.read()
-        self.assertIn("# notes.kind_id may still point at them", text)
-        with open(path, "w") as f:
-            f.write(text.replace("up = [\n", "pre = [orm.SQLCheck('SELECT COUNT(*) FROM kinds WHERE id = 1', 1)]\n\n"
-                                 "up = [\n    orm.RunSQL('UPDATE notes SET kind_id = 1 WHERE kind_id = 2'),\n"))
-        self.assertIn("applied 0003", run("migrate"))
-        self.assertIn("reverted 0003", run("migrate", "down"))        # todo comes back; the note stays on kind 1
-        self.assertIn("applied 0003", run("migrate"))
-        self.assertIn("0004_fix.py", run("makemigrations", "--empty", "fix"))
-        self.assertIn("applied 0004_fix", run("migrate"))
+
+        def fill(name, up, pre=""):  # an empty migration, filled in by hand
+            self.assertIn(name + ".py", run("makemigrations", "--empty", name[5:]))
+            path = os.path.join(root, "migrations", name + ".py")
+            with open(path) as f:
+                text = f.read()
+            with open(path, "w") as f:
+                f.write(text.replace("up = [\n]", pre + "up = [\n%s]" % "".join("    orm.RunSQL(%r),\n" % x for x in up)))
+
+        fill("0003_kind_rows", ["INSERT INTO kinds (id, name) VALUES (1, 'memo'), (2, 'todo')",
+                                "INSERT INTO notes (text, created, kind_id) VALUES ('n', '2026-01-01', 2)"])
+        self.assertIn("applied 0003_kind_rows", run("migrate"))
+        fill("0004_retire_todo", ["UPDATE notes SET kind_id = 1 WHERE kind_id = 2", "DELETE FROM kinds WHERE id = 2"],
+             pre="pre = [orm.SQLCheck('SELECT COUNT(*) FROM kinds WHERE id = 1', 1)]\n\n")
+        self.assertIn("UPDATE notes SET kind_id = 1", run("migrate", "--sql"))
+        self.assertIn("applied 0004_retire_todo", run("migrate"))
+        self.assertIn("no changes", run("makemigrations"))
+        self.assertIn("up to date", run("migrate", "check"))
         code = ("import models; from hayabusa import orm; orm.connect('sqlite:///app.db')\n"
                 "assert list(models.Kind.objects.values_list('name', flat=True)) == ['memo']\n"
                 "assert models.Note.objects.get(text='n').kind_id == 1\n")

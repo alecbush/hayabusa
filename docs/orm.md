@@ -245,7 +245,7 @@ down = [
 
 `orm.table()` freezes a table definition into the file, so the file keeps its meaning after the model changes again. Read every generated file before you apply it, and edit `up` and `down` freely until it has run somewhere. After that, add a new file instead.
 
-What the generator detects: new and dropped tables, new and dropped columns, changed type, length and nullability, `index=True` added or removed, and changed seed rows. What it cannot know:
+What the generator detects: new and dropped tables, new and dropped columns, changed type, length and nullability, and `index=True` added or removed. What it cannot know:
 
 - A rename looks like a drop and an add, which loses the data. Replace the pair with `orm.RenameColumn('books', 'name', 'title')` in `up` and the reverse in `down`.
 - A changed `unique` is applied only on SQLite, and a changed `__unique_together__` is not detected. Add or drop those with `AddIndex(..., unique=True)`, `DropIndex` or `RunSQL`.
@@ -256,55 +256,55 @@ Reverting a dropped column or table brings back the structure, not the data.
 
 From Python, the same functions are `orm.make_migration(MODELS, name)`, `orm.upgrade("migrations")` and `orm.downgrade("migrations")`. Once a project has migration files, call `orm.upgrade("migrations")` where it called `orm.migrate(MODELS)`, or run `hayabusa migrate` as a release step.
 
-### Seed data
+### Data migrations
 
-A table whose rows are constants (statuses, kinds, roles) lists them on the model. Every row names its primary key:
-
-```python
-class Status(orm.Model):
-    code = orm.Text(max_length=20, primary_key=True)
-    name = orm.Text(max_length=50)
-    __seed__ = [
-        {"code": "open", "name": "Open"},
-        {"code": "closed", "name": "Closed"},
-    ]
-```
-
-`makemigrations` turns added and changed rows into `orm.Seed(table, rows)`, which inserts a missing row and updates an existing one, so it is safe to run twice. A row removed from `__seed__` becomes `orm.Seed(table, delete=[key])`. Give seeded tables a primary key you assign (a code, or `orm.Int(primary_key=True)`): PostgreSQL and SQL Server do not accept or track explicit values in an auto-increment column the way SQLite and MySQL do.
-
-### Retiring a record
-
-A record that other rows point at is retired with an ordinary data migration: move the references, then delete the record.
-
-For a seeded row, remove it from `__seed__` and run `hayabusa makemigrations retire_legacy`. The file deletes the row and names the foreign keys that may still point at it:
+Changes to data go in a file of their own, as SQL or as Python. `hayabusa makemigrations --empty statuses` writes an empty one to fill in:
 
 ```python
+"""statuses"""
+from hayabusa import orm
+
 up = [
-    # tickets.status_id may still point at them: move it first, e.g. orm.RunSQL("UPDATE tickets SET status_id = ... WHERE status_id = 'legacy'"),
-    orm.Seed(t_statuses, delete=['legacy']),
+    orm.RunSQL("INSERT INTO statuses (code, name) VALUES ('open', 'Open'), ('closed', 'Closed'), ('legacy', 'Legacy')"),
 ]
 
 down = [
-    orm.Seed(t_statuses_old, [
-        {'code': 'legacy', 'name': 'Legacy'},
-    ]),
+    orm.RunSQL("DELETE FROM statuses WHERE code IN ('open', 'closed', 'legacy')"),
 ]
 ```
 
-Write the `UPDATE` above the delete:
+Retiring a record that other rows point at is the same: move the references, then delete it.
 
 ```python
 up = [
     orm.RunSQL("UPDATE tickets SET status_id = 'closed' WHERE status_id = 'legacy'"),
-    orm.Seed(t_statuses, delete=['legacy']),
+    orm.RunSQL("DELETE FROM statuses WHERE code = 'legacy'"),
 ]
+
+down = None  # one-way: nothing records which tickets moved
 ```
 
-`down` puts the row back, but the tickets stay on `closed`: nothing records which ones moved. For a record that is not seeded, start from `hayabusa makemigrations --empty retire_legacy` and write both statements with `orm.RunSQL`.
+If a reference is not moved, the database's foreign keys decide: `RESTRICT` and `NO ACTION` refuse the delete and the migration rolls back. With `CASCADE`, PostgreSQL, MySQL, SQL Server and Oracle delete the referencing rows. SQLite refuses, because migrations there check foreign keys at the end.
 
-If you skip the `UPDATE`, the database's foreign keys decide: `RESTRICT` and `NO ACTION` refuse the delete and the migration rolls back. With `CASCADE`, PostgreSQL, MySQL, SQL Server and Oracle delete the referencing rows. SQLite refuses, because migrations there run with foreign keys checked at the end.
+The same in Python, with the ORM. `orm.RunPython(fn)` calls `fn(db)` inside the migration's transaction:
 
-For other one-off changes to data, `orm.RunPython(fn)` calls `fn(db)` inside the migration, and `orm.RunSQL(sql)` runs a statement.
+```python
+from hayabusa import orm
+from models import Status, Ticket
+
+
+def retire_legacy(db):
+    Ticket.objects.using(db).filter(status_id="legacy").update(status_id="closed")
+    Status.objects.using(db).filter(code="legacy").delete()
+
+
+up = [orm.RunPython(retire_legacy)]
+down = None
+```
+
+Query through the `db` you are given. The models are imported as they are when the migration runs, so a migration that uses a column a later model drops stops working. Use `RunSQL` for a migration that has to keep running on new databases for years.
+
+Write values as SQL literals, and give a per-database statement where the SQL differs: `orm.RunSQL({"postgresql": "...", "*": "..."})`. A row with an explicit value in an auto-increment column works on SQLite and MySQL; PostgreSQL does not advance its sequence past it, and SQL Server refuses it. Give lookup tables a primary key you assign (a code, or `orm.Int(primary_key=True)`).
 
 ### Preconditions
 
@@ -372,9 +372,8 @@ Applied names are recorded in the `orm_migrations` table, so each migration runs
 | `AddIndex(Model, *fields, unique=False)` | add an index |
 | `DropIndex(Model, *columns, unique=False)` | drop an index made by `AddIndex` or `index=True` |
 | `RenameTable(old, new)` | rename a table |
-| `Seed(Model, rows, delete=[])` | insert or update constant rows by primary key; delete rows by primary key |
 | `RunSQL(sql)` | your own statement; pass a dict keyed by database name for per-database SQL |
-| `RunPython(fn)` | call `fn(db)` |
+| `RunPython(fn)` | call `fn(db)`, for changes to data written with the ORM |
 | `RebuildTable(Model)` | recreate the table from the model and copy the data |
 | `DropColumn(Model, column)` | **destroys the column's data** |
 | `DropTable(Model)` | **destroys the table and its data** |

@@ -97,12 +97,11 @@ class ParentV4(orm.Model):
 MIG_TABLES = ["mig_kids", "mig_children", "mig_parents", "orm_migrations"]
 
 
-# two versions of a seeded table and a table that references it, for the migration file tests
+# two versions of a lookup table and a table that references it, for the migration file tests
 class StatusV1(orm.Model):
     __table__ = "mf_statuses"
     code = orm.Text(max_length=10, primary_key=True)
     name = orm.Text(max_length=20)
-    __seed__ = [{"code": "open", "name": "Open"}, {"code": "old", "name": "Old"}]
 
 
 class TicketV1(orm.Model):
@@ -116,7 +115,6 @@ class StatusV2(orm.Model):
     __table__ = "mf_statuses"
     code = orm.Text(max_length=10, primary_key=True)
     name = orm.Text(max_length=20)
-    __seed__ = [{"code": "open", "name": "Opened"}, {"code": "done", "name": "Done"}]
 
 
 class TicketV2(orm.Model):
@@ -491,57 +489,57 @@ class Suite:
         clear()
         d = os.path.join(tempfile.mkdtemp(), "migrations")
         v1, v2 = [StatusV1, TicketV1], [StatusV2, TicketV2]
-        first = orm.make_migration(v1, path=d)
-        self.assertEqual(os.path.basename(first), "0001_initial.py")
+        same = {"missing_tables": [], "missing_columns": {}, "extra_columns": {}}
+
+        def write(name, up):  # a data migration: an empty file, filled in by hand
+            path = orm.make_migration(v1, name, d, empty=True)
+            with open(path) as f:
+                text = f.read()
+            with open(path, "w") as f:
+                f.write(text.replace("up = [\n]", "up = [\n%s]" % "".join("    orm.RunSQL(%r),\n" % x for x in up)))
+            return os.path.basename(path)
+
+        self.assertEqual(os.path.basename(orm.make_migration(v1, path=d)), "0001_initial.py")
         self.assertIsNone(orm.make_migration(v1, path=d))                 # the models and the files agree
-        self.assertEqual(orm.upgrade(d, db), ["0001_initial"])
-        self.assertEqual(names(), {"old": "Old", "open": "Open"})         # seeded
+        self.assertEqual(write("statuses", ["INSERT INTO mf_statuses (code, name) VALUES ('open', 'Open'), ('old', 'Old')"]),
+                         "0002_statuses.py")
+        self.assertIsNone(orm.make_migration(v1, path=d))                 # data files leave the schema alone
+        self.assertEqual(orm.upgrade(d, db, to="0001"), ["0001_initial"])
+        self.assertEqual(orm.upgrade(d, db), ["0002_statuses"])
+        self.assertEqual(names(), {"old": "Old", "open": "Open"})
         t = TicketV1.objects.create(title="t1", legacy=7, status_id="old")
-        # v2 drops the seed row "old", which a ticket still uses: as generated, the migration fails and changes nothing
-        text = orm.make_migration(v2, "Add note", d, dry_run=True)
-        self.assertIn("    # mf_tickets.status_id may still point at them: move it first", text)
-        self.assertIn("    orm.Seed(t_mf_statuses, delete=['old']),", text)
-        path = os.path.join(d, "0002_add_note.py")
-        with open(path, "w") as f:
-            f.write(text)
+        # retire "old": without moving the tickets first, the foreign key refuses the delete and nothing changes
+        write("retire_old", ["DELETE FROM mf_statuses WHERE code = 'old'"])
         with self.assertRaises(orm.IntegrityError):
             orm.upgrade(d, db)
-        self.assertEqual(orm.diff(v1, db), {"missing_tables": [], "missing_columns": {}, "extra_columns": {}})  # rolled back
-        # so the file moves the tickets first: an UPDATE before the delete
-        with open(path, "w") as f:
-            f.write(text.replace("    orm.Seed(t_mf_statuses, delete=['old']),",
-                                 "    orm.RunSQL(\"UPDATE mf_tickets SET status_id = 'open' WHERE status_id = 'old'\"),\n"
-                                 "    orm.Seed(t_mf_statuses, delete=['old']),"))
+        self.assertEqual(names(), {"old": "Old", "open": "Open"})
+        os.remove(os.path.join(d, "0003_retire_old.py"))
+        write("retire_old", ["UPDATE mf_tickets SET status_id = 'open' WHERE status_id = 'old'",
+                             "DELETE FROM mf_statuses WHERE code = 'old'"])
+        self.assertEqual(orm.upgrade(d, db), ["0003_retire_old"])
+        self.assertEqual(TicketV1.objects.get(id=t.id).status_id, "open")
+        self.assertEqual(names(), {"open": "Open"})
+        # a schema change, up and down
+        self.assertEqual(os.path.basename(orm.make_migration(v2, "Add note", d)), "0004_add_note.py")
         self.assertIsNone(orm.make_migration(v2, path=d))
-        self.assertEqual(orm.upgrade(d, db), ["0002_add_note"])
-        self.assertEqual(TicketV2.objects.get(id=t.id).status_id, "open")
-        self.assertEqual(names(), {"done": "Done", "open": "Opened"})
-        self.assertEqual(orm.diff(v2, db), {"missing_tables": [], "missing_columns": {}, "extra_columns": {}})
+        self.assertEqual(orm.upgrade(d, db), ["0004_add_note"])
+        self.assertEqual(orm.diff(v2, db), same)
         TicketV2.objects.filter(id=t.id).update(note="n" * 50, title="x" * 100)   # new column, widened column
         TicketV2.objects.create(title=None, status_id="open").delete()             # now nullable
-        TicketV2.objects.create(title="t2", status_id="done")
-        # down: "done" is in use, so the downgrade fails and changes nothing
-        with self.assertRaises(orm.IntegrityError):
-            orm.downgrade(d, db)
-        self.assertEqual(names(), {"done": "Done", "open": "Opened"})
-        TicketV2.objects.filter(status_id="done").delete()
         TicketV2.objects.filter(id=t.id).update(title="t1")
-        self.assertEqual(orm.downgrade(d, db), ["0002_add_note"])
-        self.assertEqual(names(), {"old": "Old", "open": "Open"})         # "old" is back; the ticket stays on "open"
-        self.assertEqual(orm.diff(v1, db), {"missing_tables": [], "missing_columns": {}, "extra_columns": {}})
+        self.assertEqual(orm.downgrade(d, db), ["0004_add_note"])
+        self.assertEqual(orm.diff(v1, db), same)
+        self.assertEqual(TicketV1.objects.get(id=t.id).title, "t1")
         with self.assertRaises(orm.ValidationError):
             TicketV1.objects.create(title=None, status_id="open")
-        self.assertEqual(orm.downgrade(d, db, to="base"), ["0001_initial"])
-        self.assertEqual(orm.upgrade(d, db), ["0001_initial", "0002_add_note"])
-        # an empty file, for changes written by hand
-        self.assertEqual(os.path.basename(orm.make_migration(v2, "data", d, empty=True)), "0003_data.py")
-        self.assertEqual(orm.upgrade(d, db), ["0003_data"])
-        self.assertIsNone(orm.make_migration(v2, path=d))
+        self.assertEqual(orm.downgrade(d, db, to="base"), ["0003_retire_old", "0002_statuses", "0001_initial"])
+        self.assertEqual(orm.upgrade(d, db), ["0001_initial", "0002_statuses", "0003_retire_old", "0004_add_note"])
+        self.assertEqual(names(), {"open": "Open"})
         with self.assertRaises(ValueError):                               # NOT NULL without a default
             orm.make_migration([StatusV2, TicketV3], path=d)
         # a list of Migration objects takes down= too
         steps = [orm.Migration("9001_py", orm.RunPython(lambda db: StatusV2.objects.using(db).create(code="x", name="X")),
-                               down=[orm.Seed(StatusV2, delete=["x"])])]
+                               down=[orm.RunSQL("DELETE FROM mf_statuses WHERE code = 'x'")])]
         self.assertEqual(orm.upgrade(steps, db), ["9001_py"])
         self.assertEqual(names()["x"], "X")
         self.assertEqual(orm.downgrade(steps, db), ["9001_py"])
