@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/logo.svg" width="128" height="128" alt="Hayabusa logo: the head of a peregrine falcon">
+  <img src="assets/logo.svg" width="128" height="128" alt="Hayabusa logo: a peregrine falcon in a dive">
 </p>
 
 <h1 align="center">Hayabusa</h1>
