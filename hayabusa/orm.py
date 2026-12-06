@@ -1,7 +1,7 @@
 """orm: a full ORM for hayabusa that targets PostgreSQL, MySQL/MariaDB, SQLite, SQL Server and Oracle.
 
     from hayabusa import orm
-    orm.connect("postgresql://user:pass@localhost/app")          # or sqlite:///app.db, mysql://..., mssql://..., oracle://...
+    db = orm.connect("postgresql://user:pass@localhost/app")     # or sqlite:///app.db, mysql://..., mssql://..., oracle://...
 
     class Author(orm.Model):
         name = orm.Text(max_length=100)
@@ -24,8 +24,7 @@
     Book.objects.filter(author=a).update(price=orm.F("price") * 2)
     orm.Q(price__gt=10) | ~orm.Q(title__startswith="G")
     Book.objects.aggregate(n=orm.Count("id"), avg=orm.Avg("price"))
-    orm.db.query("SELECT title FROM books WHERE price < :max", max=20)   # raw SQL -> [{"title": "Go"}]
-    with orm.db.transaction():
+    with db.transaction():
         ...
 
 Drivers: SQLite uses the stdlib sqlite3. PostgreSQL needs psycopg 3, MySQL/MariaDB needs PyMySQL
@@ -667,12 +666,6 @@ def _db(db=None):
     if db is None:
         raise RuntimeError("no database: call orm.connect(url) first")
     return db
-
-
-def __getattr__(name):  # orm.db: the database orm.connect() opened, looked up on each use
-    if name == "db":
-        return _db()
-    raise AttributeError("module %r has no attribute %r" % (__name__, name))
 
 
 # =====================================================================================================

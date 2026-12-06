@@ -5,7 +5,7 @@
 ```python
 from hayabusa import orm
 
-orm.connect("sqlite:///app.db")       # opens the database every model uses; orm.db is that Database
+db = orm.connect("sqlite:///app.db")
 ```
 
 | Database | URL | Extra package |
@@ -185,7 +185,7 @@ Author.objects.prefetch_related("books")       # one extra query for all authors
 ## Transactions
 
 ```python
-with orm.db.transaction():
+with db.transaction():
     order = Order.objects.create(user=user, total=total)
     Product.objects.filter(id=pid, stock__gte=1).update(stock=F("stock") - 1)
 ```
@@ -392,21 +392,21 @@ When several servers start at once, run migrations from one place (a release ste
 
 ## Raw SQL
 
-For a query the ORM should not build, write SQL with named parameters and run it on the database. `orm.db` is the database `orm.connect()` opened. Every value is sent as a bound parameter, never pasted into the SQL, so user input cannot change the statement. Pick the method by what you expect back:
+For a query the ORM should not build, write SQL with named parameters and run it on the database object that `orm.connect()` returns. Every value is sent as a bound parameter, never pasted into the SQL, so user input cannot change the statement. Pick the method by what you expect back:
 
 ```python
-from hayabusa import orm
+db = orm.connect(os.environ["DATABASE_URL"])
 
-orm.db.query("SELECT id, title FROM books WHERE author_id = :author AND price < :max", author=ann, max=20)
+db.query("SELECT id, title FROM books WHERE author_id = :author AND price < :max", author=ann, max=20)
 # [{"id": 1, "title": "Go"}, {"id": 3, "title": "Zig"}]       every row, as a dict; [] when none
 
-orm.db.query_one("SELECT id, title FROM books WHERE id = :id", id=1)
+db.query_one("SELECT id, title FROM books WHERE id = :id", id=1)
 # {"id": 1, "title": "Go"}                                     the row, or None
 
-orm.db.query_value("SELECT COUNT(*) FROM books WHERE price < :max", max=20)
+db.query_value("SELECT COUNT(*) FROM books WHERE price < :max", max=20)
 # 2                                                            the single value, or None
 
-orm.db.execute("DELETE FROM books WHERE id IN (:ids)", ids=[3, 4, 5])
+db.execute("DELETE FROM books WHERE id IN (:ids)", ids=[3, 4, 5])
 # 3                                                            the number of rows changed
 ```
 
@@ -419,4 +419,4 @@ orm.db.execute("DELETE FROM books WHERE id IN (:ids)", ids=[3, 4, 5])
 - Dict keys are the column names the database reports: give computed and clashing columns an alias (`COUNT(*) AS n`). Two columns with the same name raise `ValueError`. Oracle reports unquoted names in capitals.
 - Values come as the driver returns them, without the ORM's field conversion: SQLite returns dates as text, for instance.
 
-With more than one database, keep the object `orm.Database(url)` returns and call the same methods on it. Inside a migration, `orm.RunPython(fn)` passes the database to `fn`, and `orm.RunSQL(sql, **params)` runs `db.execute()` for you.
+Inside a migration, `orm.RunPython(fn)` passes the database to `fn`, and `orm.RunSQL(sql, **params)` runs `db.execute()` for you.
