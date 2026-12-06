@@ -27,6 +27,7 @@ PY = os.environ.get("PY", sys.executable)
 HPY = os.environ.get("HAYABUSA_PY", sys.executable)
 BIN = os.path.dirname(PY)
 PORT = 8000
+SECONDS = int(os.environ.get("BENCH_SECONDS", 4))  # length of each of the three measured runs
 GUNICORN = [PY, "-m", "gunicorn", "-w", "2", "-b", "127.0.0.1:%d" % PORT, "--log-level", "error"]
 UVICORN = [PY, "-m", "uvicorn", "--workers", "2", "--port", str(PORT), "--log-level", "error", "--no-access-log",
            "--loop", "uvloop", "--http", "httptools"]
@@ -80,7 +81,8 @@ def wrk(path, seconds):
     return (float(rps.group(1)) if rps else 0.0), ms, (bad.group(0) if bad else None)
 
 
-def measure(name, server, cmd, env):
+def measure(name, server, cmd, env, checks=CHECKS):
+    """checks: {path: bytes the body must contain, or a function(body) -> bool}; the first path is the ready probe"""
     row = {"framework": name, "server": server}
     if "Rust core" in name and subprocess.run([cmd[0], "-c", "import hayabusa_core"], capture_output=True).returncode:
         row["error"] = "hayabusa_core is not installed"
@@ -90,20 +92,21 @@ def measure(name, server, cmd, env):
     try:
         for _ in range(100):
             try:
-                fetch("/text")
+                fetch(next(iter(checks)))
                 break
             except OSError:
                 time.sleep(0.2)
         else:
             row["error"] = "did not start"
             return row
-        for path, want in CHECKS.items():
-            if want not in fetch(path):
+        for path, want in checks.items():
+            body = fetch(path)
+            if not (want(body) if callable(want) else want in body):
                 row["error"] = "wrong body for " + path
                 return row
-        for path in CHECKS:
+        for path in checks:
             wrk(path, 1)  # warm-up
-            runs = [wrk(path, 4) for _ in range(3)]
+            runs = [wrk(path, SECONDS) for _ in range(3)]
             row[path] = round(statistics.median(r[0] for r in runs))
             row[path + " p99 ms"] = statistics.median(r[1] for r in runs if r[1] is not None)
             if any(r[2] for r in runs):
@@ -115,25 +118,29 @@ def measure(name, server, cmd, env):
         time.sleep(1)
 
 
-def main():
+def main(servers=SERVERS, checks=CHECKS, out="results.json", before=None):
+    """before: called ahead of each server, e.g. to put a database back into the same state"""
     want = sys.argv[1:]
     rows = []
-    for name, server, cmd, env in SERVERS:
+    first = next(iter(checks))
+    for name, server, cmd, env in servers:
         if want and not any(w in name for w in want):
             continue
-        row = measure(name, server, cmd, env)
+        if before:
+            before()
+        row = measure(name, server, cmd, env, checks)
         rows.append(row)
-        print("%-30s %-24s %s" % (name, server, row.get("error") or "  ".join(
-            "%s %7d" % (p, row[p]) for p in CHECKS)), flush=True)
-    with open(os.path.join(HERE, "results.json"), "w") as f:
+        print("%-34s %-24s %s" % (name, server, row.get("error") or "  ".join(
+            "%s %7d" % (p, row[p]) for p in checks)), flush=True)
+    with open(os.path.join(HERE, out), "w") as f:
         json.dump({"python": sys.version.split()[0], "cpus": os.cpu_count(), "rows": rows}, f, indent=1)
-    print("\n| Framework | Server | text | json | html (template) |\n|---|---|---:|---:|---:|")
-    for r in sorted((r for r in rows if "/text" in r), key=lambda r: -r["/json"]):
-        print("| %s | %s | %s | %s | %s |%s" % (r["framework"], r["server"], *("{:,}".format(r[p]) for p in CHECKS),
-                                              " <!-- %s -->" % r["error"] if r.get("error") else ""))
+    print("\n| Framework | Server | %s |\n|---|---|%s" % (" | ".join(checks), "---:|" * len(checks)))
+    for r in sorted((r for r in rows if first in r), key=lambda r: -r[first]):
+        print("| %s | %s | %s |%s" % (r["framework"], r["server"], " | ".join("{:,}".format(r[p]) for p in checks),
+                                      " <!-- %s -->" % r["error"] if r.get("error") else ""))
     for r in rows:
-        if "/text" not in r:
-            print("| %s | %s | failed: %s | | |" % (r["framework"], r["server"], r["error"]))
+        if first not in r:
+            print("| %s | %s | failed: %s |" % (r["framework"], r["server"], r["error"]))
 
 
 if __name__ == "__main__":

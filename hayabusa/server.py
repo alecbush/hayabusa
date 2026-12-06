@@ -675,12 +675,15 @@ class Hayabusa:
 
     def _fast(self, method, target, head, body):
         """what hayabusa_core.Fast calls with one plain keep-alive HTTP/1.1 request it has read and parsed.
-        -> the response bytes for it to send; None before anything ran, so _process handles the request;
-        or (bytes, body iterator, chunked?, close?) for the loop to finish (a stream, or closing)."""
+        -> the response bytes for it to send, or (bytes, body iterator or job, chunked?, close?) for the
+        loop to finish: a stream, a response that closes the connection, or a @threaded handler to run."""
         try:
             route = self._dispatch(method, target)
             if route[0] in self._pooled:
-                return None
+                job = _Job()
+                job.app, job.route, job.method, job.target, job.ver = self, route, method, target, b"HTTP/1.1"
+                job.close, job.head, job.body, job.queued = self._stop_flag[0], head, body, time.monotonic()
+                return b"", job, False, False
             status, rbody, ctype, extra = self._run(route, method, head, body)
             if self.access_log:
                 self._logbuf.append(b"%s %s %d %d\n" % (method, target, status, len(rbody) if type(rbody) is bytes else 0))
@@ -896,10 +899,21 @@ class Hayabusa:
         ls.setblocking(False)
         sel.register(ls, selectors.EVENT_READ, None)
         R, W = selectors.EVENT_READ, selectors.EVENT_WRITE
-        # stream pulls finish on pool threads; they queue results and poke the loop through a socketpair
+        # @threaded handlers and stream pulls run on pool threads; they queue results and poke the loop
+        # through a socketpair. A plain queue and threads: concurrent.futures costs several microseconds a job.
         import collections
-        from concurrent.futures import ThreadPoolExecutor
-        pool = ThreadPoolExecutor(threads, thread_name_prefix="hayabusa")
+        import queue
+        import threading
+        work = queue.SimpleQueue()
+        pool = []  # started as needed, up to `threads`
+        busy = 0   # jobs handed to the pool and not yet collected (only the loop thread touches it)
+
+        def pool_thread():
+            while True:
+                st = work.get()
+                if st is None:
+                    return
+                pull(st)
         done = collections.deque()
         wake_r, wake_w = socket.socketpair()
         wake_r.setblocking(False)
@@ -929,6 +943,7 @@ class Hayabusa:
                 if not ws._close_sent:
                     ws._close_sent = True
                     hub.write(st, _ws_frame(8, e.code.to_bytes(2, "big") + e.reason.encode()[:123]))
+                    hub.drain()
                 ws.readyState = 3
                 st.close = True
                 if not st.pend:
@@ -941,6 +956,7 @@ class Hayabusa:
                     if not ws._close_sent:  # echo the close, then hang up
                         ws._close_sent = True
                         hub.write(st, _ws_frame(8, b"" if code == 1005 else code.to_bytes(2, "big")))
+                        hub.drain()
                     ws.readyState = 3
                     st.close = True
                     if not st.pend:
@@ -969,8 +985,9 @@ class Hayabusa:
                 sel.unregister(st.s)  # nothing to send until the chunk arrives; pipelined input waits in the kernel
             except (KeyError, ValueError):
                 pass
-            pool.submit(pull, st)
-        conns = set()
+            jobs.append(st)
+        jobs = []  # handed to the pool once per loop turn, just before the loop sleeps: waking a pool thread
+        conns = set()  # while the loop still has work makes the two fight over the interpreter lock
         process = self._process
         fast = _Fast(self._fast, self.max_header, self.max_headers, self.max_body) if _Fast is not None else None
         stopping = False
@@ -1033,9 +1050,20 @@ class Hayabusa:
             if stopping and (not conns or time.monotonic() > deadline):
                 for st in tuple(conns):
                     drop(st)
-                pool.shutdown(wait=False, cancel_futures=True)
+                for _ in pool:
+                    work.put(None)
                 self._flush_log()
                 return
+            if jobs:
+                for st in jobs:
+                    work.put(st)
+                busy += len(jobs)
+                jobs.clear()
+                while len(pool) < min(busy, threads):
+                    pool.append(threading.Thread(target=pool_thread, name="hayabusa-%d" % len(pool), daemon=True))
+                    pool[-1].start()
+            if hub.batch:
+                hub.drain()
             events = sel.select(0.25 if stopping else 1.0)
             now = time.monotonic()
             for key, ev in events:
@@ -1060,6 +1088,7 @@ class Hayabusa:
                             hub.write(item, data)
                     while done:
                         st, (kind, val) = done.popleft()
+                        busy -= 1
                         st.pulling = False
                         if st.dead:  # the client left while a thread was busy for it
                             it = val[1] if kind == 3 else st.stream if kind == 0 else None
@@ -1078,7 +1107,19 @@ class Hayabusa:
                         else:
                             st.pend = self._frame(st, kind, val)
                         st.last = now
-                        sel.register(st.s, W, st)
+                        try:  # send at once: most responses fit, which saves a trip through the selector
+                            n = st.s.send(st.pend)
+                        except (BlockingIOError, InterruptedError):
+                            n = 0
+                        except OSError:
+                            drop(st)
+                            continue
+                        if n == len(st.pend) and st.stream is None and not st.close and not st.buf and not stopping:
+                            st.pend = b""
+                            sel.register(st.s, R, st)
+                        else:  # the write branch finishes it: the rest of the bytes, the stream, the close
+                            st.pend = st.pend[n:]
+                            sel.register(st.s, W, st)
                     continue
                 if st is None:
                     while True:
@@ -1148,7 +1189,10 @@ class Hayabusa:
                     if type(data) is tuple:  # the fast path ran the handler; the response is ours to send
                         st.pend, st.stream, st.chunked, st.close = data
                         st.last = now
-                        sel.modify(s, W, st)
+                        if st.pend:
+                            sel.modify(s, W, st)
+                        else:  # a @threaded handler: nothing to send before it has run
+                            start_pull(st)
                         continue
                     if not data:
                         drop(st)
@@ -1507,6 +1551,7 @@ class _Hub:
         self.sel, self.wake_w = sel, wake_w
         self.topics = {}
         self.outq = __import__("collections").deque()
+        self.batch = {}  # connection -> frames written in this loop turn
         self.tid = __import__("threading").get_ident()
         self.dead = []
         self.max_pending = max_pending
@@ -1527,6 +1572,21 @@ class _Hub:
             except OSError:
                 pass
             return
+        # Frames wait for the end of the loop turn (drain()): a broadcast that reaches one connection
+        # many times in a turn then costs one send() for it, not one for each message.
+        frames = self.batch.get(st)
+        if frames is None:
+            self.batch[st] = [data]
+        else:
+            frames.append(data)
+
+    def drain(self):
+        """send what this loop turn wrote; the loop calls it before it sleeps"""
+        batch, self.batch = self.batch, {}
+        for st, frames in batch.items():
+            self._write(st, frames[0] if len(frames) == 1 else b"".join(frames))
+
+    def _write(self, st, data):
         if st.s is None or st in self.dead:
             return
         if not st.pend:

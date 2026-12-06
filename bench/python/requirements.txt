@@ -18,3 +18,11 @@ uvloop
 httptools
 granian
 jinja2
+# run_db.py (PostgreSQL)
+asyncpg
+psycopg[binary,pool]
+sqlalchemy
+greenlet
+# run_ws.py (WebSockets)
+websockets
+channels

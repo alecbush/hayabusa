@@ -1,0 +1,166 @@
+{
+ "python": "3.13.18",
+ "cpus": 4,
+ "rows": [
+  {
+   "framework": "hayabusa ORM",
+   "server": "built in",
+   "/db/one": 22712,
+   "/db/one p99 ms": 5.81,
+   "/db/many": 13772,
+   "/db/many p99 ms": 9.52,
+   "/db/update": 23889,
+   "/db/update p99 ms": 7.69
+  },
+  {
+   "framework": "hayabusa ORM + Rust core",
+   "server": "built in",
+   "/db/one": 24005,
+   "/db/one p99 ms": 5.77,
+   "/db/many": 14504,
+   "/db/many p99 ms": 8.84,
+   "/db/update": 24899,
+   "/db/update p99 ms": 8.0
+  },
+  {
+   "framework": "hayabusa, bare driver",
+   "server": "built in",
+   "/db/one": 32628,
+   "/db/one p99 ms": 6.26,
+   "/db/many": 22424,
+   "/db/many p99 ms": 5.57,
+   "/db/update": 29565,
+   "/db/update p99 ms": 8.16
+  },
+  {
+   "framework": "hayabusa ORM, default 64 threads",
+   "server": "built in",
+   "/db/one": 19976,
+   "/db/one p99 ms": 8.73,
+   "/db/many": 13412,
+   "/db/many p99 ms": 12.26,
+   "/db/update": 18176,
+   "/db/update p99 ms": 11.1
+  },
+  {
+   "framework": "django ORM",
+   "server": "gunicorn gthread",
+   "/db/one": 1746,
+   "/db/one p99 ms": 108.08,
+   "/db/many": 2093,
+   "/db/many p99 ms": 101.08,
+   "/db/update": 3896,
+   "/db/update p99 ms": 50.37
+  },
+  {
+   "framework": "django ORM",
+   "server": "granian",
+   "/db/one": 5019,
+   "/db/one p99 ms": 36.18,
+   "/db/many": 3380,
+   "/db/many p99 ms": 53.43,
+   "/db/update": 5874,
+   "/db/update p99 ms": 34.56
+  },
+  {
+   "framework": "flask + SQLAlchemy ORM",
+   "server": "gunicorn gthread",
+   "/db/one": 2145,
+   "/db/one p99 ms": 99.58,
+   "/db/many": 2060,
+   "/db/many p99 ms": 73.06,
+   "/db/update": 2108,
+   "/db/update p99 ms": 80.46
+  },
+  {
+   "framework": "flask + SQLAlchemy ORM",
+   "server": "granian",
+   "/db/one": 2910,
+   "/db/one p99 ms": 60.1,
+   "/db/many": 2328,
+   "/db/many p99 ms": 57.17,
+   "/db/update": 2643,
+   "/db/update p99 ms": 58.72
+  },
+  {
+   "framework": "fastapi + SQLAlchemy async ORM",
+   "server": "uvicorn",
+   "/db/one": 3118,
+   "/db/one p99 ms": 43.6,
+   "/db/many": 2230,
+   "/db/many p99 ms": 55.35,
+   "/db/update": 2463,
+   "/db/update p99 ms": 55.99
+  },
+  {
+   "framework": "fastapi + asyncpg",
+   "server": "uvicorn",
+   "/db/one": 10486,
+   "/db/one p99 ms": 9.89,
+   "/db/many": 7291,
+   "/db/many p99 ms": 14.19,
+   "/db/update": 10618,
+   "/db/update p99 ms": 10.73
+  },
+  {
+   "framework": "falcon + psycopg",
+   "server": "gunicorn gthread",
+   "/db/one": 9493,
+   "/db/one p99 ms": 24.21,
+   "/db/many": 7079,
+   "/db/many p99 ms": 31.15,
+   "/db/update": 9774,
+   "/db/update p99 ms": 23.29
+  },
+  {
+   "framework": "falcon + psycopg",
+   "server": "granian",
+   "/db/one": 19275,
+   "/db/one p99 ms": 16.08,
+   "/db/many": 16709,
+   "/db/many p99 ms": 18.28,
+   "/db/update": 22384,
+   "/db/update p99 ms": 17.04
+  },
+  {
+   "framework": "starlette + asyncpg",
+   "server": "uvicorn",
+   "/db/one": 20275,
+   "/db/one p99 ms": 5.78,
+   "/db/many": 15482,
+   "/db/many p99 ms": 7.68,
+   "/db/update": 16891,
+   "/db/update p99 ms": 11.88
+  },
+  {
+   "framework": "blacksheep + asyncpg",
+   "server": "uvicorn",
+   "/db/one": 21303,
+   "/db/one p99 ms": 6.19,
+   "/db/many": 17093,
+   "/db/many p99 ms": 6.38,
+   "/db/update": 21971,
+   "/db/update p99 ms": 5.88
+  },
+  {
+   "framework": "sanic + asyncpg",
+   "server": "built in",
+   "/db/one": 19198,
+   "/db/one p99 ms": 6.75,
+   "/db/many": 16359,
+   "/db/many p99 ms": 7.6,
+   "/db/update": 19032,
+   "/db/update p99 ms": 7.92
+  },
+  {
+   "framework": "aiohttp + asyncpg",
+   "server": "gunicorn uvloop worker",
+   "/db/one": 18911,
+   "/db/one p99 ms": 6.54,
+   "/db/many": 14010,
+   "/db/many p99 ms": 10.7,
+   "/db/update": 19673,
+   "/db/update p99 ms": 7.64
+  }
+ ]
+}

@@ -1,0 +1,13 @@
+[package]
+name = "wsload"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Closed-loop WebSocket load generator for the Hayabusa benchmarks"
+
+[dependencies]
+mio = { version = "1", features = ["os-poll", "net"] }
+
+[profile.release]
+lto = true
+codegen-units = 1

@@ -44,6 +44,13 @@ def echo_events(c):
         if evt.data == "bye":
             ws.close(4000, "server says bye")
             return
+        if evt.data == "order":  # sends, a publish and a close in one loop turn must leave in this order
+            ws.subscribe("order-%d" % id(ws))
+            ws.send("1")
+            app.publish("order-%d" % id(ws), "2")
+            ws.send("3")
+            ws.close(4001, "done")
+            return
         ws.send(evt.data)
 
     def on_close(evt, ws):
@@ -218,6 +225,16 @@ class WebSockets(unittest.TestCase):
         c = self.ws()
         c.send("bye")                            # server-initiated close
         self.assertEqual(c.close_code(), 4000)
+
+    def test_writes_of_one_turn_keep_their_order(self):
+        c = self.ws()
+        c.send("order")
+        self.assertEqual([c.text(), c.text(), c.text(), c.close_code()], ["1", "2", "3", 4001])
+        c = self.ws()  # an echo and the client's close arrive together: the echo must not be lost
+        m = b"\x00\x00\x00\x00"
+        c.s.sendall(b"\x81\x82" + m + b"hi" + b"\x88\x82" + m + struct.pack("!H", 1000))
+        self.assertEqual([c.text(), c.close_code()], ["hi", 1000])
+        self.assertTrue(c.eof())
 
     def test_protocol_errors(self):
         cases = [(dict(mask=False), 1002), (dict(rsv=0x40), 1002), (dict(payload=b"x" * 100_001), 1009),
