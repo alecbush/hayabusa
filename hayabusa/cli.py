@@ -6,6 +6,7 @@
 Migration files (in the project folder: models.py with a MODELS list, DATABASE_URL for the database):
 
     hayabusa makemigrations [name]        write the next file in migrations/ from what changed in models.py
+    hayabusa makemigrations --empty name  write an empty one, for changes to data you write yourself
     hayabusa migrate [up [rev]] [--sql]   apply the files not yet applied, up to rev if given
     hayabusa migrate down [rev] [--sql]   revert the last one, or back to rev (rev stays; "base" reverts all)
     hayabusa migrate check                exit 1 if models.py, migrations/ and the database disagree
@@ -198,9 +199,9 @@ def _project():
     return orm, models
 
 
-def makemigrations(name=None):
+def makemigrations(args):
     orm, models = _project()
-    path = orm.make_migration(models, name)
+    path = orm.make_migration(models, ([a for a in args if a != "--empty"] or [None])[0], empty="--empty" in args)
     print("wrote %s: read it, then run `hayabusa migrate`" % path if path else "no changes: models.py matches migrations/")
 
 
@@ -244,8 +245,8 @@ def main(argv=None):
         try:
             if args[0] == "migrate":
                 migrate(args[1:])
-            elif args[0] == "makemigrations" and len(args) <= 2:
-                makemigrations(*args[1:])
+            elif args[0] == "makemigrations" and len([a for a in args[1:] if a != "--empty"]) <= 1:
+                makemigrations(args[1:])
             else:
                 sys.exit(__doc__.strip())
         except (ValueError, orm.DatabaseError, orm.PreconditionFailed) as e:  # a clear refusal, not a traceback

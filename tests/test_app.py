@@ -537,11 +537,23 @@ class ScaffoldTests(unittest.TestCase):
         code = ("import models; from hayabusa import orm; orm.connect('sqlite:///app.db')\n"
                 "models.Note.objects.create(text='n', kind_id=2)\n")
         subprocess.run([sys.executable, "-c", code], cwd=root, check=True)
-        with open(os.path.join(root, "migrations", "0003_retire_todo.py"), "w") as f:  # retire kind 2 into 1
-            f.write("from hayabusa import orm\n\npre = [orm.SQLCheck('SELECT COUNT(*) FROM kinds WHERE id = 1', 1)]\n"
-                    "up = [orm.Retire('kinds', 2, 1)]\ndown = None\n")
+        with open(os.path.join(root, "models.py")) as f:              # retire kind 2: notes move to kind 1
+            src = f.read()
+        with open(os.path.join(root, "models.py"), "w") as f:
+            f.write(src.replace(", {'id': 2, 'name': 'todo'}", ""))
+        self.assertIn("0003_retire_todo.py", run("makemigrations", "retire_todo"))
+        path = os.path.join(root, "migrations", "0003_retire_todo.py")
+        with open(path) as f:
+            text = f.read()
+        self.assertIn("# notes.kind_id may still point at them", text)
+        with open(path, "w") as f:
+            f.write(text.replace("up = [\n", "pre = [orm.SQLCheck('SELECT COUNT(*) FROM kinds WHERE id = 1', 1)]\n\n"
+                                 "up = [\n    orm.RunSQL('UPDATE notes SET kind_id = 1 WHERE kind_id = 2'),\n"))
         self.assertIn("applied 0003", run("migrate"))
-        self.assertIn("no down operations", run("migrate", "down", code=1))
+        self.assertIn("reverted 0003", run("migrate", "down"))        # todo comes back; the note stays on kind 1
+        self.assertIn("applied 0003", run("migrate"))
+        self.assertIn("0004_fix.py", run("makemigrations", "--empty", "fix"))
+        self.assertIn("applied 0004_fix", run("migrate"))
         code = ("import models; from hayabusa import orm; orm.connect('sqlite:///app.db')\n"
                 "assert list(models.Kind.objects.values_list('name', flat=True)) == ['memo']\n"
                 "assert models.Note.objects.get(text='n').kind_id == 1\n")

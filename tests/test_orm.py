@@ -497,50 +497,51 @@ class Suite:
         self.assertEqual(orm.upgrade(d, db), ["0001_initial"])
         self.assertEqual(names(), {"old": "Old", "open": "Open"})         # seeded
         t = TicketV1.objects.create(title="t1", legacy=7, status_id="old")
-        # v2 drops the seed row "old", which a ticket still uses: the generated migration refuses to delete it
-        text = orm.make_migration(v2, path=d, dry_run=True)
-        self.assertIn("orm.Retire('mf_statuses', 'old', key='code', refs=[('mf_tickets', 'status_id')])", text)
-        with open(os.path.join(d, "0002_unsafe.py"), "w") as f:
+        # v2 drops the seed row "old", which a ticket still uses: as generated, the migration fails and changes nothing
+        text = orm.make_migration(v2, "Add note", d, dry_run=True)
+        self.assertIn("    # mf_tickets.status_id may still point at them: move it first", text)
+        self.assertIn("    orm.Seed(t_mf_statuses, delete=['old']),", text)
+        path = os.path.join(d, "0002_add_note.py")
+        with open(path, "w") as f:
             f.write(text)
         with self.assertRaises(orm.IntegrityError):
             orm.upgrade(d, db)
         self.assertEqual(orm.diff(v1, db), {"missing_tables": [], "missing_columns": {}, "extra_columns": {}})  # rolled back
-        os.remove(os.path.join(d, "0002_unsafe.py"))
-        # so retire it first, by hand: tickets move to "open", then the row goes (key and refs from the models)
-        with open(os.path.join(d, "0002_retire_mf_statuses_old.py"), "w") as f:
-            f.write("from hayabusa import orm\n\nup = [orm.Retire('mf_statuses', 'old', 'open')]\ndown = None\n")
-        self.assertEqual(os.path.basename(orm.make_migration(v2, "Add note", d)), "0003_add_note.py")
+        # so the file moves the tickets first: an UPDATE before the delete
+        with open(path, "w") as f:
+            f.write(text.replace("    orm.Seed(t_mf_statuses, delete=['old']),",
+                                 "    orm.RunSQL(\"UPDATE mf_tickets SET status_id = 'open' WHERE status_id = 'old'\"),\n"
+                                 "    orm.Seed(t_mf_statuses, delete=['old']),"))
         self.assertIsNone(orm.make_migration(v2, path=d))
-        self.assertEqual(list(orm.upgrade(d, db, dry_run=True)), ["0002_retire_mf_statuses_old", "0003_add_note"])
-        self.assertEqual(orm.upgrade(d, db, to="0002"), ["0002_retire_mf_statuses_old"])
-        self.assertEqual(TicketV1.objects.get(id=t.id).status_id, "open")
-        self.assertEqual(names(), {"open": "Open"})
-        self.assertEqual(orm.upgrade(d, db), ["0003_add_note"])
+        self.assertEqual(orm.upgrade(d, db), ["0002_add_note"])
+        self.assertEqual(TicketV2.objects.get(id=t.id).status_id, "open")
         self.assertEqual(names(), {"done": "Done", "open": "Opened"})
         self.assertEqual(orm.diff(v2, db), {"missing_tables": [], "missing_columns": {}, "extra_columns": {}})
         TicketV2.objects.filter(id=t.id).update(note="n" * 50, title="x" * 100)   # new column, widened column
         TicketV2.objects.create(title=None, status_id="open").delete()             # now nullable
         TicketV2.objects.create(title="t2", status_id="done")
-        # down: "done" is in use, so the downgrade refuses and changes nothing
+        # down: "done" is in use, so the downgrade fails and changes nothing
         with self.assertRaises(orm.IntegrityError):
             orm.downgrade(d, db)
         self.assertEqual(names(), {"done": "Done", "open": "Opened"})
         TicketV2.objects.filter(status_id="done").delete()
         TicketV2.objects.filter(id=t.id).update(title="t1")
-        self.assertEqual(orm.downgrade(d, db), ["0003_add_note"])
-        self.assertEqual(names(), {"open": "Open"})
+        self.assertEqual(orm.downgrade(d, db), ["0002_add_note"])
+        self.assertEqual(names(), {"old": "Old", "open": "Open"})         # "old" is back; the ticket stays on "open"
         self.assertEqual(orm.diff(v1, db), {"missing_tables": [], "missing_columns": {}, "extra_columns": {}})
         with self.assertRaises(orm.ValidationError):
             TicketV1.objects.create(title=None, status_id="open")
-        with self.assertRaises(ValueError):                               # the retirement is one-way
-            orm.downgrade(d, db, to="base")
-        self.assertEqual(orm.downgrade(d, db, to="0002"), [])
-        self.assertEqual(orm.upgrade(d, db), ["0003_add_note"])           # and up again
+        self.assertEqual(orm.downgrade(d, db, to="base"), ["0001_initial"])
+        self.assertEqual(orm.upgrade(d, db), ["0001_initial", "0002_add_note"])
+        # an empty file, for changes written by hand
+        self.assertEqual(os.path.basename(orm.make_migration(v2, "data", d, empty=True)), "0003_data.py")
+        self.assertEqual(orm.upgrade(d, db), ["0003_data"])
+        self.assertIsNone(orm.make_migration(v2, path=d))
         with self.assertRaises(ValueError):                               # NOT NULL without a default
             orm.make_migration([StatusV2, TicketV3], path=d)
         # a list of Migration objects takes down= too
         steps = [orm.Migration("9001_py", orm.RunPython(lambda db: StatusV2.objects.using(db).create(code="x", name="X")),
-                               down=[orm.Retire(StatusV2, "x")])]
+                               down=[orm.Seed(StatusV2, delete=["x"])])]
         self.assertEqual(orm.upgrade(steps, db), ["9001_py"])
         self.assertEqual(names()["x"], "X")
         self.assertEqual(orm.downgrade(steps, db), ["9001_py"])
@@ -614,14 +615,6 @@ class Suite:
             orm.Migration("x", on_fail="warn")
         for tname in ("mf_pre", "orm_migrations"):
             db.execute("DROP TABLE %s" % q(tname))
-
-    def test_retire_merges_many_to_many_links(self):
-        a, b = Label.objects.create(name="a"), Label.objects.create(name="b")
-        self.b1.labels.add(a, b)
-        self.b2.labels.add(a)
-        orm.Retire(Label, a.id, b.id).run(self.db)
-        self.assertEqual(list(Label.objects.values_list("name", flat=True)), ["b"])
-        self.assertEqual([[x.name for x in bk.labels.all()] for bk in (self.b1, self.b2)], [["b"], ["b"]])
 
     def test_transactions(self):
         with self.assertRaises(RuntimeError):

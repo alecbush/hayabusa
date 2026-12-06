@@ -213,6 +213,7 @@ To use more than one database, keep the object `orm.connect()` or `orm.Database(
 
 ```
 hayabusa makemigrations add_slug     # writes migrations/0002_add_slug.py
+hayabusa makemigrations --empty fix  # writes an empty migrations/0003_fix.py, for changes you write yourself
 hayabusa migrate                     # applies every file not yet applied
 hayabusa migrate down                # reverts the last applied file
 hayabusa migrate down 0001           # reverts back to 0001 (0001 stays applied); "base" reverts all
@@ -269,22 +270,39 @@ class Status(orm.Model):
     ]
 ```
 
-`makemigrations` turns added and changed rows into `orm.Seed(table, rows)`, which inserts a missing row and updates an existing one, so it is safe to run twice. Give seeded tables a primary key you assign (a code, or `orm.Int(primary_key=True)`): PostgreSQL and SQL Server do not accept or track explicit values in an auto-increment column the way SQLite and MySQL do.
+`makemigrations` turns added and changed rows into `orm.Seed(table, rows)`, which inserts a missing row and updates an existing one, so it is safe to run twice. A row removed from `__seed__` becomes `orm.Seed(table, delete=[key])`. Give seeded tables a primary key you assign (a code, or `orm.Int(primary_key=True)`): PostgreSQL and SQL Server do not accept or track explicit values in an auto-increment column the way SQLite and MySQL do.
 
 ### Retiring a record
 
-When a record that other rows point at is deprecated, move its references and delete it in one migration. Write the file by hand, for example `migrations/0005_retire_legacy.py`:
+A record that other rows point at is retired with an ordinary data migration: move the references, then delete the record.
+
+For a seeded row, remove it from `__seed__` and run `hayabusa makemigrations retire_legacy`. The file deletes the row and names the foreign keys that may still point at it:
 
 ```python
-from hayabusa import orm
+up = [
+    # tickets.status_id may still point at them: move it first, e.g. orm.RunSQL("UPDATE tickets SET status_id = ... WHERE status_id = 'legacy'"),
+    orm.Seed(t_statuses, delete=['legacy']),
+]
 
-up = [orm.Retire("statuses", "legacy", "closed")]
-down = None
+down = [
+    orm.Seed(t_statuses_old, [
+        {'code': 'legacy', 'name': 'Legacy'},
+    ]),
+]
 ```
 
-`Retire` updates every foreign key that points at `legacy` so it points at `closed`, then deletes `legacy`. Many-to-many links the new record already has are dropped instead of duplicated. The primary key column and the foreign keys come from the models loaded when the migration runs; pass `key="code"` and `refs=[("tickets", "status_id")]` to fix them in the file. A table no model describes is not moved, and its `on_delete` rule applies. Keep `down = None`: nothing records which rows were reassigned.
+Write the `UPDATE` above the delete:
 
-Without a replacement, `orm.Retire("statuses", "legacy")` only deletes, and refuses while anything still references the row. That is what `makemigrations` writes for a row removed from `__seed__`. So to retire a seeded row that is in use, remove it from `__seed__` and write the `Retire` with a replacement first.
+```python
+up = [
+    orm.RunSQL("UPDATE tickets SET status_id = 'closed' WHERE status_id = 'legacy'"),
+    orm.Seed(t_statuses, delete=['legacy']),
+]
+```
+
+`down` puts the row back, but the tickets stay on `closed`: nothing records which ones moved. For a record that is not seeded, start from `hayabusa makemigrations --empty retire_legacy` and write both statements with `orm.RunSQL`.
+
+If you skip the `UPDATE`, the database's foreign keys decide: `RESTRICT` and `NO ACTION` refuse the delete and the migration rolls back. With `CASCADE`, PostgreSQL, MySQL, SQL Server and Oracle delete the referencing rows. SQLite refuses, because migrations there run with foreign keys checked at the end.
 
 For other one-off changes to data, `orm.RunPython(fn)` calls `fn(db)` inside the migration, and `orm.RunSQL(sql)` runs a statement.
 
@@ -300,7 +318,10 @@ pre = [
 ]
 on_fail = "halt"
 
-up = [orm.Retire("statuses", "legacy", "closed")]
+up = [
+    orm.RunSQL("UPDATE tickets SET status_id = 'closed' WHERE status_id = 'legacy'"),
+    orm.RunSQL("DELETE FROM statuses WHERE code = 'legacy'"),
+]
 down = None
 ```
 
@@ -351,8 +372,7 @@ Applied names are recorded in the `orm_migrations` table, so each migration runs
 | `AddIndex(Model, *fields, unique=False)` | add an index |
 | `DropIndex(Model, *columns, unique=False)` | drop an index made by `AddIndex` or `index=True` |
 | `RenameTable(old, new)` | rename a table |
-| `Seed(Model, rows)` | insert or update constant rows by primary key |
-| `Retire(Model, old, new=None)` | move references from one record to another, then delete it |
+| `Seed(Model, rows, delete=[])` | insert or update constant rows by primary key; delete rows by primary key |
 | `RunSQL(sql)` | your own statement; pass a dict keyed by database name for per-database SQL |
 | `RunPython(fn)` | call `fn(db)` |
 | `RebuildTable(Model)` | recreate the table from the model and copy the data |

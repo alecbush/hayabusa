@@ -50,7 +50,7 @@ __all__ = ["connect", "Database", "Model", "Int", "BigInt", "Float", "Decimal", 
            "Min", "Max",
            "migrate", "drop_tables", "diff", "Migration", "apply_migrations", "RenameColumn", "DropColumn",
            "AlterColumn", "RenameTable", "DropTable", "AddIndex", "CreateTables", "RunSQL", "RebuildTable",
-           "upgrade", "downgrade", "DropIndex", "RunPython", "Seed", "Retire", "table", "make_migration",
+           "upgrade", "downgrade", "DropIndex", "RunPython", "Seed", "table", "make_migration",
            "TableExists", "ColumnExists", "SQLCheck", "Not", "PreconditionFailed",
            "ValidationError", "DoesNotExist", "MultipleObjectsReturned",
            "IntegrityError", "DatabaseError"]
@@ -2412,13 +2412,16 @@ class RebuildTable(Operation):
 class Seed(Operation):
     """the constant rows of a table: Seed(Status, [{"code": "open", "name": "Open"}, ...]). Every row names its
     primary key. A row that is missing is inserted; one that exists gets the given values. Running it twice
-    changes nothing. Remove a seeded row with Retire."""
+    changes nothing. delete lists primary keys of rows to delete (Seed(Status, delete=["legacy"])): the
+    database's foreign keys apply, so move references to them first."""
 
-    def __init__(self, model, rows):
-        self.model, self.rows = model, _seed_rows(model, rows)
+    def __init__(self, model, rows=(), delete=()):
+        self.model, self.rows, self.delete = model, _seed_rows(model, rows), list(delete)
 
     def sql(self, db):
-        return ["-- seed %s: %s" % (self.model._meta.table, ", ".join(map(repr, self.rows)))]
+        t = self.model._meta.table
+        return ["-- seed %s: %r" % (t, list(self.rows))] * bool(self.rows) + \
+            ["-- delete from %s: %r" % (t, self.delete)] * bool(self.delete)
 
     def run(self, db):
         meta = self.model._meta
@@ -2431,54 +2434,14 @@ class Seed(Operation):
                 qs.create(**{meta.pk.attr: key}, **values)
             elif values:
                 one.update(**values)
+        for key in self.delete:
+            qs.filter(**{meta.pk.attr: key}).delete()
 
     def state(self, state):
-        _entry(state, self.model._meta.table)["seed"].update(self.rows)
-
-
-class Retire(Operation):
-    """retire a record that other rows point at: Retire("statuses", "legacy", "closed") moves every foreign key
-    from the old record to the new one, then deletes the old record. Without a new record it only deletes,
-    and refuses while anything still references the old one.
-
-    key is the table's primary key column and refs the foreign keys to move, as (table, column) tuples. A
-    third item names the other column of a unique pair (a many-to-many link): links the new record already
-    has are dropped, not duplicated. Left out, both come from the models loaded when the migration runs."""
-
-    def __init__(self, model_or_table, old, new=None, key=None, refs=None):
-        self.table, self.old, self.new, self.refs = _table(model_or_table), old, new, refs
-        self.key = key or (None if isinstance(model_or_table, str) else model_or_table._meta.pk.column)
-
-    def _refs(self):
-        if self.refs is None or self.key is None:
-            state = _state([m for n, m in list(Model._registry.items()) if not n.startswith("table:")])
-            cols = state.get(self.table, {"cols": {}})["cols"]
-            self.key = self.key or next((c for c, f in cols.items() if f.primary_key), "id")
-            self.refs = _refs(state, self.table) if self.refs is None else self.refs
-        return self.refs
-
-    def sql(self, db):
-        q = db.dialect.quote
-        refs = self._refs()
-        old, new, out = _literal(self.old), self.new is not None and _literal(self.new), []
-        for t, c, *pair in refs if new else ():
-            t, c = q(t), q(c)
-            for o in map(q, pair):  # (the double SELECT is for MySQL, which cannot read the table it deletes from)
-                out.append("DELETE FROM %s WHERE %s = %s AND %s IN (SELECT %s FROM (SELECT %s FROM %s WHERE %s = %s) dup)"
-                           % (t, c, old, o, o, o, t, c, new))
-            out.append("UPDATE %s SET %s = %s WHERE %s = %s" % (t, c, new, c, old))
-        return out + ["DELETE FROM %s WHERE %s = %s" % (q(self.table), q(self.key), old)]
-
-    def run(self, db):
-        q = db.dialect.quote
-        for t, c, *_ in self._refs() if self.new is None else ():
-            if db.execute("SELECT COUNT(*) FROM %s WHERE %s = %s" % (q(t), q(c), _literal(self.old))).rows[0][0]:
-                raise IntegrityError("%s %r is still referenced by %s.%s: name the record that replaces it, "
-                                     "Retire(%r, %r, new)" % (self.table, self.old, t, c, self.table, self.old))
-        super().run(db)
-
-    def state(self, state):
-        _entry(state, self.table)["seed"].pop(self.old, None)
+        seed = _entry(state, self.model._meta.table)["seed"]
+        seed.update(self.rows)
+        for key in self.delete:
+            seed.pop(key, None)
 
 
 class Precondition:
@@ -2712,15 +2675,9 @@ def _state(models):
 
 
 def _refs(state, table):
-    """the foreign keys that point at a table -> [(table, column)], plus the other column where the two form
-    a unique pair (a many-to-many link)"""
-    out = []
-    for name, t in state.items():
-        for col, f in t["cols"].items():
-            if isinstance(f, ForeignKey) and f.target._meta.table == table:
-                pair = next((g for g in t["unique"] if col in g and len(g) == 2), None)
-                out.append((name, col) + ((pair[1 - pair.index(col)],) if pair else ()))
-    return out
+    """the foreign keys that point at a table -> [(table, column)]"""
+    return [(name, col) for name, t in state.items() for col, f in t["cols"].items()
+            if isinstance(f, ForeignKey) and f.target._meta.table == table]
 
 
 def _indexed(f):
@@ -2761,14 +2718,14 @@ def _table_src(name, t):
 
 def _ops(a, b, defs, suffix="", strict=True):
     """the operations, as lines of source, that take schema state a to state b. Order: new tables and columns,
-    dropped columns, indexes, type changes, seed rows, retired seed rows, dropped tables. The tables they
+    dropped columns, indexes, type changes, seed rows, deleted seed rows, dropped tables. The tables they
     use are added to defs as {variable: source}."""
     def var(name):
         v = "t_" + re.sub(r"\W", "_", name) + suffix
         defs[v] = _table_src(name, b[name])
         return v
 
-    schema, seeds, retired = [], [], []
+    schema, seeds, deleted = [], [], []
     for name, t in b.items():  # (b lists foreign key targets first)
         was = a.get(name) or {"cols": {}, "seed": {}}
         cols, had = t["cols"], was["cols"] or t["cols"]
@@ -2792,10 +2749,13 @@ def _ops(a, b, defs, suffix="", strict=True):
         rows = [r for k, r in t["seed"].items() if was["seed"].get(k) != r]
         if rows:
             seeds.append("orm.Seed(%s, [\n%s    ])," % (var(name), "".join("        %r,\n" % r for r in rows)))
-        key = next(c for c, f in cols.items() if f.primary_key)
-        retired += ["orm.Retire(%r, %r, key=%r, refs=%r)," % (name, k, key, _refs(b, name))
-                    for k in was["seed"] if k not in t["seed"]]
-    return schema + seeds + retired[::-1] + ["orm.DropTable(%r)," % n for n in reversed(list(a)) if n not in b]
+        gone = [k for k in was["seed"] if k not in t["seed"]]
+        if gone:
+            deleted.append(["# %s.%s may still point at them: move it first, e.g. orm.RunSQL(\"UPDATE %s SET %s = ... "
+                            "WHERE %s = %s\")," % (rt, rc, rt, rc, rc, _literal(gone[0])) for rt, rc in _refs(b, name)]
+                           + ["orm.Seed(%s, delete=%r)," % (var(name), gone)])
+    return schema + seeds + [x for d in deleted[::-1] for x in d] + \
+        ["orm.DropTable(%r)," % n for n in reversed(list(a)) if n not in b]
 
 
 def _write(path, name, defs, up, down, dry_run=False):
@@ -2818,11 +2778,14 @@ def _write(path, name, defs, up, down, dry_run=False):
     return file
 
 
-def make_migration(models, name=None, path="migrations", dry_run=False):
+def make_migration(models, name=None, path="migrations", dry_run=False, empty=False):
     """compare the models with the schema the migration files in `path` build, and write the next file: `up`
     closes the difference, `down` undoes it. Both are plain lists to edit (a rename shows up as a drop and
     an add: replace the pair with RenameColumn). Returns the new file's path (with dry_run its text, and
-    nothing is written), or None when the models and the files agree. No database is needed."""
+    nothing is written), or None when the models and the files agree. No database is needed.
+    empty=True writes a file with empty lists, for changes you write yourself (RunSQL, RunPython)."""
+    if empty:
+        return _write(path, name or "data", {}, [], [], dry_run)
     migs, old, new, defs = _load(path), {}, _state(models), {}
     for m in migs:
         for op in m.operations:
