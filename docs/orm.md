@@ -304,7 +304,7 @@ down = None
 
 Query through the `db` you are given. The models are imported as they are when the migration runs, so a migration that uses a column a later model drops stops working. Use `RunSQL` for a migration that has to keep running on new databases for years.
 
-`RunSQL` takes named parameters as `orm.query()` does (see [Raw SQL](#raw-sql)). Give a per-database statement where the SQL differs: `orm.RunSQL({"postgresql": "...", "*": "..."})`. A row with an explicit value in an auto-increment column works on SQLite and MySQL; PostgreSQL does not advance its sequence past it, and SQL Server refuses it. Give lookup tables a primary key you assign (a code, or `orm.Int(primary_key=True)`).
+`RunSQL` takes named parameters as `db.execute()` does (see [Raw SQL](#raw-sql)). Give a per-database statement where the SQL differs: `orm.RunSQL({"postgresql": "...", "*": "..."})`. A row with an explicit value in an auto-increment column works on SQLite and MySQL; PostgreSQL does not advance its sequence past it, and SQL Server refuses it. Give lookup tables a primary key you assign (a code, or `orm.Int(primary_key=True)`).
 
 ### Preconditions
 
@@ -392,20 +392,22 @@ When several servers start at once, run migrations from one place (a release ste
 
 ## Raw SQL
 
-For a query the ORM should not build, write SQL with named parameters. Every value is sent as a bound parameter, never pasted into the SQL, so user input cannot change the statement. Three functions, by what you expect back:
+For a query the ORM should not build, write SQL with named parameters and run it on the database object that `orm.connect()` returns. Every value is sent as a bound parameter, never pasted into the SQL, so user input cannot change the statement. Pick the method by what you expect back:
 
 ```python
-orm.query("SELECT id, title FROM books WHERE author_id = :author AND price < :max", author=ann, max=20)
+db = orm.connect(os.environ["DATABASE_URL"])
+
+db.query("SELECT id, title FROM books WHERE author_id = :author AND price < :max", author=ann, max=20)
 # [{"id": 1, "title": "Go"}, {"id": 3, "title": "Zig"}]       every row, as a dict; [] when none
 
-orm.query_one("SELECT id, title FROM books WHERE id = :id", id=1)
+db.query_one("SELECT id, title FROM books WHERE id = :id", id=1)
 # {"id": 1, "title": "Go"}                                     the row, or None
 
-orm.query_value("SELECT COUNT(*) FROM books WHERE price < :max", max=20)
+db.query_value("SELECT COUNT(*) FROM books WHERE price < :max", max=20)
 # 2                                                            the single value, or None
 
-orm.query("DELETE FROM books WHERE id IN (:ids)", ids=[3, 4, 5]).rowcount
-# 3                                                            rows a write changed
+db.execute("DELETE FROM books WHERE id IN (:ids)", ids=[3, 4, 5])
+# 3                                                            the number of rows changed
 ```
 
 - A model instance stands for its primary key (`author=ann`).
@@ -417,4 +419,4 @@ orm.query("DELETE FROM books WHERE id IN (:ids)", ids=[3, 4, 5]).rowcount
 - Dict keys are the column names the database reports: give computed and clashing columns an alias (`COUNT(*) AS n`). Two columns with the same name raise `ValueError`. Oracle reports unquoted names in capitals.
 - Values come as the driver returns them, without the ORM's field conversion: SQLite returns dates as text, for instance.
 
-`db.query()`, `db.query_one()` and `db.query_value()` do the same on a database other than the default. `db.execute(sql, params)` takes the database's own placeholders (`$1` on PostgreSQL, `?` on SQLite) and a list of values.
+Inside a migration, `orm.RunPython(fn)` passes the database to `fn`, and `orm.RunSQL(sql, **params)` runs `db.execute()` for you.

@@ -45,7 +45,7 @@ import time
 import uuid as _uuid
 from urllib.parse import parse_qsl, unquote, urlsplit
 
-__all__ = ["connect", "query", "query_one", "query_value", "Database", "Model", "Int", "BigInt", "Float", "Decimal", "Text", "Bool", "DateTime",
+__all__ = ["connect", "Database", "Model", "Int", "BigInt", "Float", "Decimal", "Text", "Bool", "DateTime",
            "Date", "Time", "JSON", "Bytes", "UUID", "ForeignKey", "ManyToMany", "Q", "F", "Count", "Sum", "Avg",
            "Min", "Max",
            "migrate", "drop_tables", "diff", "Migration", "apply_migrations", "RenameColumn", "DropColumn",
@@ -492,7 +492,8 @@ class Database:
         for MySQL, SQL Server and Oracle keep an implicit transaction that we commit per statement."""
         return self.scheme in ("postgresql", "postgres", "sqlite")
 
-    def execute(self, sql, params=()):
+    def _execute(self, sql, params=()):
+        """run SQL with the database's own placeholders and a list of values -> Result"""
         c = self._conn()
         cur = c.cursor()
         try:
@@ -552,16 +553,14 @@ class Database:
                 self.execute_raw(rel)
 
     def query(self, sql, **params):
-        """run SQL with named parameters -> the rows as a list of dicts, with .rowcount for writes:
+        """run a query with named parameters -> every row, as a dict:
         db.query("SELECT * FROM books WHERE author_id = :a AND price < :p", a=ann, p=20). Every value is
         sent bound, never pasted into the SQL. A model instance stands for its primary key; a list or tuple
         expands to one parameter per item, for IN (:ids)."""
-        res = self._query(sql, params)
+        res = self._named(sql, params)
         if len(set(res.columns)) != len(res.columns):
             raise ValueError("query: two result columns are named alike: give them aliases (AS ...)")
-        rows = Rows(dict(zip(res.columns, r)) for r in res.rows)
-        rows.rowcount = res.rowcount
-        return rows
+        return [dict(zip(res.columns, r)) for r in res.rows]
 
     def query_one(self, sql, **params):
         """-> the only row as a dict, or None when there is none. More than one row raises
@@ -573,39 +572,43 @@ class Database:
 
     def query_value(self, sql, **params):
         """-> the only value of the only row (SELECT COUNT(*) ...), or None when there is no row"""
-        res = self._query(sql, params)
+        res = self._named(sql, params)
         if len(res.rows) > 1:
             raise MultipleObjectsReturned("query_value: the query returned %d rows" % len(res.rows))
         if len(res.columns) != 1:
             raise ValueError("query_value: the query returns %d columns, not 1" % len(res.columns))
         return res.rows[0][0] if res.rows else None
 
-    def _query(self, sql, params):
-        out, args, used = [], [], set()
-        for part in _QUOTED.split(sql):  # (quoted strings and identifiers are kept as they are)
-            if part[:1] in ("'", '"'):
-                out.append(part)
-                continue
+    def execute(self, sql, **params):
+        """run a statement with named parameters (UPDATE, INSERT, DELETE, DDL) -> the number of rows it changed"""
+        return self._named(sql, params).rowcount
 
-            def bind(m):
-                name = m.group(1)
-                if name not in params:
-                    raise ValueError("query: no value for :%s" % name)
-                used.add(name)
-                v = params[name]
-                items = v if isinstance(v, (list, tuple)) else [v]
-                if not items:
-                    raise ValueError("query: :%s is an empty list" % name)
-                ph = []
-                for x in items:
-                    args.append(x.pk if isinstance(x, Model) else x)
-                    ph.append(self.dialect.param(len(args)))
-                return ", ".join(ph)
-            out.append(_NAMED.sub(bind, part))
-        extra = set(params) - used
-        if extra:
-            raise ValueError("query: %s not in the SQL" % ", ".join(sorted(":" + n for n in extra)))
-        return self.execute("".join(out), args)
+    def _named(self, sql, params):
+        parts = _parsed.get(sql)
+        if parts is None:
+            if len(_parsed) >= 512:
+                _parsed.clear()
+            parts = _parsed[sql] = _parse_named(sql)
+        out, args, used = [], [], set()
+        for text, name in parts:
+            out.append(text)
+            if name is None:
+                continue
+            if name not in params:
+                raise ValueError("no value for :%s" % name)
+            used.add(name)
+            v = params[name]
+            items = v if isinstance(v, (list, tuple)) else (v,)
+            if not items:
+                raise ValueError(":%s is an empty list" % name)
+            ph = []
+            for x in items:
+                args.append(x.pk if isinstance(x, Model) else x)
+                ph.append(self.dialect.param(len(args)))
+            out.append(", ".join(ph))
+        if len(used) != len(params):
+            raise ValueError("%s not in the SQL" % ", ".join(sorted(":" + n for n in set(params) - used)))
+        return self._execute("".join(out), args)
 
     def execute_raw(self, sql):
         cur = self._conn().cursor()
@@ -634,24 +637,22 @@ _QUOTED = re.compile(r"""('(?:[^']|'')*'|"(?:[^"]|"")*")""")
 _NAMED = re.compile(r"(?<![:\w]):([A-Za-z_]\w*)")  # :name, but not a PostgreSQL ::cast or Oracle's :1
 
 
-class Rows(list):
-    """the rows of a query, as dicts; rowcount is the number of rows a write changed"""
-    rowcount = -1
+_parsed = {}  # SQL text -> its parts, shared by every database: the same few statements run again and again
 
 
-def query(sql, **params):
-    """db.query() on the default database"""
-    return _db().query(sql, **params)
-
-
-def query_one(sql, **params):
-    """db.query_one() on the default database"""
-    return _db().query_one(sql, **params)
-
-
-def query_value(sql, **params):
-    """db.query_value() on the default database"""
-    return _db().query_value(sql, **params)
+def _parse_named(sql):
+    """SQL with :name parameters -> [(text, name or None)]. Quoted strings and identifiers are kept as they are."""
+    out = []
+    for part in _QUOTED.split(sql):
+        if part[:1] in ("'", '"'):
+            out.append((part, None))
+            continue
+        pos = 0
+        for m in _NAMED.finditer(part):
+            out.append((part[pos:m.start()], m.group(1)))
+            pos = m.end()
+        out.append((part[pos:], None))
+    return out
 
 
 def connect(url, **options):
@@ -1293,19 +1294,19 @@ def _insert(db, meta, objs):
         ret = dia.quote(pk.column)
         if dia.name in ("postgresql", "sqlite", "mssql"):
             sql = dia.concat_insert_returning(table, cols, ph, ret) if cols else dia.insert_default_values(table, ret)
-            res = db.execute(sql, params)
+            res = db._execute(sql, params)
             d[pk.attr] = pk.to_python(res.rows[0][0])
         elif dia.name == "mysql":
             sql = ("INSERT INTO %s (%s) VALUES (%s)" % (table, ", ".join(cols), ", ".join(ph))) if cols else \
                 dia.insert_default_values(table, None)
-            res = db.execute(sql, params)
+            res = db._execute(sql, params)
             if d.get(pk.attr) is None:
                 d[pk.attr] = res.lastrowid
         else:  # oracle: insert, then read the key back through ROWID
             sql = "INSERT INTO %s (%s) VALUES (%s)" % (table, ", ".join(cols), ", ".join(ph))
-            res = db.execute(sql, params)
+            res = db._execute(sql, params)
             if d.get(pk.attr) is None:
-                d[pk.attr] = pk.to_python(db.execute("SELECT %s FROM %s WHERE ROWID = :1" % (ret, table),
+                d[pk.attr] = pk.to_python(db._execute("SELECT %s FROM %s WHERE ROWID = :1" % (ret, table),
                                                      [res.lastrowid]).rows[0][0])
         d["_db"] = db
         d["_saved"] = True
@@ -1773,7 +1774,7 @@ class QuerySet:
                 hit = dia._sql.get(key)
         if hit:
             sql, fields, cols, vfields = hit
-            res = db.execute(sql, [dia.to_db(f, ch[1]) for f, ch in zip(fields, leaves)])
+            res = db._execute(sql, [dia.to_db(f, ch[1]) for f, ch in zip(fields, leaves)])
         else:
             comp = self._compiler()
             cols, vfields = self._columns(comp)
@@ -1784,7 +1785,7 @@ class QuerySet:
                     dia._sql.clear()
                 # only plain comparisons bind their value unchanged; LIKE patterns, IN and IS NULL do not
                 dia._sql[key] = all(lk in _OPS for _, _, lk in found) and (sql, [f for _, f, _ in found], cols, vfields)
-            res = db.execute(sql, comp.params)
+            res = db._execute(sql, comp.params)
         meta = self.model._meta
         anns = list(self._annotations.items())
         if anns:  # aggregate columns come last: normalize their types the same way aggregate() does
@@ -1892,7 +1893,7 @@ class QuerySet:
             comp = self._compiler()
             cols, _ = self._clone(_select_related=())._columns(comp)
             inner = self._clone(_order=())._select_sql(comp, cols)
-            return int(self.db.execute("SELECT COUNT(*) FROM (%s) sub" % inner, comp.params).rows[0][0])
+            return int(self.db._execute("SELECT COUNT(*) FROM (%s) sub" % inner, comp.params).rows[0][0])
         comp = _Compiler(self.model, self.db)
         where = comp.where(self._q)
         what = "COUNT(*)"
@@ -1903,7 +1904,7 @@ class QuerySet:
             sql += " " + " ".join(comp.join_sql)
         if where:
             sql += " WHERE " + where
-        return int(self.db.execute(sql, comp.params).rows[0][0])
+        return int(self.db._execute(sql, comp.params).rows[0][0])
 
     def exists(self):
         if self._cache is not None:
@@ -1937,7 +1938,7 @@ class QuerySet:
             sql += " " + " ".join(comp.join_sql)
         if where:
             sql += " WHERE " + where
-        row = self.db.execute(sql, comp.params).rows[0]
+        row = self.db._execute(sql, comp.params).rows[0]
         return {name: _agg_value(a, v, comp) for (name, a), v in zip(aggs.items(), row)}
 
     # -- writes -------------------------------------------------------------------------
@@ -1991,7 +1992,7 @@ class QuerySet:
         sub = self._pk_subquery(comp)
         sql = "UPDATE %s SET %s WHERE %s IN (%s)" % (dia.quote(meta.table), ", ".join(sets),
                                                      dia.quote(meta.pk.column), sub)
-        return db.execute(sql, comp.params).rowcount
+        return db._execute(sql, comp.params).rowcount
 
     def update(self, **kw):
         """bulk UPDATE; returns the number of rows changed. Values may use F() expressions."""
@@ -2027,12 +2028,12 @@ class QuerySet:
         comp = _Compiler(self.model, db)
         sql = "DELETE FROM %s WHERE %s IN (%s)" % (dia.quote(meta.table), dia.quote(meta.pk.column),
                                                    self._pk_subquery(comp))
-        return db.execute(sql, comp.params).rowcount
+        return db._execute(sql, comp.params).rowcount
 
     def raw(self, sql, params=()):
         """run your own SELECT and get model instances back (columns matched by name)"""
         db = self.db
-        res = db.execute(sql, params)
+        res = db._execute(sql, params)
         meta = self.model._meta
         by_col = {f.column.lower(): f for f in meta.fields}
         fields = [by_col[c.lower()] for c in res.columns]
@@ -2199,7 +2200,7 @@ def migrate(models, db=None, dry_run=False):
     plan = []
     for m in _ordered(_with_links(models)):
         meta = m._meta
-        existing = {r[0].lower() for r in db.execute(dia.columns_sql(), [meta.table]).rows}
+        existing = {r[0].lower() for r in db._execute(dia.columns_sql(), [meta.table]).rows}
         if not existing:
             plan += create_table_sql(m, dia)
             continue
@@ -2216,7 +2217,7 @@ def migrate(models, db=None, dry_run=False):
     if not dry_run:
         with db.transaction() if dia.name in ("postgresql", "sqlite", "mssql") else contextlib.nullcontext():
             for stmt in plan:  # Postgres, SQLite and SQL Server run DDL inside the transaction: all or nothing
-                db.execute(stmt)
+                db._execute(stmt)
     return plan
 
 
@@ -2224,9 +2225,9 @@ def drop_tables(models, db=None):
     """DROP the given tables (dependents first). Destroys data: meant for tests."""
     db = _db(db)
     for m in reversed(_ordered(_with_links(models))):
-        cols = db.execute(db.dialect.columns_sql(), [m._meta.table]).rows
+        cols = db._execute(db.dialect.columns_sql(), [m._meta.table]).rows
         if cols:
-            db.execute("DROP TABLE %s" % db.dialect.quote(m._meta.table))
+            db._execute("DROP TABLE %s" % db.dialect.quote(m._meta.table))
 
 
 def diff(models, db=None):
@@ -2236,7 +2237,7 @@ def diff(models, db=None):
     out = {"missing_tables": [], "missing_columns": {}, "extra_columns": {}}
     for m in _ordered(_with_links(models)):
         meta = m._meta
-        have = {r[0].lower(): r[0] for r in db.execute(db.dialect.columns_sql(), [meta.table]).rows}
+        have = {r[0].lower(): r[0] for r in db._execute(db.dialect.columns_sql(), [meta.table]).rows}
         if not have:
             out["missing_tables"].append(meta.table)
             continue
@@ -2264,7 +2265,7 @@ class Operation:
 
     def run(self, db):
         for stmt in self.sql(db):
-            db.execute(stmt)
+            db._execute(stmt)
 
     def state(self, state):
         """apply this operation to a schema state {table: {"cols", "unique"}} (see make_migration)"""
@@ -2422,14 +2423,14 @@ class CreateTables(Operation):
 
 class RunSQL(Operation):
     """RunSQL("UPDATE tickets SET status_id = :new WHERE status_id = :old", new="closed", old="legacy"), run
-    as db.query(). Pass a dict for SQL that differs per database: RunSQL({"postgresql": "...", "*": "..."})"""
+    as db.execute(). Pass a dict for SQL that differs per database: RunSQL({"postgresql": "...", "*": "..."})"""
 
     def __init__(self, sql, **params):
         self.statements, self.params = sql, params
 
     def run(self, db):
         for stmt in self.sql(db):
-            db.query(stmt, **self.params)
+            db.execute(stmt, **self.params)
 
     def sql(self, db):
         s = self.statements
@@ -2465,7 +2466,7 @@ class RebuildTable(Operation):
     def sql(self, db):
         d = db.dialect
         meta = self.model._meta
-        have = {r[0] for r in db.execute(d.columns_sql(), [meta.table]).rows}
+        have = {r[0] for r in db._execute(d.columns_sql(), [meta.table]).rows}
         tmp = "_new_" + meta.table
         cols = []
         srcs = []
@@ -2510,7 +2511,7 @@ class TableExists(Precondition):
         self.table = _table(model_or_table)
 
     def __call__(self, db):
-        return bool(db.execute(db.dialect.columns_sql(), [self.table]).rows)
+        return bool(db._execute(db.dialect.columns_sql(), [self.table]).rows)
 
 
 class ColumnExists(Precondition):
@@ -2518,7 +2519,7 @@ class ColumnExists(Precondition):
         self.table, self.column = _table(model_or_table), column
 
     def __call__(self, db):
-        return self.column.lower() in {r[0].lower() for r in db.execute(db.dialect.columns_sql(), [self.table]).rows}
+        return self.column.lower() in {r[0].lower() for r in db._execute(db.dialect.columns_sql(), [self.table]).rows}
 
 
 class SQLCheck(Precondition):
@@ -2529,7 +2530,7 @@ class SQLCheck(Precondition):
         self.sql, self.expect = sql, expect
 
     def __call__(self, db):
-        rows = db.execute(self.sql).rows
+        rows = db._execute(self.sql).rows
         return bool(rows) and rows[0][0] == self.expect
 
 
@@ -2606,7 +2607,7 @@ def _run(db, name, ops, up):
             for op in ops:  # one at a time: later operations see earlier changes
                 op.run(db)
             if d.name == "sqlite":
-                bad = db.execute("PRAGMA foreign_key_check").rows
+                bad = db._execute("PRAGMA foreign_key_check").rows
                 if bad:
                     raise IntegrityError("migration %s breaks foreign keys: %r" % (name, bad[:5]))
             if up:

@@ -121,7 +121,7 @@ The stacks:
 | Row | Database code |
 |---|---|
 | hayabusa ORM | Hayabusa's ORM on psycopg 3, one connection per pool thread |
-| hayabusa, raw SQL | `db.execute()` on psycopg 3, without models |
+| hayabusa, raw SQL | `db.query()` and `db.execute()` on psycopg 3, without models |
 | django ORM | Django's ORM on psycopg 3, connections kept open |
 | flask + SQLAlchemy ORM | SQLAlchemy's ORM on psycopg 3 |
 | fastapi + SQLAlchemy async ORM | SQLAlchemy's async ORM on asyncpg |

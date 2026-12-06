@@ -440,7 +440,7 @@ class Suite:
     def test_migrations(self):
         db = self.db
         for tname in MIG_TABLES:
-            if db.execute(db.dialect.columns_sql(), [tname]).rows:
+            if db._execute(db.dialect.columns_sql(), [tname]).rows:
                 db.execute("DROP TABLE %s" % db.dialect.quote(tname))
         steps = [orm.Migration("0001_create", orm.CreateTables(ParentV1, ChildV1))]
         self.assertEqual(orm.apply_migrations(steps, db), ["0001_create"])
@@ -461,7 +461,7 @@ class Suite:
         ParentV4.objects.create(label="x" * 100)                          # widened column
         ParentV4.objects.create(label=None)                               # now nullable
         q = db.dialect.quote
-        self.assertEqual(db.execute("SELECT COUNT(*) FROM %s" % q("mig_kids")).rows[0][0], 1)  # no cascade fired
+        self.assertEqual(db.query_value("SELECT COUNT(*) FROM %s" % q("mig_kids")), 1)  # no cascade fired
         self.assertEqual(orm.diff([ParentV4], db), {"missing_tables": [], "missing_columns": {}, "extra_columns": {}})
         self.assertEqual(orm.diff([ParentV1], db)["missing_columns"], {"mig_parents": ["title", "qty"]})
         self.assertEqual(orm.diff([ParentV1], db)["extra_columns"], {"mig_parents": ["label"]})
@@ -472,7 +472,7 @@ class Suite:
         self.assertEqual(ParentV4.objects.get(id=p.id).label, "first")   # rename rolled back
         self.assertNotIn("0006_bad", orm.QuerySet(orm._AppliedMigration, db).values_list("name", flat=True))
         for tname in MIG_TABLES:
-            if db.execute(db.dialect.columns_sql(), [tname]).rows:
+            if db._execute(db.dialect.columns_sql(), [tname]).rows:
                 db.execute("DROP TABLE %s" % q(tname))
 
     def test_migration_files(self):
@@ -481,7 +481,7 @@ class Suite:
 
         def clear():
             for tname in tables:
-                if db.execute(db.dialect.columns_sql(), [tname]).rows:
+                if db._execute(db.dialect.columns_sql(), [tname]).rows:
                     db.execute("DROP TABLE %s" % q(tname))
 
         def names():
@@ -517,7 +517,7 @@ class Suite:
         path = orm.make_migration(v1, "retire_old", d, empty=True)
         with open(path) as f:
             text = f.read()
-        with open(path, "w") as f:  # named parameters, as in db.query()
+        with open(path, "w") as f:  # named parameters, as in db.execute()
             f.write(text.replace("up = [\n]", "up = [\n"
                     "    orm.RunSQL('UPDATE mf_tickets SET status_id = :new WHERE status_id = :old', new='open', old='old'),\n"
                     "    orm.RunSQL('DELETE FROM mf_statuses WHERE code = :old', old='old'),\n]"))
@@ -554,7 +554,7 @@ class Suite:
     def test_migration_file_edited_into_a_rename(self):
         db = self.db
         for tname in ("mf_ix", "orm_migrations"):
-            if db.execute(db.dialect.columns_sql(), [tname]).rows:
+            if db._execute(db.dialect.columns_sql(), [tname]).rows:
                 db.execute("DROP TABLE %s" % db.dialect.quote(tname))
         d = os.path.join(tempfile.mkdtemp(), "migrations")
         orm.make_migration([IxV1], path=d)
@@ -581,7 +581,7 @@ class Suite:
         self.assertEqual(orm.downgrade(d, db), ["0002_two"])
         self.assertEqual(IxV1.objects.get().name, "keep")
         self.assertEqual(orm.downgrade(d, db, to="base"), ["0001_initial"])
-        self.assertEqual(db.execute(db.dialect.columns_sql(), ["mf_ix"]).rows, [])
+        self.assertEqual(db._execute(db.dialect.columns_sql(), ["mf_ix"]).rows, [])
         self.assertEqual(orm.upgrade(d, db), ["0001_initial", "0002_two"])
         for tname in ("mf_ix", "orm_migrations"):
             db.execute("DROP TABLE %s" % db.dialect.quote(tname))
@@ -591,36 +591,36 @@ class Suite:
         books = q("books")
         sql = "SELECT %s FROM %s WHERE author_id = :a AND title IN (:titles) AND title <> ':a' ORDER BY %s" % (
             q("title"), books, q("title"))
-        self.assertEqual(orm.query(sql, a=self.ann, titles=["Go 100%", "Rust_book", "Zig"]),
+        self.assertEqual(self.db.query(sql, a=self.ann, titles=["Go 100%", "Rust_book", "Zig"]),
                          [{"title": "Go 100%"}, {"title": "Rust_book"}])   # instance -> its pk; list -> IN
         self.assertEqual(self.db.query_value("SELECT COUNT(*) FROM %s WHERE title = :t" % books, t="x' OR '1'='1"),
                          0)                                                # values are bound, never pasted
         with self.assertRaises(ValueError):
-            orm.query(sql, a=1)                                            # :titles missing
+            self.db.query(sql, a=1)                                            # :titles missing
         with self.assertRaises(ValueError):
-            orm.query(sql, a=1, titles=["x"], typo=2)                      # :typo not in the SQL
+            self.db.query(sql, a=1, titles=["x"], typo=2)                      # :typo not in the SQL
         with self.assertRaises(ValueError):
-            orm.query(sql, a=1, titles=[])
+            self.db.query(sql, a=1, titles=[])
         one = "SELECT %s AS t, %s AS p FROM %s WHERE %s = :t" % (q("title"), q("pages"), books, q("title"))
-        self.assertEqual(orm.query_one(one, t="Zig"), {"t": "Zig", "p": None})
-        self.assertIsNone(orm.query_one(one, t="nope"))
-        self.assertIsNone(orm.query_value("SELECT %s FROM %s WHERE %s = :t" % (q("pages"), books, q("title")), t="nope"))
+        self.assertEqual(self.db.query_one(one, t="Zig"), {"t": "Zig", "p": None})
+        self.assertIsNone(self.db.query_one(one, t="nope"))
+        self.assertIsNone(self.db.query_value("SELECT %s FROM %s WHERE %s = :t" % (q("pages"), books, q("title")), t="nope"))
         with self.assertRaises(orm.MultipleObjectsReturned):
-            orm.query_one("SELECT %s FROM %s" % (q("title"), books))
+            self.db.query_one("SELECT %s FROM %s" % (q("title"), books))
         with self.assertRaises(orm.MultipleObjectsReturned):
-            orm.query_value("SELECT %s FROM %s" % (q("title"), books))
+            self.db.query_value("SELECT %s FROM %s" % (q("title"), books))
         with self.assertRaises(ValueError):
-            orm.query_value(one, t="Zig")                                  # two columns
+            self.db.query_value(one, t="Zig")                                  # two columns
         with self.assertRaises(ValueError):                                # two columns both named "id"
-            orm.query("SELECT b.%s, a.%s FROM %s b JOIN %s a ON a.%s = b.%s" % (
+            self.db.query("SELECT b.%s, a.%s FROM %s b JOIN %s a ON a.%s = b.%s" % (
                 q("id"), q("id"), books, q("authors"), q("id"), q("author_id")))
-        upd = orm.query("UPDATE %s SET %s = :p WHERE %s = :a" % (books, q("pages"), q("author_id")), p=5, a=self.ann)
-        self.assertEqual((upd, upd.rowcount), ([], 2))
+        self.assertEqual(self.db.execute("UPDATE %s SET %s = :p WHERE %s = :a" % (books, q("pages"), q("author_id")),
+                                         p=5, a=self.ann), 2)            # writes return the rows changed
 
     def test_preconditions(self):
         db, q = self.db, self.db.dialect.quote
         for tname in ("mf_pre", "orm_migrations"):
-            if db.execute(db.dialect.columns_sql(), [tname]).rows:
+            if db._execute(db.dialect.columns_sql(), [tname]).rows:
                 db.execute("DROP TABLE %s" % q(tname))
         orm.migrate([PRE], db)  # the database already has the table that 0001 creates
         count = "SELECT COUNT(*) FROM %s" % q("mf_pre")
@@ -636,14 +636,14 @@ class Suite:
         self.assertEqual(orm.upgrade(steps[:3], db), ["0001_create", "0003_fill"])
         self.assertEqual(orm.upgrade(steps[:3], db), [])                      # 0002 stays pending
         self.assertEqual(list(orm.upgrade(steps[:3], db, dry_run=True)), ["0002_later"])
-        self.assertEqual(db.execute(count).rows[0][0], 1)
+        self.assertEqual(db.query_value(count), 1)
         with self.assertRaises(orm.PreconditionFailed):
             orm.upgrade(steps, db)
         self.assertNotIn("0004_halt", orm._applied(db))
         self.assertEqual(orm.downgrade(steps, db, dry_run=True, to="base"),
                          {"0003_fill": ["DELETE FROM %s" % q("mf_pre")], "0001_create": []})
         self.assertEqual(orm.downgrade(steps, db, to="base"), ["0003_fill", "0001_create"])
-        self.assertEqual(db.execute(count).rows[0][0], 0)                     # the table 0001 never made is kept
+        self.assertEqual(db.query_value(count), 0)                     # the table 0001 never made is kept
         self.assertEqual(orm._applied(db), {})
         with self.assertRaises(ValueError):
             orm.Migration("x", on_fail="warn")

@@ -478,7 +478,7 @@ class DatabaseForkTests(unittest.TestCase):
         os.waitpid(pid, 0)
         self.assertEqual(os.read(r, 1), b"1")
         self.assertIs(db._conn(), mine)
-        self.assertEqual(db.execute("select count(*) from t").rows, [[1]])
+        self.assertEqual(db.query_value("select count(*) from t"), 1)
 
     def test_fail_fast_while_the_database_is_down(self):
         import psycopg

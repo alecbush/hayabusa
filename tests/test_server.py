@@ -135,7 +135,7 @@ DB = orm.Database("postgresql://bench_scram:s3cret-scram@127.0.0.1:5433/postgres
 
 @app.get("/db")
 def db(c):
-    return c.json(DB.execute("select count(*) from items").rows[0][0])
+    return c.json(DB.query_value("select count(*) from items"))
 
 
 STREAM_MARK = "/tmp/hayabusa_stream_closed"
@@ -557,7 +557,7 @@ class Database(unittest.TestCase):
         with self.assertRaises(orm.DatabaseError):
             db.execute("select pg_sleep(3)")
         self.assertLess(time.time() - t0, 1.5)
-        self.assertEqual(db.execute("select 1").rows, [[1]])  # the connection survives the cancel
+        self.assertEqual(db.query_value("select 1"), 1)  # the connection survives the cancel
         db.close()
 
     def test_default_workers_respects_cpu_quota(self):
