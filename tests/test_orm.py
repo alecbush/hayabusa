@@ -4,6 +4,7 @@ import datetime as dt
 import decimal
 import os
 import tempfile
+import time
 import unittest
 import uuid
 
@@ -757,6 +758,117 @@ class Integration(unittest.TestCase):
         self.assertEqual(app.request("/obj")[0], 200)
         orm.drop_tables(MODELS, db)
         db.close()
+
+
+class ConnectionLimitTests(unittest.TestCase):
+    """?max_connections=N: a process opens at most N connections, whatever its thread count"""
+
+    def run_threads(self, db, n, fn):
+        import threading
+        errors = []
+
+        def work(i):
+            try:
+                fn(i)
+            except Exception as e:
+                errors.append(e)
+        ts = [threading.Thread(target=work, args=(i,)) for i in range(n)]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+        return errors
+
+    def check_limit(self, url, sep):
+        db = orm.Database(url + sep + "max_connections=3")
+        db.execute("DROP TABLE IF EXISTS lim_t")
+        db.execute("CREATE TABLE lim_t (n integer)")
+        seen, most = set(), [0]
+
+        def fn(i):
+            for j in range(15):
+                with db.transaction():  # the connection must stay this thread's for the whole block
+                    c = db._tl.h.c
+                    seen.add(id(c))
+                    most[0] = max(most[0], len(db._held))
+                    db.execute("INSERT INTO lim_t (n) VALUES (:n)", n=i)
+                    self.assertIs(db._tl.h.c, c)
+                db.query_value("SELECT COUNT(*) FROM lim_t")
+        self.assertEqual(self.run_threads(db, 12, fn), [])
+        self.assertEqual(db.query_value("SELECT COUNT(*) FROM lim_t"), 180)
+        self.assertLessEqual(most[0], 3)
+        self.assertLessEqual(len(seen), 3)  # connections are reused, not reopened
+        self.assertFalse([h for h in db._held if h.busy])
+        db.execute("DROP TABLE lim_t")
+        return db
+
+    def test_sqlite(self):
+        import tempfile
+        self.check_limit("sqlite:///" + os.path.join(tempfile.mkdtemp(), "lim.db").replace(os.sep, "/"), "?").close()
+
+    @needs_pg
+    def test_postgres(self):
+        db = self.check_limit("postgresql://postgres@127.0.0.1:5433/postgres", "?")
+        pids = set()
+        self.assertEqual(self.run_threads(db, 12, lambda i: pids.add(db.query_value("SELECT pg_backend_pid()"))), [])
+        self.assertLessEqual(len(pids), 3)  # counted by the server
+
+    def test_waits_then_fails_when_every_connection_is_in_use(self):
+        import tempfile
+        import threading
+        path = os.path.join(tempfile.mkdtemp(), "lim.db").replace(os.sep, "/")
+        db = orm.Database("sqlite:///%s?max_connections=1&pool_timeout=0.3" % path)
+        inside, leave = threading.Event(), threading.Event()
+
+        def hold():
+            with db.transaction():
+                inside.set()
+                leave.wait(5)
+        t = threading.Thread(target=hold)
+        t.start()
+        inside.wait(5)
+        with self.assertRaises(orm.DatabaseError):
+            db.query_value("SELECT 1")
+        threading.Timer(0.1, leave.set).start()  # freed while we wait: the query goes through
+        self.assertEqual(db.query_value("SELECT 1"), 1)
+        t.join()
+        self.assertEqual(db.query_value("SELECT 1"), 1)  # and a connection whose thread has ended is taken over
+
+
+@needs_pg
+class MigrationLockTests(unittest.TestCase):
+    def test_servers_that_migrate_at_once_take_turns(self):
+        import threading
+        url = "postgresql://postgres@127.0.0.1:5433/postgres"
+        setup = orm.Database(url)
+        for tname in ("lock_t", "orm_migrations"):
+            setup.execute("DROP TABLE IF EXISTS %s" % tname)
+        running, overlap = [0], [0]
+
+        def slow(db):
+            running[0] += 1
+            overlap[0] = max(overlap[0], running[0])
+            time.sleep(0.4)
+            db.execute("CREATE TABLE lock_t (n integer)")  # a second run would fail here
+            running[0] -= 1
+        steps = [orm.Migration("0001_slow", orm.RunPython(slow))]
+        applied, errors = [], []
+
+        def server():  # its own Database: separate connections, like separate servers
+            db = orm.Database(url)
+            try:
+                applied.extend(orm.upgrade(steps, db))
+            except Exception as e:
+                errors.append(e)
+            finally:
+                db.close()
+        ts = [threading.Thread(target=server) for _ in range(4)]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+        self.assertEqual((errors, applied, overlap[0]), ([], ["0001_slow"], 1))
+        self.assertTrue(setup.query_value("SELECT pg_try_advisory_lock(4841424142555341)"))  # released at the end
+        setup.execute("SELECT pg_advisory_unlock(4841424142555341)")
+        for tname in ("lock_t", "orm_migrations"):
+            setup.execute("DROP TABLE IF EXISTS %s" % tname)
+        setup.close()
 
 
 class SQLiteTests(Suite, unittest.TestCase):

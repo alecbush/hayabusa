@@ -138,6 +138,10 @@ class Dialect:
         """-> SQL returning one row per column name of table $1 in the current schema"""
         raise NotImplementedError
 
+    # one migration run at a time: try_lock returns one row, true when this session got the lock, and never
+    # waits; the lock belongs to the session, not a transaction. None: the database has no such lock.
+    try_lock = unlock = None
+
     def savepoint(self, name):
         return "SAVEPOINT %s" % name
 
@@ -163,6 +167,8 @@ class Dialect:
 
 class PostgresDialect(Dialect):
     name = "postgresql"
+    try_lock = "SELECT pg_try_advisory_lock(4841424142555341)"  # any fixed key; advisory locks are per database
+    unlock = "SELECT pg_advisory_unlock(4841424142555341)"
     ilike = True
     # psycopg decodes every one of these itself (timestamps arrive in UTC: the session time zone)
     native = frozenset({"int", "bigint", "float", "text", "bool", "date", "time", "json", "bytes", "uuid", "decimal",
@@ -233,6 +239,8 @@ class SQLiteDialect(Dialect):
 
 class MySQLDialect(Dialect):
     name = "mysql"
+    try_lock = "SELECT GET_LOCK(CONCAT('hayabusa_migrate:', DATABASE()), 0)"  # lock names are server-wide
+    unlock = "SELECT RELEASE_LOCK(CONCAT('hayabusa_migrate:', DATABASE()))"
     supports_returning = False
     no_limit = 18446744073709551615
 
@@ -274,6 +282,10 @@ class MySQLDialect(Dialect):
 
 class MSSQLDialect(Dialect):
     name = "mssql"
+    try_lock = ("SET NOCOUNT ON; DECLARE @r int; EXEC @r = sp_getapplock @Resource = 'hayabusa_migrate', "
+                "@LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = 0; "
+                "SELECT CASE WHEN @r >= 0 THEN 1 ELSE 0 END")
+    unlock = "EXEC sp_releaseapplock @Resource = 'hayabusa_migrate', @LockOwner = 'Session'"
     supports_returning = False   # uses OUTPUT INSERTED.* instead
 
     def quote(self, ident):
@@ -391,6 +403,14 @@ class Result:
         self.columns, self.rows, self.rowcount, self.lastrowid = columns, rows, rowcount, lastrowid
 
 
+class _Held:
+    """one thread's connection. busy counts the statements, transactions and pins using it right now."""
+    __slots__ = ("c", "busy", "thread")
+
+    def __init__(self):
+        self.c, self.busy, self.thread = None, 0, threading.current_thread()
+
+
 class Database:
     """one database: a URL, a dialect, and one connection per thread"""
 
@@ -400,6 +420,10 @@ class Database:
         self.scheme = u.scheme.split("+")[0]
         self.options = dict(parse_qsl(u.query), **options)
         self._tl = threading.local()
+        self._max = int(self.options.get("max_connections", 0))  # per process; 0 = one per thread, no limit
+        self._wait = float(self.options.get("pool_timeout", 5))
+        self._cv = threading.Condition()
+        self._held = set()  # with max_connections: the threads that hold (or are opening) a connection
         self.models = []  # the models bound to this database, in the order bind() got them
         self._down_until = 0.0
         if hasattr(os, "register_at_fork"):  # a forked worker must not talk on its parent's connection
@@ -432,7 +456,9 @@ class Database:
         if self.scheme == "sqlite":
             import sqlite3
             path = u.path[1:] if u.path.startswith("/") else u.path   # sqlite:///rel.db, sqlite:////abs.db
-            c = sqlite3.connect(path or ":memory:", timeout=float(o.get("timeout", 5)), isolation_level=None)
+            # with max_connections an idle connection moves between threads; only one uses it at a time
+            c = sqlite3.connect(path or ":memory:", timeout=float(o.get("timeout", 5)), isolation_level=None,
+                                check_same_thread=not self._max)
             c.execute("PRAGMA foreign_keys = ON")
             if o.get("journal_mode", "wal") and path not in ("", ":memory:"):
                 c.execute("PRAGMA journal_mode = %s" % ("WAL" if o.get("journal_mode", "wal") == "wal" else "DELETE"))
@@ -461,32 +487,107 @@ class Database:
     def _forget(self):
         # after fork, in the child: drop the inherited connection without closing it (closing would send
         # a goodbye on the socket the parent still uses); the next query opens a fresh one
-        self._inherited = getattr(self._tl, "c", None)
+        h = getattr(self._tl, "h", None)
+        self._inherited = h.c if h is not None else None
         self._tl = threading.local()
+        self._cv = threading.Condition()  # the parent's may have been held by a thread that does not exist here
+        self._held = set()
+
+    def _connect(self):
+        if time.monotonic() < self._down_until:  # the server just refused or timed out: don't make
+            raise DatabaseError("database unavailable (recent connect failure)")  # every request wait for it
+        try:
+            return self._open()
+        except Exception:
+            self._down_until = time.monotonic() + FAIL_FAST_SECONDS
+            raise
 
     def _conn(self):
-        c = getattr(self._tl, "c", None)
-        if c is None or getattr(c, "broken", False):
-            if c is not None:
+        """-> this thread's connection, opened on first use. With max_connections the caller must call
+        _release() when done: between uses another thread may take the connection over."""
+        tl = self._tl
+        h = getattr(tl, "h", None)
+        if h is None:
+            h = tl.h = _Held()
+            tl.depth = 0
+        if not self._max:
+            c = h.c
+            if c is None or getattr(c, "broken", False):
+                if c is not None:
+                    with contextlib.suppress(Exception):
+                        c.close()
+                    h.c = None
+                c = h.c = self._connect()
+                tl.depth = 0
+            return c
+        with self._cv:
+            if h.c is not None and getattr(h.c, "broken", False):
                 with contextlib.suppress(Exception):
-                    c.close()
-            if time.monotonic() < self._down_until:  # the server just refused or timed out: don't make
-                raise DatabaseError("database unavailable (recent connect failure)")  # every request wait for it
-            try:
-                c = self._tl.c = self._open()
-            except Exception:
-                self._tl.c = None
-                self._down_until = time.monotonic() + FAIL_FAST_SECONDS
-                raise
-            self._tl.depth = 0
-        return c
+                    h.c.close()
+                h.c = None
+                self._held.discard(h)
+            end = time.monotonic() + self._wait
+            while h.c is None:
+                if len(self._held) < self._max:
+                    self._held.add(h)  # reserves the place; the connection is opened below, outside the lock
+                    break
+                v = next((v for v in self._held if not v.busy or not v.thread.is_alive()), None)
+                if v is not None:  # an idle connection, or one whose thread ended: take it over
+                    self._held.discard(v)
+                    self._held.add(h)
+                    c, v.c = v.c, None
+                    if v.busy and c is not None:  # its thread died in mid-use: the session state is unknown
+                        with contextlib.suppress(Exception):
+                            c.close()
+                        c = None
+                    h.c = c
+                    break
+                left = end - time.monotonic()
+                if left <= 0:
+                    raise DatabaseError("no free database connection after %g s (max_connections=%d)"
+                                        % (self._wait, self._max))
+                self._cv.wait(left)
+            h.busy += 1
+            if h.c is not None:
+                return h.c
+        try:
+            h.c = self._connect()
+        except BaseException:
+            with self._cv:
+                h.busy -= 1
+                self._held.discard(h)
+                self._cv.notify()
+            raise
+        tl.depth = 0
+        return h.c
+
+    def _release(self):
+        if self._max:
+            with self._cv:
+                h = self._tl.h
+                h.busy -= 1
+                if not h.busy:
+                    self._cv.notify()
+
+    @contextlib.contextmanager
+    def _pin(self):
+        """keep this thread on one connection for the block: session state (locks, PRAGMAs) lives on it"""
+        self._conn()
+        try:
+            yield
+        finally:
+            self._release()
 
     def close(self):
-        c = getattr(self._tl, "c", None)
-        if c is not None:
-            with contextlib.suppress(Exception):
-                c.close()
-            self._tl.c = None
+        h = getattr(self._tl, "h", None)
+        if h is not None and h.c is not None:
+            with self._cv:
+                with contextlib.suppress(Exception):
+                    h.c.close()
+                h.c = None
+                if not h.busy:  # in use: the place stays reserved for the reconnect
+                    self._held.discard(h)
+                    self._cv.notify()
 
     # -- execution ------------------------------------------------------------
     @property
@@ -498,62 +599,66 @@ class Database:
     def _execute(self, sql, params=()):
         """run SQL with the database's own placeholders and a list of values -> Result"""
         c = self._conn()
-        cur = c.cursor()
         try:
-            cur.execute(sql, list(params))
-            pr = getattr(cur, "pgresult", None)
-            if pr is not None:  # psycopg: its description builds a Column object per column on every access
-                names = [pr.fname(i).decode() for i in range(pr.nfields)]
-            else:
-                names = [d[0].lower() if self.scheme == "oracle" else d[0] for d in cur.description or ()]
-            rows = [list(r) for r in cur.fetchall()] if names else []
-            res = Result(names, rows, cur.rowcount, getattr(cur, "lastrowid", None))
-        except Exception as e:
+            cur = c.cursor()
+            try:
+                cur.execute(sql, list(params))
+                pr = getattr(cur, "pgresult", None)
+                if pr is not None:  # psycopg: its description builds a Column object per column on every access
+                    names = [pr.fname(i).decode() for i in range(pr.nfields)]
+                else:
+                    names = [d[0].lower() if self.scheme == "oracle" else d[0] for d in cur.description or ()]
+                rows = [list(r) for r in cur.fetchall()] if names else []
+                res = Result(names, rows, cur.rowcount, getattr(cur, "lastrowid", None))
+            except Exception as e:
+                if getattr(self._tl, "depth", 0) == 0 and not self._explicit_tx:
+                    with contextlib.suppress(Exception):
+                        c.rollback()
+                if _is_disconnect(e):
+                    self.close()  # reconnect on next use
+                # psycopg appends DETAIL and CONTEXT lines to str(e): keep the server's one-line message
+                raise _classify(getattr(getattr(e, "diag", None), "message_primary", None) or str(e), e) from None
+            finally:
+                with contextlib.suppress(Exception):
+                    cur.close()
             if getattr(self._tl, "depth", 0) == 0 and not self._explicit_tx:
-                with contextlib.suppress(Exception):
-                    c.rollback()
-            if _is_disconnect(e):
-                with contextlib.suppress(Exception):
-                    c.close()
-                self._tl.c = None  # reconnect on next use
-            # psycopg appends DETAIL and CONTEXT lines to str(e): keep the server's one-line message
-            raise _classify(getattr(getattr(e, "diag", None), "message_primary", None) or str(e), e) from None
+                c.commit()  # outside a transaction every statement commits by itself
+            return res
         finally:
-            with contextlib.suppress(Exception):
-                cur.close()
-        if getattr(self._tl, "depth", 0) == 0 and not self._explicit_tx:
-            c.commit()  # outside a transaction every statement commits by itself
-        return res
+            self._release()
 
     @contextlib.contextmanager
     def transaction(self):
         """with db.transaction(): ... commit on success, roll back on exception. Nests via savepoints."""
         c = self._conn()
-        depth = self._tl.depth
-        explicit = self._explicit_tx
-        if depth == 0:
-            if explicit:
-                self.execute_raw("BEGIN")
-        else:
-            self.execute_raw(self.dialect.savepoint("sp%d" % depth))
-        self._tl.depth = depth + 1
         try:
-            yield self
-        except BaseException:
+            depth = self._tl.depth
+            explicit = self._explicit_tx
+            if depth == 0:
+                if explicit:
+                    self.execute_raw("BEGIN")
+            else:
+                self.execute_raw(self.dialect.savepoint("sp%d" % depth))
+            self._tl.depth = depth + 1
+            try:
+                yield self
+            except BaseException:
+                self._tl.depth = depth
+                if depth == 0:
+                    with contextlib.suppress(Exception):  # a dead connection has nothing to roll back
+                        self.execute_raw("ROLLBACK") if explicit else c.rollback()
+                else:
+                    self.execute_raw(self.dialect.rollback_to("sp%d" % depth))
+                raise
             self._tl.depth = depth
             if depth == 0:
-                with contextlib.suppress(Exception):  # a dead connection has nothing to roll back
-                    self.execute_raw("ROLLBACK") if explicit else c.rollback()
+                self.execute_raw("COMMIT") if explicit else c.commit()
             else:
-                self.execute_raw(self.dialect.rollback_to("sp%d" % depth))
-            raise
-        self._tl.depth = depth
-        if depth == 0:
-            self.execute_raw("COMMIT") if explicit else c.commit()
-        else:
-            rel = self.dialect.release("sp%d" % depth)
-            if rel:
-                self.execute_raw(rel)
+                rel = self.dialect.release("sp%d" % depth)
+                if rel:
+                    self.execute_raw(rel)
+        finally:
+            self._release()
 
     def bind(self, models):
         """make these models (and their many-to-many link tables) use this database: db.bind([Author, Book]).
@@ -622,9 +727,13 @@ class Database:
         return self._execute("".join(out), args)
 
     def execute_raw(self, sql):
-        cur = self._conn().cursor()
-        cur.execute(sql)
-        cur.close()
+        c = self._conn()
+        try:
+            cur = c.cursor()
+            cur.execute(sql)
+            cur.close()
+        finally:
+            self._release()
 
 
 def _is_disconnect(e):
@@ -2628,6 +2737,31 @@ def _run(db, name, ops, up):
             db.execute_raw("PRAGMA foreign_keys = ON")
 
 
+MIGRATION_LOCK_WAIT = 600.0  # seconds upgrade()/downgrade() wait for another server's migration run to end
+
+
+@contextlib.contextmanager
+def _migration_lock(db):
+    """one upgrade()/downgrade() at a time per database, across processes and servers: servers that all
+    migrate on start take turns, and the later ones find nothing left to do. PostgreSQL, MySQL and SQL
+    Server only; the lock is the session's, so a run that dies releases it."""
+    d = db.dialect
+    with db._pin():
+        if d.try_lock is None:
+            yield
+            return
+        end = time.monotonic() + MIGRATION_LOCK_WAIT
+        while not db._execute(d.try_lock).rows[0][0]:  # polled: a blocking wait would hit query_timeout
+            if time.monotonic() > end:
+                raise DatabaseError("another migration run still holds the lock after %g s" % MIGRATION_LOCK_WAIT)
+            time.sleep(0.5)
+        try:
+            yield
+        finally:
+            with contextlib.suppress(Exception):  # a lost connection has already released it
+                db._execute(d.unlock)
+
+
 def upgrade(migrations, db, dry_run=False, to=None):
     """apply each migration not yet recorded, in order -> names applied (or, with dry_run, {name: [sql]}).
     migrations is a list of Migration or the path of a folder of migration files; `to` stops after that one.
@@ -2638,24 +2772,28 @@ def upgrade(migrations, db, dry_run=False, to=None):
     migs = _load(migrations)
     if to is not None:
         migs = migs[:migs.index(_find(migs, to)) + 1]
-    done = _applied(db)
-    pending = [m for m in migs if m.name not in done]
     if dry_run:
-        return {m.name: [s for op in m.operations for s in op.sql(db)] for m in pending}
+        done = _applied(db)
+        return {m.name: [s for op in m.operations for s in op.sql(db)] for m in migs if m.name not in done}
     out = []
-    for m in pending:
-        failed = next((p for p in m.pre if not p(db)), None)
-        if failed is None:
-            _run(db, m.name, m.operations, True)
-        elif m.on_fail == "halt":
-            raise PreconditionFailed("migration %s: precondition %r is false" % (m.name, failed))
-        elif m.on_fail == "skip":
-            _log.warning("migration %s skipped: precondition %r is false", m.name, failed)
-            continue
-        else:
-            _log.warning("migration %s marked as applied without running: precondition %r is false", m.name, failed)
-            _AppliedMigration(name=m.name, ran=False).save(db)
-        out.append(m.name)
+    with _migration_lock(db):
+        done = _applied(db)  # read under the lock: another server may just have applied some
+        for m in migs:
+            if m.name in done:
+                continue
+            failed = next((p for p in m.pre if not p(db)), None)
+            if failed is None:
+                _run(db, m.name, m.operations, True)
+            elif m.on_fail == "halt":
+                raise PreconditionFailed("migration %s: precondition %r is false" % (m.name, failed))
+            elif m.on_fail == "skip":
+                _log.warning("migration %s skipped: precondition %r is false", m.name, failed)
+                continue
+            else:
+                _log.warning("migration %s marked as applied without running: precondition %r is false",
+                             m.name, failed)
+                _AppliedMigration(name=m.name, ran=False).save(db)
+            out.append(m.name)
     return out
 
 
@@ -2668,17 +2806,18 @@ def downgrade(migrations, db, dry_run=False, to=None):
     migration, which stays applied; to="base" reverts all. Nothing runs if one of them has no `down`."""
     db = _db(db)
     migs = _load(migrations)
-    done = _applied(db)
-    todo = [m for m in (migs if to in (None, "base") else migs[migs.index(_find(migs, to)) + 1:]) if m.name in done]
-    todo = todo[::-1][:1] if to is None else todo[::-1]
-    for m in todo:
-        if m.down is None and done[m.name]:
-            raise ValueError("migration %s has no down operations: it cannot be reverted" % m.name)
-    if dry_run:  # (a migration marked as applied only loses its record)
-        return {m.name: [s for op in m.down for s in op.sql(db)] if done[m.name] else [] for m in todo}
-    for m in todo:
-        _run(db, m.name, m.down if done[m.name] else (), False)
-    return [m.name for m in todo]
+    with contextlib.nullcontext() if dry_run else _migration_lock(db):
+        done = _applied(db)
+        todo = [m for m in (migs if to in (None, "base") else migs[migs.index(_find(migs, to)) + 1:]) if m.name in done]
+        todo = todo[::-1][:1] if to is None else todo[::-1]
+        for m in todo:
+            if m.down is None and done[m.name]:
+                raise ValueError("migration %s has no down operations: it cannot be reverted" % m.name)
+        if dry_run:  # (a migration marked as applied only loses its record)
+            return {m.name: [s for op in m.down for s in op.sql(db)] if done[m.name] else [] for m in todo}
+        for m in todo:
+            _run(db, m.name, m.down if done[m.name] else (), False)
+        return [m.name for m in todo]
 
 
 # =====================================================================================================

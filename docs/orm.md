@@ -206,6 +206,7 @@ The block commits when it ends and rolls back if an exception leaves it. Blocks 
 - A connection that breaks is replaced on the next query. Queries are never retried automatically, because repeating a write is not always safe.
 - After a failed connection attempt, further attempts fail at once for two seconds with `orm.DatabaseError` instead of each request waiting for the timeout. This keeps the site responsive while the database is down.
 - PostgreSQL URLs accept `connect_timeout` (default 5 seconds, at least 2), `query_timeout` (default 10 seconds) and `sslmode` (`disable`, `require`, `verify-full`) as query parameters. Use `sslmode=verify-full` across any network you do not control; it checks the server's certificate against the system's certificate authorities unless `sslrootcert` names a file. `query_timeout` makes the server cancel a statement that runs longer, and TCP keepalives drop a connection whose server no longer answers.
+- By default a process opens one connection per thread that queries: up to `threads + 1` per worker (65 with the default `threads=64`). Add `max_connections=N` to the URL to cap what one worker process opens: `postgresql://app@db/app?max_connections=10`. A thread keeps its connection while a statement or a `db.transaction()` block runs; in between, another thread may take it over, so connections are shared without being reopened. When all N are in use, a query waits up to `pool_timeout` seconds (default 5) and then raises `orm.DatabaseError`. The database must allow `servers x workers x N` connections in total.
 - With SQLite, use a file. `sqlite:///:memory:` gives every thread its own separate empty database.
 
 To use more than one database, bind each group of models to its own `orm.Database`. For a single query on another database, pass it: `Book.objects.using(replica).filter(...)`, `book.save(db=archive)`.
@@ -262,6 +263,8 @@ What the generator detects: new and dropped tables, new and dropped columns, cha
 Reverting a dropped column or table brings back the structure, not the data.
 
 From Python, the same functions are `orm.make_migration(db.models, name)`, `orm.upgrade("migrations", db)` and `orm.downgrade("migrations", db)`. Once a project has migration files, call `orm.upgrade("migrations", db)` where it called `orm.migrate(db.models)`, or run `hayabusa migrate` as a release step.
+
+Only one `upgrade` or `downgrade` runs at a time per database. On PostgreSQL, MySQL and SQL Server a database lock makes servers that migrate on start take turns: the first applies the files, the others wait (up to `orm.MIGRATION_LOCK_WAIT`, 600 seconds) and then find nothing to do. SQLite and Oracle have no such lock: run migrations from one place there.
 
 ### Data migrations
 
