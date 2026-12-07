@@ -43,6 +43,15 @@ class TemplateTests(unittest.TestCase):
         r = template("{{ a }}|{{! a }}|{{ n }}|{% if n > 1 %}big{% else %}small{% end %}")
         self.assertEqual(r(a="<b>&\"'", n=2), "&lt;b&gt;&amp;&quot;&#x27;|<b>&\"'|2|big")
 
+    def test_json_filter(self):
+        r = template("<script>var d = {{ d | json }};</script>")
+        out = r(d={"s": "</script><!--&", "n": [1, None], "u": "\u2028é"})
+        self.assertNotIn("</script><", out[:-9])
+        self.assertEqual(out, '<script>var d = {"s": "\\u003c/script\\u003e\\u003c!--\\u0026", '
+                              '"n": [1, null], "u": "\\u2028\\u00e9"};</script>')
+        self.assertEqual(template("{{! d|json }}")(d="x"), '"x"')
+        self.assertEqual(template("{{ a | b }}")(a=1, b=2), "3")  # any other | is Python's or
+
     def test_text_and_values_join_into_one_string(self):
         # each run of text and {{ }} is built with one "%s" format: a literal % or %s in the text stays as written
         self.assertEqual(template("100% {{ a }} %s {{! b }}%d")(a="<x>", b="<y>"), "100% &lt;x&gt; %s <y>%d")

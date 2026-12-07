@@ -14,6 +14,7 @@ def home(c):
 |---|---|
 | `{{ expr }}` | output the value, HTML-escaped |
 | `{{! expr }}` | output the value as it is, for HTML you trust |
+| `{{ expr \| json }}` | output the value as JSON, safe inside `<script>` |
 | `{% for x in xs %} ... {% end %}` | a loop |
 | `{% if a %} ... {% elif b %} ... {% else %} ... {% end %}` | a condition |
 | `{% include "nav.html" %}` | paste another file here |
@@ -71,7 +72,13 @@ A block the child does not mention keeps the parent's content. A child can itsel
 
 `{{! }}` does not escape. Use it only for HTML your own code produced.
 
-Escaping does not make a value safe inside `<script>`, inside a `style`, or as a whole URL. To hand data to a script, put it in a data attribute or fetch it as JSON.
+Escaping does not make a value safe inside `<script>`, inside a `style`, or as a whole URL. To hand data to a script, use the `json` filter:
+
+```html
+<script>const posts = {{ posts | json }};</script>
+```
+
+`| json` writes the value as JSON with `<`, `>` and `&` turned into `\u` escapes, so a string such as `</script>` cannot end the script. Its output is for `<script>` only: in an attribute, use a plain `{{ }}` value instead. `json` is the only filter; any other `|` in an expression is Python's or.
 
 ## Trust
 

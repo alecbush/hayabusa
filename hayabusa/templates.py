@@ -2,6 +2,7 @@
 
     {{ expr }}                      output, HTML-escaped
     {{! expr }}                     raw output (only for HTML you trust)
+    {{ expr | json }}               JSON, safe inside <script> (not for attributes)
     {% for x in xs %} ... {% end %}             any Python for / if / elif / else / while header
     {% include "nav.html" %}                    paste another file
     {% extends "base.html" %}                   first tag of a child template
@@ -16,6 +17,7 @@
 Templates are trusted code (expressions run as Python): never build one from user input. Values are
 escaped on output, so user *data* is safe to pass in.
 """
+import json
 import os
 import re
 
@@ -25,6 +27,7 @@ _split = re.compile(r"(\{\{.*?\}\}|\{%.*?%\})", re.S).split
 _BLOCK = re.compile(r"\{%\s*(?:block\s+(\w+)|endblock)\s*%\}")
 _INCLUDE = re.compile(r'\{%\s*include\s+"([^"]+)"\s*%\}')
 _EXTENDS = re.compile(r'\s*\{%\s*extends\s+"([^"]+)"\s*%\}')
+_PIPE = re.compile(r"\|\s*json\s*$")  # only a known filter name: any other "|" is Python's or
 
 
 class TemplateError(Exception):
@@ -37,6 +40,14 @@ def _e(v):
     # html.escape(str(v)) written out: one call less on the hottest path of a render
     return (str(v).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
             .replace('"', "&quot;").replace("'", "&#x27;"))
+
+
+def _json(v):
+    # \u escapes keep "</script>" and "<!--" from ending the script; ensure_ascii covers U+2028/2029
+    return json.dumps(v).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+
+
+_e.json = _json  # reached as _e.json: no extra name to set on every render
 
 
 def template(src, name="template"):
@@ -56,7 +67,11 @@ def template(src, name="template"):
     for tok in _split(src):
         if tok.startswith("{{"):
             x = tok[2:-2].strip()
-            run.append((True, "str(%s)" % x[1:] if x[:1] == "!" else "_e(%s)" % x))
+            raw = x[:1] == "!"
+            if raw:
+                x = x[1:]
+            m = _PIPE.search(x)
+            run.append((True, "_e.json(%s)" % x[:m.start()] if m else ("str(%s)" if raw else "_e(%s)") % x))
         elif tok.startswith("{%"):
             flush()
             s = tok[2:-2].strip()
