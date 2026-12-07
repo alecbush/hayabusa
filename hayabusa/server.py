@@ -1090,14 +1090,22 @@ class Hayabusa:
         and the unsent response bytes (beyond it, readers stalled for a second are dropped, largest first);
         peak memory per worker is about 3 x max_buffered plus ~20 MB, so size containers for that.
         @threaded handlers and stream generators run on a pool of `threads` threads, so code that waits
-        there never blocks the loop. heartbeat = (shared array, index): the loop stamps it every second
-        so the master can replace a worker whose loop is stuck. orphaned() -> True once the master is gone."""
+        there never blocks the loop. heartbeat = (shared array, index, worker_timeout): the loop stamps it
+        every second so the master can replace a worker whose loop is stuck; shortly before that, the worker
+        prints every thread's stack to stderr to show where it hangs. orphaned() -> True once the master is gone."""
         self._freeze()
         self.access_log = access_log
         self._logbuf = []
         self._queue_timeout = request_timeout
+        dump_after = 0
         if heartbeat:
             heartbeat[0][heartbeat[1]] = time.monotonic()
+            if len(heartbeat) > 2 and heartbeat[2]:
+                import faulthandler
+                try:  # fires only if the loop stops stamping: the stack of a stuck worker, before the master kills it
+                    faulthandler.dump_traceback_later(dump_after := max(heartbeat[2] - 2, heartbeat[2] * 0.8))
+                except (AttributeError, ValueError, OSError):  # no usable stderr (pythonw, closed fd)
+                    dump_after = 0
         max_conn = max_conn or (500 if os.name == "nt" else 10000)  # Windows select() caps near 512 sockets
         stop = self._stop_flag
         if os.name != "nt":
@@ -1114,6 +1122,13 @@ class Hayabusa:
         import collections
         import queue
         import threading
+        if orphaned is not None:
+            def orphan_guard():  # the loop drains on its own once orphaned; a stuck loop never looks, so end it here
+                while not orphaned():
+                    time.sleep(1)
+                time.sleep(grace + 5)
+                os._exit(1)
+            threading.Thread(target=orphan_guard, name="hayabusa-orphan-guard", daemon=True).start()
         work = queue.SimpleQueue()
         pool = []  # started as needed, up to `threads`
         busy = 0   # jobs handed to the pool and not yet collected (only the loop thread touches it)
@@ -1268,6 +1283,8 @@ class Hayabusa:
                 for _ in pool:
                     work.put(None)
                 self._flush_log()
+                if dump_after:
+                    faulthandler.cancel_dump_traceback_later()
                 return
             if jobs:
                 for st in jobs:
@@ -1549,6 +1566,8 @@ class Hayabusa:
                 self._flush_log()
                 if heartbeat:
                     heartbeat[0][heartbeat[1]] = now
+                    if dump_after:
+                        faulthandler.dump_traceback_later(dump_after)  # re-arming cancels the previous timer
                 if orphaned is not None and orphaned():  # the master died without stopping us: don't serve on
                     stop[0] = True
 
@@ -2200,7 +2219,7 @@ def _serve_fork(app, socks, workers, opts, relay=None, worker_timeout=0):
                                 x.close()
                     pubsub = (mine, seq)
                 signal.signal(signal.SIGALRM, signal.SIG_DFL)
-                app._loop(ls, pubsub=pubsub, heartbeat=(beats, i), orphaned=lambda: os.getppid() != master, **opts)
+                app._loop(ls, pubsub=pubsub, heartbeat=(beats, i, worker_timeout), orphaned=lambda: os.getppid() != master, **opts)
             except BaseException:
                 log.exception("worker crashed")
                 code = 1
@@ -2285,7 +2304,7 @@ def _serve_spawn(app, ls, workers, opts, relay=None, worker_timeout=0):
     def start(i):
         pubsub = ([relay[0][i][j] for j in range(workers) if j != i], relay[1]) if relay else None
         boot_mark[i] = beats[i] = time.monotonic() + 30  # a spawned worker imports the app first: allow for a slow start
-        p = ctx.Process(target=_spawn_target, args=(modname, attr, ls, opts, ev, pubsub, (beats, i)), daemon=True)
+        p = ctx.Process(target=_spawn_target, args=(modname, attr, ls, opts, ev, pubsub, (beats, i, worker_timeout)), daemon=True)
         p.start()
         return p
     def on_stop(*_):
