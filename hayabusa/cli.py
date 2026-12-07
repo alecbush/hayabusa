@@ -2,6 +2,7 @@
 
     hayabusa new mysite        create a project folder (app.py, models.py, templates/, static/, Dockerfile)
     hayabusa dev [app.py]      run it for development: one worker, debug on, restart when a .py file changes
+    hayabusa skill [folder]    install the AI agent skill and API reference in folder/.claude/skills/hayabusa
 
 Migration files (in the project folder: models.py with `db = orm.Database(url)` and `db.bind([...])`):
 
@@ -133,7 +134,21 @@ def new(name):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8", newline="\n") as f:
             f.write(text.replace("{name}", title))
+    skill(name, quiet=True)
     print("created %s/\n\n  cd %s\n  hayabusa dev        # http://localhost:3000" % (name, name))
+
+
+def skill(folder=".", quiet=False):
+    """copy the skill shipped in the package (SKILL.md + reference.md) where coding agents look for it"""
+    import shutil
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "skill")
+    dest = os.path.join(folder, ".claude", "skills", "hayabusa")
+    os.makedirs(dest, exist_ok=True)
+    for f in sorted(os.listdir(src)):
+        if f.endswith(".md"):
+            shutil.copyfile(os.path.join(src, f), os.path.join(dest, f))  # overwrite: the copy follows the installed version
+    if not quiet:
+        print("installed the hayabusa skill in %s" % dest)
 
 
 def _stamp(root):
@@ -240,6 +255,8 @@ def main(argv=None):
     args = sys.argv[1:] if argv is None else argv
     if len(args) == 2 and args[0] == "new":
         new(args[1])
+    elif args and args[0] == "skill" and len(args) <= 2:
+        skill(args[1] if len(args) == 2 else ".")
     elif args and args[0] == "dev" and len(args) <= 2:
         dev(args[1] if len(args) == 2 else "app.py")
     elif args and args[0] in ("makemigrations", "migrate"):

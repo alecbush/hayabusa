@@ -789,6 +789,8 @@ class ScaffoldTests(unittest.TestCase):
     def test_new_project_runs(self):
         root = os.path.join(tempfile.mkdtemp(), "mysite")
         cli.new(root)
+        for f in ("SKILL.md", "reference.md"):  # the agent skill ships in the package and lands in every new project
+            self.assertTrue(os.path.getsize(os.path.join(root, ".claude", "skills", "hayabusa", f)) > 1000, f)
         code = ("import app, models; from hayabusa import orm; orm.migrate(models.db.models)\n"
                 "st, h, b = app.app.request('/notes', method='POST', body='text=hi+%3Cb%3E',"
                 " headers={'Content-Type': 'application/x-www-form-urlencoded'})\n"

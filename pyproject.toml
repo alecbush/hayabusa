@@ -30,5 +30,8 @@ hayabusa = "hayabusa.cli:main"
 [tool.setuptools]
 packages = ["hayabusa"]
 
+[tool.setuptools.package-data]
+hayabusa = ["skill/*.md"]
+
 [tool.setuptools.dynamic]
 version = {attr = "hayabusa.__version__"}
