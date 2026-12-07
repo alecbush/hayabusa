@@ -278,6 +278,28 @@ class AppTests(unittest.TestCase):
         app.static("/", "dist", fallback="missing.html")
         self.assertEqual(app.request("/settings")[0], 404)
 
+    def test_static_resolution_cache(self):
+        import gzip
+        import hayabusa.server as srv
+        path = os.path.join(self.dir, "static", "app.css")
+        self.assertEqual(self.app.request("/static/app.css")[2], b"body{}")
+        write(self.dir, "static/app.css", "body{color:red}")  # contents are read fresh, never cached
+        self.assertEqual(self.app.request("/static/app.css")[2], b"body{color:red}")
+        os.remove(path)  # a removed file is a 404 at once, then the path is forgotten
+        self.assertEqual(self.app.request("/static/app.css")[0], 404)
+        write(self.dir, "static/app.css", "body{}")
+        self.assertEqual(self.app.request("/static/app.css")[0], 200)
+        with open(path + ".gz", "wb") as fh:  # a new sibling shows up once the cached entry expires (1 s)
+            fh.write(gzip.compress(b"body{}"))
+        gz = lambda: self.app.request("/static/app.css", headers={"Accept-Encoding": "gzip"})[1].get("content-encoding")
+        self.assertIsNone(gz())
+        real = time.monotonic
+        srv.time.monotonic = lambda: real() + 2
+        try:
+            self.assertEqual(gz(), "gzip")
+        finally:
+            srv.time.monotonic = real
+
     def test_static_mime_table(self):
         import mimetypes
         for name, want in (("a.js", "text/javascript; charset=UTF-8"), ("a.mjs", "text/javascript; charset=UTF-8"),

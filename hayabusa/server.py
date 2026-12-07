@@ -561,7 +561,8 @@ class Hayabusa:
         Sends ETag / Last-Modified / Cache-Control and answers If-None-Match or If-Modified-Since with 304. Range gets 206, several ranges as multipart/byteranges (If-Range honoured). A fresh
         `name.br` or `name.gz` next to a file is sent instead, with Content-Encoding, to clients that accept it. A folder
         serves its index.html (a path without the trailing slash is redirected to it); there are no listings. Dot-files and paths that leave the
-        directory get 404. Files are read on the thread pool. For heavy static traffic use a CDN or the proxy.
+        directory get 404. Files up to 4 MB are read inline (a pool hop costs more than a page-cache read),
+        larger bodies stream from the thread pool. For heavy static traffic use a CDN or the proxy.
         immutable=True: for fingerprinted build output (app.3f9a1c.js): files are cached for a year, HTML is
         revalidated every time (no-cache). fallback="index.html": a missing path whose last segment has no dot
         (a client-side route like /settings/profile, not a missing asset) gets that file, for single-page apps."""
@@ -572,47 +573,76 @@ class Hayabusa:
         cache = "public, max-age=31536000, immutable" if immutable else "public, max-age=%d" % max_age
         fallback = os.path.realpath(os.path.join(root, fallback)) if fallback else None
 
-        def serve_file(c):
-            rel = c.req.path[len(prefix) + 1:].replace("\\", "/")
-            try:
-                full = os.path.realpath(os.path.join(root, rel))
-                if (any(part.startswith(".") for part in rel.split("/"))
-                        or os.path.commonpath((root, full)) != root):
+        resolved = {}  # request path -> (expiry, real file path, its .br/.gz siblings): skips realpath for a second
+
+        def resolve(c, rel):
+            """-> the real file path, or a redirect response; raises OSError / ValueError for a 404"""
+            full = os.path.realpath(os.path.join(root, rel))
+            if (any(part.startswith(".") for part in rel.split("/"))
+                    or os.path.commonpath((root, full)) != root):
+                raise OSError
+            if os.path.isdir(full):  # a folder: its index.html, never a listing
+                full = os.path.realpath(os.path.join(full, "index.html"))
+                if os.path.commonpath((root, full)) != root or not os.path.isfile(full):
                     raise OSError
-                if os.path.isdir(full):  # a folder: its index.html, never a listing
-                    full = os.path.realpath(os.path.join(full, "index.html"))
-                    if os.path.commonpath((root, full)) != root or not os.path.isfile(full):
-                        raise OSError
-                    if not c.req.path.endswith("/"):  # so relative links in the page resolve inside the folder
-                        loc = quote("/" + c.req.path.lstrip("/") + "/")  # one leading slash: never "//host"
-                        return c.redirect(loc + ("?" + c.req.raw_query if c.req.raw_query else ""), 301)
-                f = open(full, "rb")
-            except (OSError, ValueError):  # missing, a folder without index.html, outside the root, or a NUL in the name
-                if not fallback or "." in rel.rsplit("/", 1)[-1]:
-                    raise HTTPException(404) from None
+                if not c.req.path.endswith("/"):  # so relative links in the page resolve inside the folder
+                    loc = quote("/" + c.req.path.lstrip("/") + "/")  # one leading slash: never "//host"
+                    return c.redirect(loc + ("?" + c.req.raw_query if c.req.raw_query else ""), 301)
+            elif not os.path.isfile(full):
+                raise OSError
+            return full
+
+        def serve_file(c):
+            now = time.monotonic()
+            hit = resolved.get(c.req.path)
+            if hit is not None and hit[0] > now:
+                _, full, sides = hit
+            else:
+                rel = c.req.path[len(prefix) + 1:].replace("\\", "/")
                 try:
-                    full, f = fallback, open(fallback, "rb")
-                except OSError:
-                    raise HTTPException(404) from None
-            src, ext = full, ""
-            try:  # precompressed siblings inside the root and no older than the file: highest client q wins, br on a tie
-                ae, mtime0, best, vary = c.req.header("accept-encoding") or "", os.fstat(f.fileno()).st_mtime, 0.0, False
-                for side_ext, coding in ((".br", "br"), (".gz", "gzip")):
+                    full = resolve(c, rel)
+                    if type(full) is tuple:  # a redirect
+                        return full
+                except (OSError, ValueError):  # missing, a folder without index.html, outside the root, a NUL in the name
+                    if not fallback or "." in rel.rsplit("/", 1)[-1]:
+                        raise HTTPException(404) from None
+                    full = fallback  # not cached: client-side routes are unbounded
+                sides = []
+                for side_ext, coding in ((".br", "br"), (".gz", "gzip")):  # precompressed siblings inside the root
                     side = os.path.realpath(full + side_ext)
-                    if os.path.commonpath((root, side)) == root and os.path.isfile(side):
-                        vary = True
-                        q = _encoding_q(ae, coding)
-                        if q > best and os.path.getmtime(side) >= mtime0:
+                    try:
+                        if os.path.commonpath((root, side)) == root and os.path.isfile(side):
+                            sides.append((side_ext, coding, side))
+                    except ValueError:  # another drive
+                        pass
+                if full is not fallback:
+                    if len(resolved) >= 4096:  # shortcut: forget everything rather than track recency
+                        resolved.clear()
+                    resolved[c.req.path] = (now + 1.0, full, sides)
+            try:
+                f = open(full, "rb")
+            except OSError:  # removed or replaced since it was resolved
+                resolved.pop(c.req.path, None)
+                raise HTTPException(404) from None
+            src, ext = full, ""
+            if sides:  # a fresh sibling (no older than the file) the client accepts: highest q wins, br on a tie
+                c.header("Vary", "Accept-Encoding")
+                ae, mtime0, best = c.req.header("accept-encoding") or "", os.fstat(f.fileno()).st_mtime, 0.0
+                for side_ext, coding, side in sides:
+                    q = _encoding_q(ae, coding)
+                    try:
+                        if q > best and os.stat(side).st_mtime >= mtime0:
                             best, src, ext, enc = q, side, side_ext, coding
-                if vary:
-                    c.header("Vary", "Accept-Encoding")
+                    except OSError:  # gone since it was resolved
+                        pass
                 if ext:
-                    g = open(src, "rb")
-                    f.close()
-                    f = g
-                    c.header("Content-Encoding", enc)
-            except (OSError, ValueError):  # gone meanwhile, or another drive: serve the plain file
-                src, ext = full, ""
+                    try:
+                        g = open(src, "rb")
+                        f.close()
+                        f = g
+                        c.header("Content-Encoding", enc)
+                    except OSError:
+                        src, ext = full, ""
             with f:
                 info = os.fstat(f.fileno())
                 etag = '"%x-%x%s"' % (info.st_mtime_ns, info.st_size, ext.replace(".", "-"))
@@ -682,7 +712,6 @@ class Hayabusa:
                 with open(src, "rb") as fh:
                     yield from chunks(fh)
             return c.stream(stream(), content_type=ctype, status=status, length=total)
-        serve_file._threaded = True
         if prefix:
             self.get(prefix, serve_file)  # "/static" itself: redirects to "/static/" when it has an index.html
         return self.get(prefix + "/*", serve_file)
