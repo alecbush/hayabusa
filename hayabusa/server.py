@@ -87,7 +87,36 @@ if not log.handlers:
     log.addHandler(_h)
     log.setLevel(logging.INFO)
 
-_RANGE = re.compile(r"bytes=\s*([0-9]{0,18})\s*-\s*([0-9]{0,18})\s*$").match  # one byte range: "bytes=0-99", "bytes=500-", "bytes=-500"
+_RANGE = re.compile(r"([0-9]{0,18})\s*-\s*([0-9]{0,18})$").match  # one byte range: "0-99", "500-", "-500"
+
+
+def _byte_ranges(header, size):
+    """Range header -> [(start, end), ...] satisfiable spans, inclusive; [] = none satisfiable (416);
+    None = ignore it and send the whole file: absent, malformed, over 16 ranges, or (overlapping) more bytes
+    than the file itself, which RFC 9110 lets a server refuse to stop amplification."""
+    unit, eq, specs = header.partition("=")
+    if not eq or unit.strip().lower() != "bytes":
+        return None
+    specs = [p.strip() for p in specs.split(",") if p.strip()]
+    if not specs or len(specs) > 16:
+        return None
+    spans = []
+    for p in specs:
+        m = _RANGE(p)
+        if not m:
+            return None
+        a, b = m.groups()
+        if not (a or b) or (a and b and int(b) < int(a)):  # "-" and "5-2" are malformed
+            return None
+        if a:
+            start, end = int(a), min(int(b), size - 1) if b else size - 1
+        else:  # "-N": the last N bytes
+            start, end = max(size - int(b), 0), size - 1 if int(b) else -1
+        if start <= end:
+            spans.append((start, end))
+    if sum(e - s + 1 for s, e in spans) > size:
+        return None
+    return spans
 _REASON = {100: b"Continue", 200: b"OK", 201: b"Created", 202: b"Accepted", 204: b"No Content",
            206: b"Partial Content", 416: b"Range Not Satisfiable",
            301: b"Moved Permanently", 302: b"Found", 303: b"See Other", 304: b"Not Modified",
@@ -483,7 +512,7 @@ class Hayabusa:
 
     def static(self, prefix, directory, max_age=3600):
         """serve files under `directory` (relative to the app root) at `prefix`: app.static("/static", "static").
-        Sends ETag / Cache-Control and answers If-None-Match with 304. A single Range gets 206 (If-Range honoured). Dot-files and paths that leave the
+        Sends ETag / Cache-Control and answers If-None-Match with 304. Range gets 206, several ranges as multipart/byteranges (If-Range honoured). Dot-files and paths that leave the
         directory get 404. Files are read on the thread pool. For heavy static traffic use a CDN or the proxy."""
         import mimetypes
         root = os.path.realpath(os.path.join(self.root, directory))
@@ -512,36 +541,48 @@ class Hayabusa:
                 if ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
                     ctype += "; charset=UTF-8"
                 c.header("Accept-Ranges", "bytes")
-                size, status, start, length = info.st_size, 200, 0, info.st_size
-                m = _RANGE(c.req.header("range") or "")
-                # shortcut: a single range only; multi-range and malformed headers get the whole file (RFC 9110 allows it)
-                a, b = m.groups() if m else ("", "")
-                if ((a or b) and not (a and b and int(b) < int(a))  # "bytes=5-2" is malformed: ignore it
-                        and c.req.header("if-range") in (None, etag)):
-                    if a:
-                        start, end = int(a), min(int(b), size - 1) if b else size - 1
-                    else:  # "bytes=-N": the last N bytes
-                        start, end = max(size - int(b), 0), size - 1 if int(b) else -1
-                    if start >= size or end < start:
-                        c.header("Content-Range", "bytes */%d" % size)
-                        return (416, b"", None)
-                    status, length = 206, end - start + 1
-                    c.header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
-                if length <= 4 << 20:
-                    f.seek(start)
-                    return c.body(f.read(length), status=status, content_type=ctype)
+                size, status, tail = info.st_size, 200, b""
+                spans = None
+                if c.req.header("if-range") in (None, etag):
+                    spans = _byte_ranges(c.req.header("range") or "", size)
+                if spans == []:
+                    c.header("Content-Range", "bytes */%d" % size)
+                    return (416, b"", None)
+                parts = [(b"", 0, size)]  # (part head, start, length)
+                if spans:
+                    status = 206
+                    if len(spans) == 1:
+                        (s, e), = spans
+                        c.header("Content-Range", "bytes %d-%d/%d" % (s, e, size))
+                        parts = [(b"", s, e - s + 1)]
+                    else:
+                        boundary = os.urandom(12).hex().encode()
+                        parts = [(b"%s--%s\r\nContent-Type: %s\r\nContent-Range: bytes %d-%d/%d\r\n\r\n" % (
+                            b"\r\n" if i else b"", boundary, ctype.encode(), s, e, size), s, e - s + 1)
+                            for i, (s, e) in enumerate(spans)]
+                        tail = b"\r\n--%s--\r\n" % boundary
+                        ctype = "multipart/byteranges; boundary=" + boundary.decode()
 
-            def chunks():  # big file: stream it, never hold it whole in memory
-                with open(full, "rb") as big:
-                    big.seek(start)
-                    left = length
-                    while left:
-                        piece = big.read(min(left, 1 << 18))
-                        if not piece:
-                            return
-                        left -= len(piece)
-                        yield piece
-            return c.stream(chunks(), content_type=ctype, status=status)
+                def chunks(fh):
+                    for head, start, left in parts:
+                        if head:
+                            yield head
+                        fh.seek(start)
+                        while left:
+                            piece = fh.read(min(left, 1 << 18))
+                            if not piece:
+                                return
+                            left -= len(piece)
+                            yield piece
+                    if tail:
+                        yield tail
+                if sum(len(h) + n for h, _, n in parts) <= 4 << 20:
+                    return c.body(b"".join(chunks(f)), status=status, content_type=ctype)
+
+            def stream():  # big body: stream it, never hold it whole in memory
+                with open(full, "rb") as fh:
+                    yield from chunks(fh)
+            return c.stream(stream(), content_type=ctype, status=status)
         serve_file._threaded = True
         return self.get(prefix + "/*", serve_file)
 

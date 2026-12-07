@@ -164,9 +164,25 @@ class AppTests(unittest.TestCase):
         for rng in ("bytes=10-", "bytes=-0", "bytes=99-100"):
             st, h, b = get(rng)
             self.assertEqual((st, h["content-range"], b), (416, "bytes */10", b""), rng)
-        for rng in ("bytes=5-2", "bytes=-", "items=0-1", "bytes=0-1,4-5", "bytes=x-1"):  # ignored: whole file
+        for rng in ("bytes=5-2", "bytes=-", "items=0-1", "bytes=x-1", "bytes=0-1,5-2", "bytes=0-9,0-9",
+                    "bytes=" + ",".join("%d-%d" % (i, i) for i in range(10)) + ",0-0" * 7):  # ignored: whole file
             st, h, b = get(rng)
             self.assertEqual((st, b, "content-range" in h), (200, b"0123456789", False), rng)
+        st, h, b = get("bytes=0-1, 7-, 99-")  # two satisfiable, one past the end (dropped)
+        ctype, _, boundary = h["content-type"].partition("; boundary=")
+        self.assertEqual((st, ctype, "content-range" in h, h["content-length"]),
+                         (206, "multipart/byteranges", False, str(len(b))))
+        self.assertEqual(b, ("--{0}\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Range: bytes 0-1/10\r\n\r\n01"
+                             "\r\n--{0}\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Range: bytes 7-9/10\r\n\r\n789"
+                             "\r\n--{0}--\r\n").format(boundary).encode())
+        st, h, b = get("bytes=0-0,1-1,-1")
+        self.assertEqual((st, b.count(b"Content-Range"), b"bytes 9-9/10" in b), (206, 3, True))
+        self.assertEqual(get("bytes=0-1, 4-5", Range="bytes=0-0, 99-")[:3:2], (206, b"0"))  # one left: plain 206
+        self.assertEqual(get("bytes=50-60, 99-")[0], 416)
+        st, h, b = self.app.request("/static/big.bin", headers={"Range": "bytes=0-0,-%d" % (5 << 20)})
+        self.assertEqual(st, 200)  # overlapping, more than the file: whole file
+        st, h, b = self.app.request("/static/big.bin", headers={"Range": "bytes=0-9,10-"})  # streamed
+        self.assertEqual((st, h.get("transfer-encoding"), b.count(b"x")), (206, "chunked", 5 << 20))
         etag = self.app.request("/static/r.txt")[1]["etag"]
         self.assertEqual(get("bytes=0-0", **{"If-Range": etag})[:3:2], (206, b"0"))
         self.assertEqual(get("bytes=0-0", **{"If-Range": '"stale"'})[:3:2], (200, b"0123456789"))
