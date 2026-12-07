@@ -117,6 +117,19 @@ def _byte_ranges(header, size):
     if sum(e - s + 1 for s, e in spans) > size:
         return None
     return spans
+def _accepts_gzip(header):
+    """Accept-Encoding allows gzip: gzip / x-gzip listed, or else *, with a q above 0"""
+    q = {}
+    for item in header.lower().split(","):
+        coding, _, params = item.partition(";")
+        m = re.search(r"q\s*=\s*([^;\s]*)", params)  # a malformed q value counts as 0
+        try:
+            q[coding.strip()] = float(m.group(1)) if m else 1.0
+        except ValueError:
+            q[coding.strip()] = 0.0
+    return q.get("gzip", q.get("x-gzip", q.get("*", 0))) > 0
+
+
 _REASON = {100: b"Continue", 200: b"OK", 201: b"Created", 202: b"Accepted", 204: b"No Content",
            206: b"Partial Content", 416: b"Range Not Satisfiable",
            301: b"Moved Permanently", 302: b"Found", 303: b"See Other", 304: b"Not Modified",
@@ -512,7 +525,8 @@ class Hayabusa:
 
     def static(self, prefix, directory, max_age=3600):
         """serve files under `directory` (relative to the app root) at `prefix`: app.static("/static", "static").
-        Sends ETag / Last-Modified / Cache-Control and answers If-None-Match or If-Modified-Since with 304. Range gets 206, several ranges as multipart/byteranges (If-Range honoured). Dot-files and paths that leave the
+        Sends ETag / Last-Modified / Cache-Control and answers If-None-Match or If-Modified-Since with 304. Range gets 206, several ranges as multipart/byteranges (If-Range honoured). A fresh
+        `name.gz` next to a file is sent instead, with Content-Encoding: gzip, to clients that accept gzip. Dot-files and paths that leave the
         directory get 404. Files are read on the thread pool. For heavy static traffic use a CDN or the proxy."""
         import mimetypes
         from email.utils import mktime_tz, parsedate_tz
@@ -530,9 +544,22 @@ class Hayabusa:
                 f = open(full, "rb")
             except (OSError, ValueError):  # missing, a directory, outside the root, or a NUL in the name
                 raise HTTPException(404) from None
+            src = full
+            try:  # a precompressed sibling, inside the root and no older than the file, wins for gzip clients
+                gz = os.path.realpath(full + ".gz")
+                if os.path.commonpath((root, gz)) == root and os.path.isfile(gz):
+                    c.header("Vary", "Accept-Encoding")
+                    if (os.path.getmtime(gz) >= os.fstat(f.fileno()).st_mtime
+                            and _accepts_gzip(c.req.header("accept-encoding") or "")):
+                        g = open(gz, "rb")
+                        f.close()
+                        f, src = g, gz
+                        c.header("Content-Encoding", "gzip")
+            except (OSError, ValueError):  # gone meanwhile, or another drive: serve the plain file
+                pass
             with f:
                 info = os.fstat(f.fileno())
-                etag = '"%x-%x"' % (info.st_mtime_ns, info.st_size)
+                etag = '"%x-%x%s"' % (info.st_mtime_ns, info.st_size, "-gz" if src != full else "")
                 c.header("ETag", etag)
                 c.header("Cache-Control", cache)
                 c.header("X-Content-Type-Options", "nosniff")
@@ -593,7 +620,7 @@ class Hayabusa:
                     return c.body(b"".join(chunks(f)), status=status, content_type=ctype)
 
             def stream():  # big body: stream it, never hold it whole in memory
-                with open(full, "rb") as fh:
+                with open(src, "rb") as fh:
                     yield from chunks(fh)
             return c.stream(stream(), content_type=ctype, status=status)
         serve_file._threaded = True

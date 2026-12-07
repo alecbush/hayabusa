@@ -166,6 +166,34 @@ class AppTests(unittest.TestCase):
         self.assertEqual(get(Range="bytes=0-0", **{"If-Range": lastmod})[:3:2], (206, b"b"))
         self.assertEqual(get(Range="bytes=0-0", **{"If-Range": "Tue, 14 Nov 2023 22:13:19 GMT"})[0], 200)
 
+    def test_static_precompressed(self):
+        import gzip
+        css = os.path.join(self.dir, "static", "app.css")
+        with open(css + ".gz", "wb") as fh:
+            fh.write(gzip.compress(b"body{}"))
+        get = lambda ae, **h: self.app.request("/static/app.css", headers={"Accept-Encoding": ae, **h})
+        st, h, b = get("br, gzip")
+        self.assertEqual((st, h["content-encoding"], h["vary"], h["content-type"], gzip.decompress(b)),
+                         (200, "gzip", "Accept-Encoding", "text/css; charset=UTF-8", b"body{}"))
+        gz_etag = h["etag"]
+        self.assertTrue(gz_etag.endswith('-gz"'))
+        self.assertEqual(get("gzip", **{"If-None-Match": gz_etag})[0], 304)
+        for ae in ("", "br", "gzip;q=0", "*;q=0", "gzip;q=0, *", "gzip;q=x"):  # no gzip: plain file, still Vary
+            st, h, b = get(ae)
+            self.assertEqual((st, b, "content-encoding" in h, h["vary"]), (200, b"body{}", False, "Accept-Encoding"), ae)
+            self.assertNotEqual(h["etag"], gz_etag)
+        for ae in ("x-gzip", "*", "GZIP;q=0.5", "deflate, *;q=0.1"):
+            self.assertEqual(get(ae)[1].get("content-encoding"), "gzip", ae)
+        st, h, b = get("gzip", Range="bytes=0-1")  # ranges apply to the compressed bytes
+        self.assertEqual((st, h["content-encoding"], b), (206, "gzip", gzip.compress(b"body{}")[:2]))
+        os.utime(css + ".gz", (1, 1))  # stale: older than the file, so ignored
+        st, h, b = get("gzip")
+        self.assertEqual((b, "content-encoding" in h, h["vary"]), (b"body{}", False, "Accept-Encoding"))
+        self.assertNotIn("vary", self.app.request("/static/sub/a.txt", headers={"Accept-Encoding": "gzip"})[1])
+        os.symlink(os.path.join(self.dir, "secret.txt"), os.path.join(self.dir, "static", "sub", "a.txt.gz"))
+        st, h, b = self.app.request("/static/sub/a.txt", headers={"Accept-Encoding": "gzip"})  # escapes the root
+        self.assertEqual((b, "content-encoding" in h), (b"A", False))
+
     def test_static_ranges(self):
         write(self.dir, "static/r.txt", "0123456789")
         get = lambda rng, **h: self.app.request("/static/r.txt", headers={"Range": rng, **h})
