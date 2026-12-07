@@ -1,0 +1,23 @@
+name: Publish
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  pypi:
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write   # PyPI trusted publishing, no stored token
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Tag must match hayabusa.__version__
+        run: test "v$(python -c 'import hayabusa; print(hayabusa.__version__)')" = "$GITHUB_REF_NAME"
+      - run: pip install build && python -m build
+      - uses: pypa/gh-action-pypi-publish@release/v1
