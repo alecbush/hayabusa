@@ -87,7 +87,9 @@ if not log.handlers:
     log.addHandler(_h)
     log.setLevel(logging.INFO)
 
+_RANGE = re.compile(r"bytes=\s*([0-9]{0,18})\s*-\s*([0-9]{0,18})\s*$").match  # one byte range: "bytes=0-99", "bytes=500-", "bytes=-500"
 _REASON = {100: b"Continue", 200: b"OK", 201: b"Created", 202: b"Accepted", 204: b"No Content",
+           206: b"Partial Content", 416: b"Range Not Satisfiable",
            301: b"Moved Permanently", 302: b"Found", 303: b"See Other", 304: b"Not Modified",
            307: b"Temporary Redirect", 308: b"Permanent Redirect", 400: b"Bad Request",
            401: b"Unauthorized", 403: b"Forbidden", 404: b"Not Found", 405: b"Method Not Allowed",
@@ -481,7 +483,7 @@ class Hayabusa:
 
     def static(self, prefix, directory, max_age=3600):
         """serve files under `directory` (relative to the app root) at `prefix`: app.static("/static", "static").
-        Sends ETag / Cache-Control and answers If-None-Match with 304. Dot-files and paths that leave the
+        Sends ETag / Cache-Control and answers If-None-Match with 304. A single Range gets 206 (If-Range honoured). Dot-files and paths that leave the
         directory get 404. Files are read on the thread pool. For heavy static traffic use a CDN or the proxy."""
         import mimetypes
         root = os.path.realpath(os.path.join(self.root, directory))
@@ -509,17 +511,37 @@ class Hayabusa:
                 ctype = mimetypes.guess_type(full)[0] or "application/octet-stream"
                 if ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
                     ctype += "; charset=UTF-8"
-                if info.st_size <= 4 << 20:
-                    return c.body(f.read(), content_type=ctype)
+                c.header("Accept-Ranges", "bytes")
+                size, status, start, length = info.st_size, 200, 0, info.st_size
+                m = _RANGE(c.req.header("range") or "")
+                # shortcut: a single range only; multi-range and malformed headers get the whole file (RFC 9110 allows it)
+                a, b = m.groups() if m else ("", "")
+                if ((a or b) and not (a and b and int(b) < int(a))  # "bytes=5-2" is malformed: ignore it
+                        and c.req.header("if-range") in (None, etag)):
+                    if a:
+                        start, end = int(a), min(int(b), size - 1) if b else size - 1
+                    else:  # "bytes=-N": the last N bytes
+                        start, end = max(size - int(b), 0), size - 1 if int(b) else -1
+                    if start >= size or end < start:
+                        c.header("Content-Range", "bytes */%d" % size)
+                        return (416, b"", None)
+                    status, length = 206, end - start + 1
+                    c.header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+                if length <= 4 << 20:
+                    f.seek(start)
+                    return c.body(f.read(length), status=status, content_type=ctype)
 
             def chunks():  # big file: stream it, never hold it whole in memory
                 with open(full, "rb") as big:
-                    while True:
-                        piece = big.read(1 << 18)
+                    big.seek(start)
+                    left = length
+                    while left:
+                        piece = big.read(min(left, 1 << 18))
                         if not piece:
                             return
+                        left -= len(piece)
                         yield piece
-            return c.stream(chunks(), content_type=ctype)
+            return c.stream(chunks(), content_type=ctype, status=status)
         serve_file._threaded = True
         return self.get(prefix + "/*", serve_file)
 

@@ -151,6 +151,30 @@ class AppTests(unittest.TestCase):
                     "/static//etc/passwd", "/static/..%5csecret.txt"):
             self.assertEqual(self.app.request(bad)[0], 404, bad)
 
+    def test_static_ranges(self):
+        write(self.dir, "static/r.txt", "0123456789")
+        get = lambda rng, **h: self.app.request("/static/r.txt", headers={"Range": rng, **h})
+        st, h, b = get("bytes=2-5")
+        self.assertEqual((st, b, h["content-range"], h["content-length"]), (206, b"2345", "bytes 2-5/10", "4"))
+        self.assertEqual(h["accept-ranges"], "bytes")
+        for rng, body, cr in (("bytes=7-", b"789", "7-9"), ("bytes=-3", b"789", "7-9"),
+                              ("bytes=8-99", b"89", "8-9"), ("bytes=-50", b"0123456789", "0-9")):
+            st, h, b = get(rng)
+            self.assertEqual((st, b, h["content-range"]), (206, body, "bytes %s/10" % cr), rng)
+        for rng in ("bytes=10-", "bytes=-0", "bytes=99-100"):
+            st, h, b = get(rng)
+            self.assertEqual((st, h["content-range"], b), (416, "bytes */10", b""), rng)
+        for rng in ("bytes=5-2", "bytes=-", "items=0-1", "bytes=0-1,4-5", "bytes=x-1"):  # ignored: whole file
+            st, h, b = get(rng)
+            self.assertEqual((st, b, "content-range" in h), (200, b"0123456789", False), rng)
+        etag = self.app.request("/static/r.txt")[1]["etag"]
+        self.assertEqual(get("bytes=0-0", **{"If-Range": etag})[:3:2], (206, b"0"))
+        self.assertEqual(get("bytes=0-0", **{"If-Range": '"stale"'})[:3:2], (200, b"0123456789"))
+        st, h, b = self.app.request("/static/r.txt", method="HEAD", headers={"Range": "bytes=0-3"})
+        self.assertEqual((st, h["content-length"], b), (206, "4", b""))
+        st, h, b = self.app.request("/static/big.bin", headers={"Range": "bytes=1-%d" % (5 << 20)})  # streamed
+        self.assertEqual((st, h["content-range"], b.count(b"x")), (206, "bytes 1-5242879/5242880", (5 << 20) - 1))
+
     def test_cookies(self):
         @self.app.get("/c")
         def c_(c):
