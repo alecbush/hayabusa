@@ -214,6 +214,27 @@ class AppTests(unittest.TestCase):
         os.utime(css + ".br", None)  # only a .br: gzip-only clients get the plain file
         self.assertEqual((enc("gzip"), enc("br")), (None, "br"))
 
+    def test_static_directory_index(self):
+        write(self.dir, "static/index.html", "<p>root</p>")
+        write(self.dir, "static/docs/index.html", "<p>docs</p>")
+        os.makedirs(os.path.join(self.dir, "static", "empty"))
+        for path, body in (("/static/", b"<p>root</p>"), ("/static/docs/", b"<p>docs</p>")):
+            st, h, b = self.app.request(path)
+            self.assertEqual((st, b, h["content-type"]), (200, body, "text/html; charset=UTF-8"), path)
+        for path, loc in (("/static", "/static/"), ("/static/docs", "/static/docs/"),
+                          ("/static/docs?x=1", "/static/docs/?x=1")):
+            st, h, _ = self.app.request(path)
+            self.assertEqual((st, h["location"]), (301, loc), path)
+        for bad in ("/static/empty", "/static/empty/", "/static/sub/", "/static/.git/"):  # no index.html: no listing
+            self.assertEqual(self.app.request(bad)[0], 404, bad)
+        os.symlink(os.path.join(self.dir, "secret.txt"), os.path.join(self.dir, "static", "empty", "index.html"))
+        self.assertEqual(self.app.request("/static/empty/")[0], 404)  # index.html that leaves the root
+        app = Hayabusa(root=self.dir)
+        app.static("/", "static")
+        self.assertEqual(app.request("/")[2], b"<p>root</p>")
+        self.assertEqual(app.request("/docs")[1]["location"], "/docs/")
+        self.assertEqual(app.request("//docs")[0], 404)  # never a "//host" redirect
+
     def test_static_ranges(self):
         write(self.dir, "static/r.txt", "0123456789")
         get = lambda rng, **h: self.app.request("/static/r.txt", headers={"Range": rng, **h})

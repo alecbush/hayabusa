@@ -41,7 +41,7 @@ import signal
 import socket
 import sys
 import time
-from urllib.parse import unquote, unquote_to_bytes
+from urllib.parse import quote, unquote, unquote_to_bytes
 
 __all__ = ["Hayabusa", "Context", "HTTPException", "UploadFile", "serve", "threaded", "upgradeWebSocket", "WebSocket",
            "WSEvent"]
@@ -529,7 +529,8 @@ class Hayabusa:
     def static(self, prefix, directory, max_age=3600):
         """serve files under `directory` (relative to the app root) at `prefix`: app.static("/static", "static").
         Sends ETag / Last-Modified / Cache-Control and answers If-None-Match or If-Modified-Since with 304. Range gets 206, several ranges as multipart/byteranges (If-Range honoured). A fresh
-        `name.br` or `name.gz` next to a file is sent instead, with Content-Encoding, to clients that accept it. Dot-files and paths that leave the
+        `name.br` or `name.gz` next to a file is sent instead, with Content-Encoding, to clients that accept it. A folder
+        serves its index.html (a path without the trailing slash is redirected to it); there are no listings. Dot-files and paths that leave the
         directory get 404. Files are read on the thread pool. For heavy static traffic use a CDN or the proxy."""
         import mimetypes
         from email.utils import mktime_tz, parsedate_tz
@@ -541,11 +542,18 @@ class Hayabusa:
             rel = c.req.path[len(prefix) + 1:].replace("\\", "/")
             try:
                 full = os.path.realpath(os.path.join(root, rel))
-                if (not rel or any(part.startswith(".") for part in rel.split("/"))
+                if (any(part.startswith(".") for part in rel.split("/"))
                         or os.path.commonpath((root, full)) != root):
                     raise OSError
+                if os.path.isdir(full):  # a folder: its index.html, never a listing
+                    full = os.path.realpath(os.path.join(full, "index.html"))
+                    if os.path.commonpath((root, full)) != root or not os.path.isfile(full):
+                        raise OSError
+                    if not c.req.path.endswith("/"):  # so relative links in the page resolve inside the folder
+                        loc = quote("/" + c.req.path.lstrip("/") + "/")  # one leading slash: never "//host"
+                        return c.redirect(loc + ("?" + c.req.raw_query if c.req.raw_query else ""), 301)
                 f = open(full, "rb")
-            except (OSError, ValueError):  # missing, a directory, outside the root, or a NUL in the name
+            except (OSError, ValueError):  # missing, a folder without index.html, outside the root, or a NUL in the name
                 raise HTTPException(404) from None
             src, ext = full, ""
             try:  # precompressed siblings inside the root and no older than the file: highest client q wins, br on a tie
@@ -633,6 +641,8 @@ class Hayabusa:
                     yield from chunks(fh)
             return c.stream(stream(), content_type=ctype, status=status)
         serve_file._threaded = True
+        if prefix:
+            self.get(prefix, serve_file)  # "/static" itself: redirects to "/static/" when it has an index.html
         return self.get(prefix + "/*", serve_file)
 
     # -- registration: app.get(path, handler) or @app.get(path) --
