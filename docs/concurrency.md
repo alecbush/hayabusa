@@ -87,9 +87,10 @@ If you do not know, keep the default: too many threads cost some throughput, too
 - **Hung worker.** Each worker stamps a heartbeat once a second. When an inline handler blocks or loops and the heartbeat is older than `worker_timeout` (30 seconds by default), the master kills that worker and starts a new one. `app.listen(worker_timeout=0)` turns this off.
 - **Dead master.** If the master is killed, the workers notice within a second and shut down, so a restart never leaves old workers serving the port.
 - **Slow or hostile clients.** A request must arrive within `request_timeout`, an idle connection is closed after `idle_timeout`, and a client that does not read is dropped after `write_timeout`. These cost the worker nothing while they wait.
+- **Out of file descriptors.** When the worker reaches its open-file limit it stops accepting for a second at a time, logs the error, and leaves new connections waiting in the kernel queue instead of spinning the CPU. Raise the limit (`ulimit -n`, `LimitNOFILE=` in systemd) above `max_conn`.
 - **Memory.** Each worker holds at most `max_buffered` bytes of request bodies (16 MB by default) and answers 503 beyond that, instead of growing until the system kills it.
 
-A `@threaded` handler that never returns holds one pool thread forever, because Python cannot kill a thread. Give outgoing calls a timeout. The ORM does by default: 5 seconds to connect and 10 seconds per query on PostgreSQL.
+A `@threaded` handler that never returns holds one pool thread forever, because Python cannot kill a thread. Once its client has gone and the connection has been quiet for `idle_timeout`, the connection is closed, but the thread stays busy, and when every thread is stuck other `@threaded` requests wait. Give outgoing calls a timeout. The ORM does by default: 5 seconds to connect and 10 seconds per query on PostgreSQL.
 
 ## What about `async`?
 

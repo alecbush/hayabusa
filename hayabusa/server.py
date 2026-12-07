@@ -32,6 +32,7 @@ replaces hung workers, buffered access log.
 
 Put TLS in front (nginx, Caddy, a load balancer); this server speaks HTTP/1.1 only.
 """
+import errno
 import json as _jsonlib
 import logging
 import os
@@ -1165,8 +1166,8 @@ class Hayabusa:
 
         def pull(st):  # runs on a pool thread; st.stream is touched by no one else meanwhile
             job = st.stream
-            try:
-                res = (3, job()) if type(job) is _Job else (0, next(job))
+            try:  # a client that left while this waited in the queue gets no work done for it
+                res = (0, None) if st.dead else (3, job()) if type(job) is _Job else (0, next(job))
             except StopIteration:
                 res = (1, None)
             except BaseException as e:
@@ -1189,6 +1190,7 @@ class Hayabusa:
         process = self._process
         fast = _Fast(self._fast, self.max_header, self.max_headers, self.max_body) if _Fast is not None else None
         stopping = False
+        accepting = True  # False while out of file descriptors
         deadline = 0.0
         next_sweep = time.monotonic() + 1
 
@@ -1238,7 +1240,8 @@ class Hayabusa:
             if not stopping and (stop[0] or (stop_event is not None and stop_event.is_set())):
                 stopping = stop[0] = True
                 deadline = time.monotonic() + grace
-                sel.unregister(ls)
+                if accepting:
+                    sel.unregister(ls)
                 ls.close()
                 for st in tuple(conns):
                     if st.ws is not None:
@@ -1323,7 +1326,13 @@ class Hayabusa:
                     while True:
                         try:
                             s, _ = ls.accept()
-                        except OSError:  # BlockingIOError: another worker took it
+                        except OSError as e:  # BlockingIOError: another worker took it
+                            if e.errno in (errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM):
+                                # out of descriptors: the backlog stays readable, so select() would spin.
+                                # Stop accepting until the next sweep; connections wait in the kernel queue
+                                log.error("cannot accept connections: %s", e.strerror)
+                                sel.unregister(ls)
+                                accepting = False
                             break
                         if len(conns) >= max_conn:
                             s.close()
@@ -1492,8 +1501,9 @@ class Hayabusa:
                     elif st.pend:
                         if now - st.last > write_timeout:
                             drop(st)
-                    elif st.stream is not None:
-                        pass  # waiting on the generator: it sets the pace (server-sent events may idle)
+                    elif st.stream is not None:  # waiting on the generator: it sets the pace (server-sent events may idle)
+                        if st.pulling and now - st.last > idle_timeout and _peer_closed(st.s):
+                            drop(st)  # the client left: free its socket even if the generator or handler never returns
                     elif st.buf:
                         if now - st.t0 > request_timeout:
                             try:
@@ -1503,6 +1513,9 @@ class Hayabusa:
                             drop(st)
                     elif now - st.last > idle_timeout:
                         drop(st)
+                if not accepting and not stopping:
+                    sel.register(ls, R, None)
+                    accepting = True
                 self._flush_log()
                 if heartbeat:
                     heartbeat[0][heartbeat[1]] = now
@@ -1936,6 +1949,16 @@ class _Conn:
         self.linger = False  # closing after an error: discard input briefly so the client sees the reply
         self.ws = None         # WebSocket once upgraded
         self.ws_accept = None  # set by _process when a handler accepted an upgrade
+
+
+def _peer_closed(s):
+    """True once the client has closed or reset its end (a socket we are not reading from)"""
+    try:
+        return s.recv(1, socket.MSG_PEEK) == b""
+    except (BlockingIOError, InterruptedError):
+        return False
+    except OSError:
+        return True
 
 
 def _dechunk(buf, p, limit):

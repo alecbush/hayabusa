@@ -174,6 +174,15 @@ def sse(c):
     return c.stream(gen(), content_type="text/event-stream")
 
 
+@app.get("/stuckstream")
+def stuckstream(c):
+    def gen():
+        yield "first;"
+        time.sleep(10)  # a generator stuck on something that never answers
+        yield "late;"
+    return c.stream(gen())
+
+
 @app.get("/badstream")
 def badstream(c):
     def gen():
@@ -495,6 +504,20 @@ class Server(unittest.TestCase):
         time.sleep(1)
         self.assertTrue(os.path.exists(STREAM_MARK))  # generator closed long before its 5 s natural end
 
+    def test_stuck_stream_releases_a_departed_client(self):
+        s = socket.create_connection(("127.0.0.1", PORT))
+        s.settimeout(5)
+        s.sendall(b"GET /stuckstream HTTP/1.1\r\nHost: x\r\n\r\n")
+        r = b""
+        while b"first;" not in r:
+            r += s.recv(1000)
+        s.shutdown(socket.SHUT_WR)  # the client is done: the server must close although the generator is stuck
+        t = time.time()
+        while s.recv(1000):
+            pass
+        s.close()
+        self.assertLess(time.time() - t, 3.5)
+
     def test_large_body_in_small_pieces(self):
         import hashlib
         body = bytes(range(256)) * (3 * 4096)  # 3 MiB
@@ -571,6 +594,44 @@ class Database(unittest.TestCase):
             self.assertEqual(server.default_workers(), cpus)  # quota above cores: cores win
         finally:
             server._cgroup_cpu_limit = orig
+
+
+class Recovery(unittest.TestCase):
+    def test_out_of_file_descriptors_does_not_spin(self):
+        port = PORT + 4
+        pid = os.fork()
+        if pid == 0:
+            os.setsid()
+            import logging
+            import resource
+            logging.getLogger("hayabusa").setLevel(logging.CRITICAL)
+            resource.setrlimit(resource.RLIMIT_NOFILE, (40, 40))
+            serve(app, port=port, workers=1, idle_timeout=30)
+            os._exit(0)
+        socks = []
+        try:
+            time.sleep(0.8)
+            worker = int(raw_request(b"GET /pid HTTP/1.1\r\nHost: x\r\n\r\n", port).split(b"\r\n\r\n")[1])
+            for _ in range(60):  # more connections than the worker has descriptors
+                socks.append(socket.create_connection(("127.0.0.1", port)))
+            time.sleep(0.5)
+
+            def cpu():
+                f = open("/proc/%d/stat" % worker).read().rsplit(")", 1)[1].split()
+                return (int(f[11]) + int(f[12])) / os.sysconf("SC_CLK_TCK")
+            c0 = cpu()
+            time.sleep(1.5)
+            self.assertLess(cpu() - c0, 0.5, "worker spins while it cannot accept")
+            for x in socks:
+                x.close()
+            socks = []
+            time.sleep(1.5)
+            self.assertEqual(status_of(raw_request(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", port)), 200)
+        finally:
+            for x in socks:
+                x.close()
+            os.killpg(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
 
 
 class GracefulShutdown(unittest.TestCase):
