@@ -151,6 +151,21 @@ class AppTests(unittest.TestCase):
                     "/static//etc/passwd", "/static/..%5csecret.txt"):
             self.assertEqual(self.app.request(bad)[0], 404, bad)
 
+    def test_static_last_modified(self):
+        path = os.path.join(self.dir, "static", "app.css")
+        os.utime(path, (1700000000, 1700000000))
+        get = lambda **h: self.app.request("/static/app.css", headers=h)
+        st, h, b = get()
+        lastmod = "Tue, 14 Nov 2023 22:13:20 GMT"
+        self.assertEqual((st, h["last-modified"]), (200, lastmod))
+        for ims, want in ((lastmod, 304), ("Wed, 15 Nov 2023 00:00:00 GMT", 304),
+                          ("Tue, 14 Nov 2023 22:13:19 GMT", 200), ("garbage", 200), ("", 200),
+                          ("Tue, 14 Nov 99999999999 22:13:20 GMT", 200)):
+            self.assertEqual(get(**{"If-Modified-Since": ims})[0], want, ims)
+        self.assertEqual(get(**{"If-Modified-Since": lastmod, "If-None-Match": '"other"'})[0], 200)  # ETag wins
+        self.assertEqual(get(Range="bytes=0-0", **{"If-Range": lastmod})[:3:2], (206, b"b"))
+        self.assertEqual(get(Range="bytes=0-0", **{"If-Range": "Tue, 14 Nov 2023 22:13:19 GMT"})[0], 200)
+
     def test_static_ranges(self):
         write(self.dir, "static/r.txt", "0123456789")
         get = lambda rng, **h: self.app.request("/static/r.txt", headers={"Range": rng, **h})

@@ -512,9 +512,10 @@ class Hayabusa:
 
     def static(self, prefix, directory, max_age=3600):
         """serve files under `directory` (relative to the app root) at `prefix`: app.static("/static", "static").
-        Sends ETag / Cache-Control and answers If-None-Match with 304. Range gets 206, several ranges as multipart/byteranges (If-Range honoured). Dot-files and paths that leave the
+        Sends ETag / Last-Modified / Cache-Control and answers If-None-Match or If-Modified-Since with 304. Range gets 206, several ranges as multipart/byteranges (If-Range honoured). Dot-files and paths that leave the
         directory get 404. Files are read on the thread pool. For heavy static traffic use a CDN or the proxy."""
         import mimetypes
+        from email.utils import mktime_tz, parsedate_tz
         root = os.path.realpath(os.path.join(self.root, directory))
         prefix = prefix.rstrip("/")
         cache = "public, max-age=%d" % max_age
@@ -535,15 +536,27 @@ class Hayabusa:
                 c.header("ETag", etag)
                 c.header("Cache-Control", cache)
                 c.header("X-Content-Type-Options", "nosniff")
-                if c.req.header("if-none-match") == etag:
+                mtime = int(info.st_mtime)
+                lastmod = time.strftime("%a, %d %b %Y %H:%M:%S GMT", time.gmtime(mtime))
+                c.header("Last-Modified", lastmod)
+                inm = c.req.header("if-none-match")
+                if inm == etag:
                     return (304, b"", None)
+                ims = None if inm else parsedate_tz(c.req.header("if-modified-since") or "")  # RFC 9110: ETag wins
+                try:
+                    if ims and mtime <= mktime_tz(ims):
+                        return (304, b"", None)
+                except (OverflowError, ValueError):  # a date out of range: ignore the header
+                    pass
                 ctype = mimetypes.guess_type(full)[0] or "application/octet-stream"
                 if ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
                     ctype += "; charset=UTF-8"
                 c.header("Accept-Ranges", "bytes")
                 size, status, tail = info.st_size, 200, b""
                 spans = None
-                if c.req.header("if-range") in (None, etag):
+                if_range = c.req.header("if-range")
+                # a date only counts as a strong validator once the file is a second old (RFC 9110 8.8.2.2)
+                if if_range in (None, etag) or (if_range == lastmod and time.time() - info.st_mtime >= 1):
                     spans = _byte_ranges(c.req.header("range") or "", size)
                 if spans == []:
                     c.header("Content-Range", "bytes */%d" % size)
