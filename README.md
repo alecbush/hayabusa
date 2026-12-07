@@ -289,6 +289,7 @@ mysite/
 | [Deployment](docs/deployment.md) | configuration, Docker, systemd, proxies, platforms |
 | [The Rust core](docs/rust-core.md) | the optional extension that makes the server faster |
 | [Benchmarks](docs/benchmarks.md) | results and method |
+| [API reference and AI agent skill](hayabusa/skill/SKILL.md) | every public name, checked against the code; `hayabusa skill` installs it in a project for coding agents |
 
 ## Examples
 

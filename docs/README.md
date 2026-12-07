@@ -22,4 +22,5 @@ Hayabusa (隼, the peregrine falcon) is a fast, fully synchronous Python web fra
 
 - [Deployment](deployment.md): configuration, health checks, shutdown, Docker, systemd, reverse proxies, platforms
 - [The Rust core](rust-core.md): an optional extension that makes the server faster
+- [API reference](../hayabusa/skill/api-core.md) ([ORM](../hayabusa/skill/api-orm.md), [schemas, templates, middleware](../hayabusa/skill/api-schema-templates-middleware.md)): every public name, written for people and coding agents. `hayabusa skill` installs it with [SKILL.md](../hayabusa/skill/SKILL.md) in `.claude/skills/hayabusa` of a project.
 - [Benchmarks](benchmarks.md): HTTP, PostgreSQL and WebSocket numbers against other Python frameworks, and how to reproduce them

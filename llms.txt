@@ -1,0 +1,16 @@
+# hayabusa
+
+> Fast, fully synchronous Python web framework with no dependencies: routing, ORM and migrations, schemas, templates, middleware, WebSockets, pre-fork workers. Handlers are plain functions `def h(c): return c.text("hi")`; there is no async.
+
+Run `hayabusa skill` in a project to install the agent skill below into `.claude/skills/hayabusa`.
+
+## Agent skill and API reference
+
+- [SKILL.md](hayabusa/skill/SKILL.md): rules, app shape, pitfalls; read first
+- [Core API](hayabusa/skill/api-core.md): Hayabusa, routing, context, requests, responses, static files, threading, WebSockets, server, testing, CLI
+- [ORM API](hayabusa/skill/api-orm.md): Database, models, queries, transactions, migrations
+- [Schemas, templates, middleware API](hayabusa/skill/api-schema-templates-middleware.md)
+
+## Guides
+
+- [Documentation index](docs/README.md)
