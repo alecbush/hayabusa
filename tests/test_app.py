@@ -194,6 +194,26 @@ class AppTests(unittest.TestCase):
         st, h, b = self.app.request("/static/sub/a.txt", headers={"Accept-Encoding": "gzip"})  # escapes the root
         self.assertEqual((b, "content-encoding" in h), (b"A", False))
 
+    def test_static_precompressed_brotli(self):
+        import gzip
+        css = os.path.join(self.dir, "static", "app.css")
+        for ext, data in ((".gz", gzip.compress(b"body{}")), (".br", b"BROTLI-BYTES")):  # content is opaque to us
+            with open(css + ext, "wb") as fh:
+                fh.write(data)
+        enc = lambda ae: self.app.request("/static/app.css", headers={"Accept-Encoding": ae})[1].get("content-encoding")
+        for ae, want in (("gzip, deflate, br", "br"), ("br", "br"), ("*", "br"), ("gzip", "gzip"),
+                         ("br;q=0.5, gzip", "gzip"), ("br, gzip;q=0.9", "br"), ("br;q=0, *", "gzip"), ("", None)):
+            self.assertEqual(enc(ae), want, ae)
+        st, h, b = self.app.request("/static/app.css", headers={"Accept-Encoding": "br"})
+        self.assertEqual((b, h["vary"], h["content-type"]), (b"BROTLI-BYTES", "Accept-Encoding", "text/css; charset=UTF-8"))
+        self.assertTrue(h["etag"].endswith('-br"'))
+        os.utime(css + ".br", (1, 1))  # stale .br: fall back to the .gz
+        self.assertEqual(enc("br, gzip"), "gzip")
+        self.assertEqual(enc("br"), None)
+        os.remove(css + ".gz")
+        os.utime(css + ".br", None)  # only a .br: gzip-only clients get the plain file
+        self.assertEqual((enc("gzip"), enc("br")), (None, "br"))
+
     def test_static_ranges(self):
         write(self.dir, "static/r.txt", "0123456789")
         get = lambda rng, **h: self.app.request("/static/r.txt", headers={"Range": rng, **h})

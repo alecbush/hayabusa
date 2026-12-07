@@ -117,17 +117,20 @@ def _byte_ranges(header, size):
     if sum(e - s + 1 for s, e in spans) > size:
         return None
     return spans
-def _accepts_gzip(header):
-    """Accept-Encoding allows gzip: gzip / x-gzip listed, or else *, with a q above 0"""
+def _encoding_q(header, coding):
+    """the q Accept-Encoding gives `coding`: listed (x-gzip counts as gzip), or else *, or else 0"""
     q = {}
     for item in header.lower().split(","):
-        coding, _, params = item.partition(";")
+        name, _, params = item.partition(";")
         m = re.search(r"q\s*=\s*([^;\s]*)", params)  # a malformed q value counts as 0
         try:
-            q[coding.strip()] = float(m.group(1)) if m else 1.0
+            q[name.strip()] = float(m.group(1)) if m else 1.0
         except ValueError:
-            q[coding.strip()] = 0.0
-    return q.get("gzip", q.get("x-gzip", q.get("*", 0))) > 0
+            q[name.strip()] = 0.0
+    for name in (coding, "x-" + coding, "*"):
+        if name in q:
+            return q[name]
+    return 0.0
 
 
 _REASON = {100: b"Continue", 200: b"OK", 201: b"Created", 202: b"Accepted", 204: b"No Content",
@@ -526,7 +529,7 @@ class Hayabusa:
     def static(self, prefix, directory, max_age=3600):
         """serve files under `directory` (relative to the app root) at `prefix`: app.static("/static", "static").
         Sends ETag / Last-Modified / Cache-Control and answers If-None-Match or If-Modified-Since with 304. Range gets 206, several ranges as multipart/byteranges (If-Range honoured). A fresh
-        `name.gz` next to a file is sent instead, with Content-Encoding: gzip, to clients that accept gzip. Dot-files and paths that leave the
+        `name.br` or `name.gz` next to a file is sent instead, with Content-Encoding, to clients that accept it. Dot-files and paths that leave the
         directory get 404. Files are read on the thread pool. For heavy static traffic use a CDN or the proxy."""
         import mimetypes
         from email.utils import mktime_tz, parsedate_tz
@@ -544,22 +547,28 @@ class Hayabusa:
                 f = open(full, "rb")
             except (OSError, ValueError):  # missing, a directory, outside the root, or a NUL in the name
                 raise HTTPException(404) from None
-            src = full
-            try:  # a precompressed sibling, inside the root and no older than the file, wins for gzip clients
-                gz = os.path.realpath(full + ".gz")
-                if os.path.commonpath((root, gz)) == root and os.path.isfile(gz):
+            src, ext = full, ""
+            try:  # precompressed siblings inside the root and no older than the file: highest client q wins, br on a tie
+                ae, mtime0, best, vary = c.req.header("accept-encoding") or "", os.fstat(f.fileno()).st_mtime, 0.0, False
+                for side_ext, coding in ((".br", "br"), (".gz", "gzip")):
+                    side = os.path.realpath(full + side_ext)
+                    if os.path.commonpath((root, side)) == root and os.path.isfile(side):
+                        vary = True
+                        q = _encoding_q(ae, coding)
+                        if q > best and os.path.getmtime(side) >= mtime0:
+                            best, src, ext, enc = q, side, side_ext, coding
+                if vary:
                     c.header("Vary", "Accept-Encoding")
-                    if (os.path.getmtime(gz) >= os.fstat(f.fileno()).st_mtime
-                            and _accepts_gzip(c.req.header("accept-encoding") or "")):
-                        g = open(gz, "rb")
-                        f.close()
-                        f, src = g, gz
-                        c.header("Content-Encoding", "gzip")
+                if ext:
+                    g = open(src, "rb")
+                    f.close()
+                    f = g
+                    c.header("Content-Encoding", enc)
             except (OSError, ValueError):  # gone meanwhile, or another drive: serve the plain file
-                pass
+                src, ext = full, ""
             with f:
                 info = os.fstat(f.fileno())
-                etag = '"%x-%x%s"' % (info.st_mtime_ns, info.st_size, "-gz" if src != full else "")
+                etag = '"%x-%x%s"' % (info.st_mtime_ns, info.st_size, ext.replace(".", "-"))
                 c.header("ETag", etag)
                 c.header("Cache-Control", cache)
                 c.header("X-Content-Type-Options", "nosniff")
