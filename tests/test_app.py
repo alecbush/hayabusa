@@ -143,9 +143,9 @@ class AppTests(unittest.TestCase):
         st, h2, b = self.app.request("/static/app.css", method="HEAD")
         self.assertEqual((st, h2["content-length"], b), (200, "6", b""))
         self.assertEqual(self.app.request("/static/sub/a.txt")[2], b"A")
-        st, h, b = self.app.request("/static/big.bin")  # above 4 MB: streamed in chunks
-        self.assertEqual((st, h.get("transfer-encoding")), (200, "chunked"))
-        self.assertEqual(b.count(b"x"), 5 << 20)
+        st, h, b = self.app.request("/static/big.bin")  # above 4 MB: streamed, but with its exact length
+        self.assertEqual((st, h.get("transfer-encoding"), h["content-length"]), (200, None, str(5 << 20)))
+        self.assertEqual(b, b"x" * (5 << 20))
         for bad in ("/static/", "/static/nope", "/static/sub", "/static/.env", "/static/../secret.txt",
                     "/static/%2e%2e/secret.txt", "/static/sub/../../secret.txt", "/static/a%00b",
                     "/static//etc/passwd", "/static/..%5csecret.txt"):
@@ -235,6 +235,64 @@ class AppTests(unittest.TestCase):
         self.assertEqual(app.request("/docs")[1]["location"], "/docs/")
         self.assertEqual(app.request("//docs")[0], 404)  # never a "//host" redirect
 
+    def test_static_if_none_match_forms(self):
+        etag = self.app.request("/static/app.css")[1]["etag"]
+        for inm, want in ((etag, 304), ('"a", %s, "b"' % etag, 304), ("W/" + etag, 304), ("*", 304),
+                          ('"a","b"', 200), ("W/\"other\"", 200), (etag[:-1], 200)):
+            self.assertEqual(self.app.request("/static/app.css", headers={"If-None-Match": inm})[0], want, inm)
+        self.assertEqual(self.app.request("/static/app.css", headers={"Range": "bytes=0-0", "If-Range": "W/" + etag})[0],
+                         200)  # If-Range needs a strong match
+
+    def test_static_streamed_length_and_truncation(self):
+        st, h, b = self.app.request("/static/big.bin", method="HEAD")
+        self.assertEqual((st, h["content-length"], h.get("transfer-encoding"), b), (200, str(5 << 20), None, b""))
+        # a file that shrinks mid-send must fail (the server then drops the connection), never send a short body
+        import hayabusa.server as srv
+        path = os.path.join(self.dir, "static", "big.bin")
+        c = srv.Context(srv.Req("GET", "/static/big.bin", "", b"GET /static/big.bin HTTP/1.1\r\nHost: t", b"", {}),
+                        self.app)
+        _, body, _ = self.app._dispatch(b"GET", b"/static/big.bin")[0](c)
+        it = iter(body)
+        next(it)
+        os.truncate(path, 1 << 20)
+        with self.assertRaises(OSError):
+            for _ in it:
+                pass
+
+    def test_static_immutable_and_fallback(self):
+        write(self.dir, "dist/index.html", "<p>app</p>")
+        write(self.dir, "dist/assets/app.3f9a1c.js", "x()")
+        app = Hayabusa(root=self.dir)
+        app.static("/", "dist", immutable=True, fallback="index.html")
+        st, h, b = app.request("/assets/app.3f9a1c.js")
+        self.assertEqual((st, h["cache-control"], h["content-type"]),
+                         (200, "public, max-age=31536000, immutable", "text/javascript; charset=UTF-8"))
+        for path in ("/", "/index.html", "/settings/profile", "/settings/"):  # HTML and client routes: revalidated
+            st, h, b = app.request(path)
+            self.assertEqual((st, b, h["cache-control"]), (200, b"<p>app</p>", "no-cache"), path)
+        for path in ("/assets/missing.js", "/favicon.ico", "/.env"):  # a missing asset is still a 404
+            self.assertEqual(app.request(path)[0], 404, path)
+        self.assertEqual(self.app.request("/static/nope")[0], 404)  # no fallback unless asked
+        self.assertIn("max-age=3600", self.app.request("/static/app.css")[1]["cache-control"])
+        app = Hayabusa(root=self.dir)
+        app.static("/", "dist", fallback="missing.html")
+        self.assertEqual(app.request("/settings")[0], 404)
+
+    def test_static_mime_table(self):
+        import mimetypes
+        for name, want in (("a.js", "text/javascript; charset=UTF-8"), ("a.mjs", "text/javascript; charset=UTF-8"),
+                           ("a.WASM", "application/wasm"), ("a.webmanifest", "application/manifest+json; charset=UTF-8"),
+                           ("a.avif", "image/avif"), ("a.woff2", "font/woff2"), ("a.svg", "image/svg+xml"),
+                           ("a.unknownext", "application/octet-stream")):
+            write(self.dir, "static/" + name, "x")
+            self.assertEqual(self.app.request("/static/" + name)[1]["content-type"], want, name)
+        old = mimetypes.guess_type
+        mimetypes.guess_type = lambda *a, **k: ("text/plain", None)  # a broken OS registry
+        try:
+            self.assertEqual(self.app.request("/static/a.js")[1]["content-type"], "text/javascript; charset=UTF-8")
+        finally:
+            mimetypes.guess_type = old
+
     def test_static_ranges(self):
         write(self.dir, "static/r.txt", "0123456789")
         get = lambda rng, **h: self.app.request("/static/r.txt", headers={"Range": rng, **h})
@@ -266,14 +324,16 @@ class AppTests(unittest.TestCase):
         st, h, b = self.app.request("/static/big.bin", headers={"Range": "bytes=0-0,-%d" % (5 << 20)})
         self.assertEqual(st, 200)  # overlapping, more than the file: whole file
         st, h, b = self.app.request("/static/big.bin", headers={"Range": "bytes=0-9,10-"})  # streamed
-        self.assertEqual((st, h.get("transfer-encoding"), b.count(b"x")), (206, "chunked", 5 << 20))
+        self.assertEqual((st, h.get("transfer-encoding"), h["content-length"]), (206, None, str(len(b))))
+        self.assertEqual(b.count(b"x"), 5 << 20)
         etag = self.app.request("/static/r.txt")[1]["etag"]
         self.assertEqual(get("bytes=0-0", **{"If-Range": etag})[:3:2], (206, b"0"))
         self.assertEqual(get("bytes=0-0", **{"If-Range": '"stale"'})[:3:2], (200, b"0123456789"))
         st, h, b = self.app.request("/static/r.txt", method="HEAD", headers={"Range": "bytes=0-3"})
         self.assertEqual((st, h["content-length"], b), (206, "4", b""))
         st, h, b = self.app.request("/static/big.bin", headers={"Range": "bytes=1-%d" % (5 << 20)})  # streamed
-        self.assertEqual((st, h["content-range"], b.count(b"x")), (206, "bytes 1-5242879/5242880", (5 << 20) - 1))
+        self.assertEqual((st, h["content-range"], h["content-length"], b), (206, "bytes 1-5242879/5242880",
+                                                                          str((5 << 20) - 1), b"x" * ((5 << 20) - 1)))
 
     def test_cookies(self):
         @self.app.get("/c")

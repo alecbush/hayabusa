@@ -95,12 +95,23 @@ def events(c):
 
 When the client goes away, the generator is closed, so its `finally` blocks run.
 
+If you know the total size up front, pass `length=` (`c.stream(gen(), length=size)`): the response then carries a `Content-Length` instead of chunked encoding, so clients can show progress. The generator must yield exactly that many bytes; raise to abort, and the connection is dropped.
+
 ## Static files
 
 ```python
 app.static("/static", "static")           # <app folder>/static/app.css -> /static/app.css
+app.static("/", "dist", immutable=True, fallback="index.html")   # a built single-page app
 ```
 
-Responses carry an `ETag`, `Last-Modified` and `Cache-Control: public, max-age=3600` (change it with `max_age=`). A matching `If-None-Match`, or an `If-Modified-Since` no older than the file, is answered with 304; when both are sent, `If-None-Match` decides. `If-Range` accepts the ETag or the `Last-Modified` date. A single byte range (`Range: bytes=0-99`, `bytes=500-`, `bytes=-500`) is answered with 206 and `Content-Range`, honouring `If-Range`. Several ranges (`bytes=0-99,500-599`) get a 206 `multipart/byteranges` body. Ranges past the end are dropped, and if none is left the answer is 416. Malformed headers, more than 16 ranges, or overlapping ranges that add up to more than the file get the whole file. This lets browsers seek in audio and video. Files above 4 MB are streamed. If `app.css.br` or `app.css.gz` sits next to `app.css` and is no older than it, clients that accept brotli or gzip get those bytes with `Content-Encoding: br` or `gzip`. The client's `Accept-Encoding` q values choose between the two, and brotli wins a tie. Create them at build time, e.g. `brotli -k -q 11 static/*.css` and `gzip -k -9 static/*.css`. Every file with such a sibling is sent with `Vary: Accept-Encoding`. A folder serves its `index.html`: `/static/docs/` sends `static/docs/index.html`, and `/static/docs` is redirected (301) to `/static/docs/` so relative links in the page work. A folder without `index.html` gets 404; folders are never listed. With `app.static("/", "public")` this serves a whole static site. Dot-files and any path that leaves the folder get 404.
+- **Caching.** Responses carry an `ETag`, `Last-Modified` and `Cache-Control: public, max-age=3600` (change it with `max_age=`). A matching `If-None-Match` (one tag, a list, a weak `W/` tag, or `*`), or an `If-Modified-Since` no older than the file, is answered with 304. When both are sent, `If-None-Match` decides.
+- **Fingerprinted builds.** With `immutable=True`, meant for build output whose names change with their content (`app.3f9a1c.js`), files are sent with `Cache-Control: public, max-age=31536000, immutable` and HTML with `no-cache`, so a new deploy is picked up at once while assets are never fetched twice.
+- **Single-page apps.** With `fallback="index.html"`, a missing path whose last segment has no dot, such as the client-side route `/settings/profile`, gets that file. A missing asset such as `/app.js` still gets 404.
+- **Byte ranges.** A single range (`Range: bytes=0-99`, `bytes=500-`, `bytes=-500`) gets 206 with `Content-Range`; several (`bytes=0-99,500-599`) get a 206 `multipart/byteranges` body. Ranges past the end are dropped, and if none is left the answer is 416. Malformed headers, more than 16 ranges, or overlapping ranges that add up to more than the file get the whole file. `If-Range` accepts the ETag or the `Last-Modified` date. This lets browsers seek in audio and video and resume downloads.
+- **Precompressed files.** If `app.css.br` or `app.css.gz` sits next to `app.css` and is no older than it, clients that accept brotli or gzip get those bytes with `Content-Encoding: br` or `gzip`. The client's `Accept-Encoding` q values choose between the two, and brotli wins a tie. Create them at build time, e.g. `brotli -k -q 11 static/*.css` and `gzip -k -9 static/*.css`. Every file with such a sibling is sent with `Vary: Accept-Encoding`.
+- **Folders.** A folder serves its `index.html`: `/static/docs/` sends `static/docs/index.html`, and `/static/docs` is redirected (301) to `/static/docs/` so relative links in the page work. A folder without `index.html` gets 404; folders are never listed.
+- **Content types.** A built-in table covers web file types (`.js` is always `text/javascript`, `.wasm` `application/wasm`, `.woff2` `font/woff2`, ...), so the answer does not depend on the Python version or the Windows registry. Other extensions fall back to Python's `mimetypes`.
+- **Large files.** Bodies above 4 MB are streamed, still with an exact `Content-Length`. If a file shrinks while it is being sent, the connection is dropped rather than a short body sent.
+- **Safety.** Dot-files and any path that leaves the folder, symlinks included, get 404.
 
 This is meant for an app's own CSS, scripts and images. For large downloads or heavy static traffic, let the reverse proxy or a CDN serve the folder.

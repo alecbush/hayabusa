@@ -117,6 +117,24 @@ def _byte_ranges(header, size):
     if sum(e - s + 1 for s, e in spans) > size:
         return None
     return spans
+def _etag_in(header, etag):
+    """If-None-Match `header` matches `etag`: "*", or any tag in its list, W/ ignored (weak comparison, RFC 9110 13.1.2)"""
+    if header.strip() == "*":
+        return True
+    return any(t.strip().removeprefix("W/") == etag for t in header.split(","))
+
+
+# web file types, so a misconfigured OS registry (Windows) or an older Python cannot send .js as text/plain under nosniff
+_MIME = {".html": "text/html", ".htm": "text/html", ".css": "text/css", ".js": "text/javascript", ".mjs": "text/javascript",
+         ".json": "application/json", ".map": "application/json", ".webmanifest": "application/manifest+json",
+         ".xml": "application/xml", ".txt": "text/plain", ".csv": "text/csv", ".md": "text/markdown",
+         ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
+         ".webp": "image/webp", ".avif": "image/avif", ".ico": "image/x-icon", ".woff": "font/woff",
+         ".woff2": "font/woff2", ".ttf": "font/ttf", ".otf": "font/otf", ".wasm": "application/wasm",
+         ".pdf": "application/pdf", ".mp4": "video/mp4", ".webm": "video/webm", ".mp3": "audio/mpeg",
+         ".m4a": "audio/mp4", ".ogg": "audio/ogg", ".wav": "audio/wav", ".zip": "application/zip"}
+
+
 def _encoding_q(header, coding):
     """the q Accept-Encoding gives `coding`: listed (x-gzip counts as gzip), or else *, or else 0"""
     q = {}
@@ -400,12 +418,13 @@ class Context:
     def body(self, data, status=None, headers=None, content_type="application/octet-stream"):
         return self._out(data, content_type.encode(), status, headers)
 
-    def stream(self, iterable, content_type="text/plain; charset=UTF-8", status=None, headers=None):
-        """stream a generator of str/bytes chunks (chunked transfer encoding).
+    def stream(self, iterable, content_type="text/plain; charset=UTF-8", status=None, headers=None, length=None):
+        """stream a generator of str/bytes chunks (chunked transfer encoding; with length=, the exact byte count,
+        a Content-Length instead: then the generator must yield exactly that many bytes, or raise to drop the connection).
         Chunks are pulled on the worker's thread pool (listen(threads=), default 64), so a generator may
         wait (sleep, poll, block on I/O) without stalling other requests. Code inside it runs on a
         thread: use thread-safe resources (the ORM gives each thread its own connection)."""
-        return self._out(iterable, content_type.encode(), status, headers)
+        return self._out(iterable if length is None else _Sized(iterable, length), content_type.encode(), status, headers)
 
     def redirect(self, location, status=302):
         self.header("Location", location)
@@ -418,6 +437,17 @@ class Context:
         if type(body) is str:
             body = body.encode()
         return self._out(body or b"", None if body == b"" else _BIN, status, headers)
+
+
+class _Sized:
+    """a c.stream() body whose total length is known up front: sent with Content-Length, not chunked"""
+    __slots__ = ("it", "length")
+
+    def __init__(self, it, length):
+        self.it, self.length = it, length
+
+    def __iter__(self):
+        return iter(self.it)
 
 
 def _norm(r):
@@ -526,17 +556,21 @@ class Hayabusa:
     def templates(self, t):
         self._templates = t
 
-    def static(self, prefix, directory, max_age=3600):
+    def static(self, prefix, directory, max_age=3600, immutable=False, fallback=None):
         """serve files under `directory` (relative to the app root) at `prefix`: app.static("/static", "static").
         Sends ETag / Last-Modified / Cache-Control and answers If-None-Match or If-Modified-Since with 304. Range gets 206, several ranges as multipart/byteranges (If-Range honoured). A fresh
         `name.br` or `name.gz` next to a file is sent instead, with Content-Encoding, to clients that accept it. A folder
         serves its index.html (a path without the trailing slash is redirected to it); there are no listings. Dot-files and paths that leave the
-        directory get 404. Files are read on the thread pool. For heavy static traffic use a CDN or the proxy."""
+        directory get 404. Files are read on the thread pool. For heavy static traffic use a CDN or the proxy.
+        immutable=True: for fingerprinted build output (app.3f9a1c.js): files are cached for a year, HTML is
+        revalidated every time (no-cache). fallback="index.html": a missing path whose last segment has no dot
+        (a client-side route like /settings/profile, not a missing asset) gets that file, for single-page apps."""
         import mimetypes
         from email.utils import mktime_tz, parsedate_tz
         root = os.path.realpath(os.path.join(self.root, directory))
         prefix = prefix.rstrip("/")
-        cache = "public, max-age=%d" % max_age
+        cache = "public, max-age=31536000, immutable" if immutable else "public, max-age=%d" % max_age
+        fallback = os.path.realpath(os.path.join(root, fallback)) if fallback else None
 
         def serve_file(c):
             rel = c.req.path[len(prefix) + 1:].replace("\\", "/")
@@ -554,7 +588,12 @@ class Hayabusa:
                         return c.redirect(loc + ("?" + c.req.raw_query if c.req.raw_query else ""), 301)
                 f = open(full, "rb")
             except (OSError, ValueError):  # missing, a folder without index.html, outside the root, or a NUL in the name
-                raise HTTPException(404) from None
+                if not fallback or "." in rel.rsplit("/", 1)[-1]:
+                    raise HTTPException(404) from None
+                try:
+                    full, f = fallback, open(fallback, "rb")
+                except OSError:
+                    raise HTTPException(404) from None
             src, ext = full, ""
             try:  # precompressed siblings inside the root and no older than the file: highest client q wins, br on a tie
                 ae, mtime0, best, vary = c.req.header("accept-encoding") or "", os.fstat(f.fileno()).st_mtime, 0.0, False
@@ -578,13 +617,13 @@ class Hayabusa:
                 info = os.fstat(f.fileno())
                 etag = '"%x-%x%s"' % (info.st_mtime_ns, info.st_size, ext.replace(".", "-"))
                 c.header("ETag", etag)
-                c.header("Cache-Control", cache)
+                c.header("Cache-Control", "no-cache" if immutable and full.endswith((".html", ".htm")) else cache)
                 c.header("X-Content-Type-Options", "nosniff")
                 mtime = int(info.st_mtime)
                 lastmod = time.strftime("%a, %d %b %Y %H:%M:%S GMT", time.gmtime(mtime))
                 c.header("Last-Modified", lastmod)
                 inm = c.req.header("if-none-match")
-                if inm == etag:
+                if inm and _etag_in(inm, etag):
                     return (304, b"", None)
                 ims = None if inm else parsedate_tz(c.req.header("if-modified-since") or "")  # RFC 9110: ETag wins
                 try:
@@ -592,8 +631,10 @@ class Hayabusa:
                         return (304, b"", None)
                 except (OverflowError, ValueError):  # a date out of range: ignore the header
                     pass
-                ctype = mimetypes.guess_type(full)[0] or "application/octet-stream"
-                if ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
+                ctype = (_MIME.get(os.path.splitext(full)[1].lower()) or mimetypes.guess_type(full)[0]
+                         or "application/octet-stream")
+                if ctype.startswith("text/") or ctype in ("application/javascript", "application/json",
+                                                          "application/manifest+json", "application/xml"):
                     ctype += "; charset=UTF-8"
                 c.header("Accept-Ranges", "bytes")
                 size, status, tail = info.st_size, 200, b""
@@ -627,19 +668,20 @@ class Hayabusa:
                         fh.seek(start)
                         while left:
                             piece = fh.read(min(left, 1 << 18))
-                            if not piece:
-                                return
+                            if not piece:  # the file shrank mid-send: fail rather than send a short body
+                                raise OSError("%s changed while it was being sent" % src)
                             left -= len(piece)
                             yield piece
                     if tail:
                         yield tail
-                if sum(len(h) + n for h, _, n in parts) <= 4 << 20:
+                total = sum(len(h) + n for h, _, n in parts) + len(tail)
+                if total <= 4 << 20:
                     return c.body(b"".join(chunks(f)), status=status, content_type=ctype)
 
             def stream():  # big body: stream it, never hold it whole in memory
                 with open(src, "rb") as fh:
                     yield from chunks(fh)
-            return c.stream(stream(), content_type=ctype, status=status)
+            return c.stream(stream(), content_type=ctype, status=status, length=total)
         serve_file._threaded = True
         if prefix:
             self.get(prefix, serve_file)  # "/static" itself: redirects to "/static/" when it has an index.html
@@ -781,9 +823,11 @@ class Hayabusa:
     def _respond(self, method, ver, close, status, rbody, ctype, extra):
         """-> (bytes to send now, body iterator or None, chunked?, close?)"""
         if type(rbody) is not bytes:  # c.stream(): send the head now, the body from the event loop
-            chunked = ver == b"HTTP/1.1"
-            close = close or not chunked  # HTTP/1.0 has no chunked encoding: end of body = close
-            data = b"%s%s%s%s%s" % (_prefix(status, ctype), b"\r\nTransfer-Encoding: chunked" if chunked else b"",
+            n = rbody.length if type(rbody) is _Sized else None
+            chunked = n is None and ver == b"HTTP/1.1"
+            close = close or (n is None and not chunked)  # HTTP/1.0 has no chunked encoding: end of body = close
+            framing = b"\r\nContent-Length: %d" % n if n is not None else b"\r\nTransfer-Encoding: chunked" if chunked else b""
+            data = b"%s%s%s%s%s" % (_prefix(status, ctype), framing,
                                     extra, b"\r\nConnection: close" if close else b"", _date_hdr())
             it = iter(rbody)
             if method == b"HEAD":
