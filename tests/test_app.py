@@ -590,7 +590,10 @@ class DatabaseForkTests(unittest.TestCase):
         self.assertEqual(db.query_value("select count(*) from t"), 1)
 
     def test_fail_fast_while_the_database_is_down(self):
-        import psycopg
+        try:
+            import psycopg
+        except ImportError:
+            self.skipTest("psycopg not installed (pip install -r requirements-dev.txt)")
         db = orm.Database("postgresql://u@127.0.0.1:1/x")  # nothing listens on port 1
         with self.assertRaises(psycopg.OperationalError):
             db.execute("select 1")
