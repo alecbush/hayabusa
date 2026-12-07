@@ -6,7 +6,7 @@ import time
 import unittest
 
 from hayabusa import orm
-from hayabusa import Hayabusa, HTTPException, serve
+from hayabusa import Hayabusa, HTTPException, serve, threaded
 
 PORT = 8020
 
@@ -181,6 +181,30 @@ def stuckstream(c):
         time.sleep(10)  # a generator stuck on something that never answers
         yield "late;"
     return c.stream(gen())
+
+
+@app.get("/spin")
+def spin(c):
+    while True:  # an inline handler that never returns
+        time.sleep(0.01)
+
+
+@app.get("/hang")
+@threaded
+def hang(c):
+    time.sleep(5)
+    return c.text("late")
+
+
+@app.get("/tquick")
+@threaded
+def tquick(c):
+    return c.text("quick")
+
+
+@app.get("/big")
+def big(c):
+    return c.body(b"x" * (8 << 20))
 
 
 @app.get("/badstream")
@@ -596,7 +620,126 @@ class Database(unittest.TestCase):
             server._cgroup_cpu_limit = orig
 
 
+def _start(port, target=None, **opts):
+    """fork a server in its own process group -> master pid; target() replaces serve(app, ...)"""
+    pid = os.fork()
+    if pid == 0:
+        os.setsid()
+        import logging
+        logging.getLogger("hayabusa").setLevel(logging.CRITICAL)
+        (target or (lambda: serve(app, port=port, **opts)))()
+        os._exit(0)
+    for _ in range(50):
+        try:
+            socket.create_connection(("127.0.0.1", port)).close()
+            break
+        except OSError:
+            time.sleep(0.1)
+    return pid
+
+
+def _wait(pid, seconds):
+    """-> exit code, or None if the process is still running after `seconds`"""
+    end = time.time() + seconds
+    while time.time() < end:
+        done, status = os.waitpid(pid, os.WNOHANG)
+        if done:
+            return os.waitstatus_to_exitcode(status)
+        time.sleep(0.05)
+    return None
+
+
+def _kill(pid):
+    try:
+        os.killpg(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+    except (ProcessLookupError, ChildProcessError):
+        pass
+
+
 class Recovery(unittest.TestCase):
+    def test_full_pool_answers_503(self):
+        port = PORT + 5
+        pid = _start(port, workers=1, threads=2, request_timeout=1)
+        socks = []
+        try:
+            for _ in range(2):  # both pool threads stuck for 5 s
+                socks.append(socket.create_connection(("127.0.0.1", port)))
+                socks[-1].sendall(b"GET /hang HTTP/1.1\r\nHost: x\r\n\r\n")
+            time.sleep(0.2)
+            t = time.time()
+            r = raw_request(b"GET /tquick HTTP/1.1\r\nHost: x\r\n\r\n", port, read_timeout=6)
+            self.assertEqual(status_of(r), 503)
+            self.assertLess(time.time() - t, 3)
+            self.assertEqual(status_of(raw_request(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", port)), 200)
+        finally:
+            for x in socks:
+                x.close()
+            _kill(pid)
+
+    def test_workers_that_cannot_start_stop_the_server(self):
+        port = PORT + 6
+
+        def target():
+            bad = Hayabusa()
+            bad.get("/", lambda c: c.text("x"))
+
+            def broken():
+                raise RuntimeError("cannot start")
+            bad._freeze = broken
+            try:
+                serve(bad, port=port, workers=2)
+            except RuntimeError:
+                os._exit(7)
+        pid = _start(port, target)
+        try:
+            self.assertEqual(_wait(pid, 15), 7)
+        finally:
+            _kill(pid)
+
+    def test_stuck_handler_cannot_block_shutdown(self):
+        port = PORT + 7
+        pid = _start(port, workers=1, worker_timeout=0, grace=1)
+        try:
+            s = socket.create_connection(("127.0.0.1", port))
+            s.sendall(b"GET /spin HTTP/1.1\r\nHost: x\r\n\r\n")
+            time.sleep(0.3)
+            os.kill(pid, signal.SIGTERM)
+            self.assertIsNotNone(_wait(pid, 6), "a stuck handler kept the server from stopping")
+            s.close()
+        finally:
+            _kill(pid)
+
+    def test_unsent_responses_are_capped(self):
+        port = PORT + 8
+        pid = _start(port, workers=1, max_buffered=4 * 1024 * 1024, write_timeout=60)
+        socks = []
+        try:
+            for _ in range(3):  # 3 x 8 MB responses to clients that never read
+                x = socket.socket()
+                x.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                x.connect(("127.0.0.1", port))
+                x.sendall(b"GET /big HTTP/1.1\r\nHost: x\r\n\r\n")
+                socks.append(x)
+            time.sleep(3)
+            dropped = 0
+            for x in socks:
+                x.settimeout(1)
+                try:
+                    while x.recv(1 << 20):
+                        pass
+                    dropped += 1
+                except ConnectionResetError:
+                    dropped += 1
+                except socket.timeout:
+                    pass
+            self.assertGreaterEqual(dropped, 2)
+            self.assertEqual(status_of(raw_request(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", port)), 200)
+        finally:
+            for x in socks:
+                x.close()
+            _kill(pid)
+
     def test_out_of_file_descriptors_does_not_spin(self):
         port = PORT + 4
         pid = os.fork()

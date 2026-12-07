@@ -35,7 +35,7 @@ Arguments to `app.listen()` override the environment. All of them are optional.
 | `write_timeout` | 30 s | time a client may go without reading its response |
 | `grace` | 10 s | time in-flight requests get to finish at shutdown |
 | `max_conn` | 10000 (500 on Windows) | open connections per worker; more are refused |
-| `max_buffered` | 16 MB | request-body bytes one worker holds at once; beyond it, 503 |
+| `max_buffered` | 16 MB | request-body bytes one worker holds at once (beyond it, 503), and unsent response bytes (beyond it, readers stalled for a second are dropped) |
 | `access_log` | off | one line per request on stdout |
 | `ws_ping` | 20 s | WebSocket ping interval and dead-connection timeout |
 | `ws_max_pending` | 4 MB | unsent bytes per WebSocket before a slow reader is dropped |
@@ -43,7 +43,7 @@ Arguments to `app.listen()` override the environment. All of them are optional.
 
 Request limits are attributes of the app: `app.max_body` (10 MB), `app.max_header` (16 KB), `app.max_headers` (100).
 
-Size the container's memory for about `workers x (20 MB + 2 x max_buffered)` plus your own data.
+Size the container's memory for about `workers x (20 MB + 3 x max_buffered)` plus your own data.
 
 ## Health checks
 
@@ -60,7 +60,10 @@ On SIGTERM or SIGINT (Ctrl-Break on Windows) the server:
 1. stops accepting connections,
 2. closes idle keep-alive connections and sends WebSockets close code 1001,
 3. lets in-flight requests and streams finish, for up to `grace` seconds,
-4. exits with status 0.
+4. kills a worker still busy 2 seconds after that (a handler that never returns),
+5. exits with status 0.
+
+If a worker fails to start 5 times in a row (it exits before its event loop runs, for example because a route does not compile), the server stops and `app.listen()` raises `RuntimeError`, so the process exits with an error your process manager can see.
 
 Give your process manager a stop timeout longer than `grace` (for example `stop_grace_period: 15s` in Compose, `TimeoutStopSec=15` in systemd, `terminationGracePeriodSeconds: 15` in Kubernetes).
 

@@ -504,7 +504,17 @@ def threaded(fn):
 
 class _Job:
     """a @threaded request parked in st.stream until a pool thread runs it"""
-    __slots__ = ("app", "route", "method", "target", "ver", "close", "head", "body", "queued")
+    __slots__ = ("app", "route", "method", "target", "ver", "close", "head", "body", "queued", "token")
+
+    def __init__(self):
+        self.token = [None]  # whoever pops it answers the request: a pool thread, or the loop with a 503
+
+    def claim(self):
+        try:
+            self.token.pop()  # atomic: exactly one caller wins
+            return True
+        except IndexError:
+            return False
 
     def __call__(self):
         """-> (response bytes, body iterator or None, chunked?, close?)"""
@@ -1076,8 +1086,9 @@ class Hayabusa:
               max_buffered=16 * 1024 * 1024, ws_ping=20.0, ws_max_pending=4 * 1024 * 1024, pubsub=None,
               heartbeat=None, orphaned=None):
         """one worker: serve until told to stop, then drain in-flight requests (up to `grace` seconds).
-        max_buffered caps the request-body bytes one worker holds at once (large bodies beyond it get 503);
-        peak memory per worker is about 2 x max_buffered plus ~20 MB, so size containers for that.
+        max_buffered caps the request-body bytes one worker holds at once (large bodies beyond it get 503),
+        and the unsent response bytes (beyond it, readers stalled for a second are dropped, largest first);
+        peak memory per worker is about 3 x max_buffered plus ~20 MB, so size containers for that.
         @threaded handlers and stream generators run on a pool of `threads` threads, so code that waits
         there never blocks the loop. heartbeat = (shared array, index): the loop stamps it every second
         so the master can replace a worker whose loop is stuck. orphaned() -> True once the master is gone."""
@@ -1167,7 +1178,10 @@ class Hayabusa:
         def pull(st):  # runs on a pool thread; st.stream is touched by no one else meanwhile
             job = st.stream
             try:  # a client that left while this waited in the queue gets no work done for it
-                res = (0, None) if st.dead else (3, job()) if type(job) is _Job else (0, next(job))
+                if type(job) is _Job:
+                    res = (0, None) if st.dead or not job.claim() else (3, job())
+                else:
+                    res = (0, None) if st.dead else (0, next(job))
             except StopIteration:
                 res = (1, None)
             except BaseException as e:
@@ -1319,7 +1333,7 @@ class Hayabusa:
                             st.pend = b""
                             sel.register(st.s, R, st)
                         else:  # the write branch finishes it: the rest of the bytes, the stream, the close
-                            st.pend = st.pend[n:]
+                            st.pend = memoryview(st.pend)[n:]  # a view: no copy of a large response
                             sel.register(st.s, W, st)
                     continue
                 if st is None:
@@ -1463,7 +1477,7 @@ class Hayabusa:
                         drop(st)
                         continue
                     if n < len(out) or st.stream is not None:
-                        st.pend = out[n:]
+                        st.pend = memoryview(out)[n:]
                         sel.modify(s, W, st)
                         continue
                 elif st.stream is not None:  # a @threaded handler with nothing to flush before it
@@ -1502,7 +1516,15 @@ class Hayabusa:
                         if now - st.last > write_timeout:
                             drop(st)
                     elif st.stream is not None:  # waiting on the generator: it sets the pace (server-sent events may idle)
-                        if st.pulling and now - st.last > idle_timeout and _peer_closed(st.s):
+                        job = st.stream
+                        if st.pulling and type(job) is _Job and now - job.queued > request_timeout and job.claim():
+                            # every pool thread is busy (perhaps stuck): answer instead of letting the request wait
+                            try:
+                                st.s.send(_error(503))
+                            except OSError:
+                                pass
+                            drop(st)  # its queue entry is skipped when a thread reaches it
+                        elif st.pulling and now - st.last > idle_timeout and _peer_closed(st.s):
                             drop(st)  # the client left: free its socket even if the generator or handler never returns
                     elif st.buf:
                         if now - st.t0 > request_timeout:
@@ -1516,6 +1538,14 @@ class Hayabusa:
                 if not accepting and not stopping:
                     sel.register(ls, R, None)
                     accepting = True
+                unsent = sum(len(c.pend) for c in conns if c.ws is None)
+                if unsent > max_buffered:  # responses waiting for slow readers: drop the most stalled, largest first
+                    for st in sorted((c for c in conns if c.ws is None and c.pend and now - c.last > 1),
+                                     key=lambda c: len(c.pend), reverse=True):
+                        if unsent <= max_buffered:
+                            break
+                        unsent -= len(st.pend)
+                        drop(st)
                 self._flush_log()
                 if heartbeat:
                     heartbeat[0][heartbeat[1]] = now
@@ -1828,7 +1858,7 @@ class _Hub:
             except (KeyError, ValueError):
                 pass
         else:
-            st.pend += data
+            st.pend = b"".join((st.pend, data))  # pend may be a memoryview
             if len(st.pend) > self.max_pending:  # client not reading: drop it rather than buffer without limit
                 self.dead.append(st)
 
@@ -2130,6 +2160,9 @@ def _apply_selector_override():
         selectors.DefaultSelector = selectors.SelectSelector
 
 
+BOOT_ATTEMPTS = 5  # a worker slot that fails to start this many times in a row stops the server
+
+
 def _serve_fork(app, socks, workers, opts, relay=None, worker_timeout=0):
     import multiprocessing
     kids = {}  # pid -> (start time, worker index)
@@ -2137,10 +2170,13 @@ def _serve_fork(app, socks, workers, opts, relay=None, worker_timeout=0):
     STOP = (signal.SIGTERM, signal.SIGINT)
     master = os.getpid()
     beats = multiprocessing.RawArray("d", workers)  # shared memory: each worker's last loop turn (monotonic)
+    boot_fails = [0] * workers  # consecutive exits before the first heartbeat, per worker slot
+    failed = []
+    deadline = [0.0]  # when stopping: workers still alive after this are killed
 
     def spawn(i):
         ls = socks[i % len(socks)]
-        beats[i] = time.monotonic()
+        t = beats[i] = time.monotonic()
         # Stop signals wait while a worker is forked. One that arrived in between would miss the new worker,
         # or reach it while it still has the master's handler; either way that worker would never stop.
         signal.pthread_sigmask(signal.SIG_BLOCK, STOP)
@@ -2170,12 +2206,14 @@ def _serve_fork(app, socks, workers, opts, relay=None, worker_timeout=0):
                 code = 1
             finally:
                 os._exit(code)
-        kids[pid] = (time.monotonic(), i)
+        kids[pid] = (t, i)  # beats[i] still equal to t when it exits = it never reached its event loop
         signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP)
 
     def stop(*_):
         if not stopping[0]:
             stopping[0] = True
+            deadline[0] = time.monotonic() + opts.get("grace", 10.0) + 2
+            signal.setitimer(signal.ITIMER_REAL, 1, 1)  # the watchdog enforces the deadline
             log.info("shutting down: draining workers")
         for pid in kids:
             try:
@@ -2185,8 +2223,17 @@ def _serve_fork(app, socks, workers, opts, relay=None, worker_timeout=0):
 
     def watchdog(*_):  # runs in the master once a second (os.wait() below resumes after it)
         now = time.monotonic()
+        if stopping[0] and now > deadline[0]:
+            for pid in kids:  # still busy after the grace period (a handler that never returns): end it
+                log.error("worker %d did not stop in time: killing it", pid)
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            deadline[0] = now + 5
+            return
         for pid, (_, i) in kids.items():
-            if now - beats[i] > worker_timeout:
+            if worker_timeout and now - beats[i] > worker_timeout:
                 log.error("worker %d is not responding (stuck for %.0f s): killing it", pid, now - beats[i])
                 beats[i] = now  # one kill per hang
                 try:
@@ -2194,12 +2241,12 @@ def _serve_fork(app, socks, workers, opts, relay=None, worker_timeout=0):
                 except ProcessLookupError:
                     pass
 
+    signal.signal(signal.SIGALRM, watchdog)
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     for i in range(workers):
         spawn(i)
     if worker_timeout:
-        signal.signal(signal.SIGALRM, watchdog)
         signal.setitimer(signal.ITIMER_REAL, 1, 1)
     while kids:
         try:
@@ -2208,15 +2255,23 @@ def _serve_fork(app, socks, workers, opts, relay=None, worker_timeout=0):
             break
         info = kids.pop(pid, None)
         if info is not None and not stopping[0]:
+            i = info[1]
+            boot_fails[i] = boot_fails[i] + 1 if beats[i] == info[0] else 0
+            if boot_fails[i] >= BOOT_ATTEMPTS:
+                log.critical("worker failed to start %d times in a row: stopping the server", boot_fails[i])
+                failed.append(1)
+                stop()
+                continue
             log.warning("worker %d exited (status %d); restarting", pid, status)
             if time.monotonic() - info[0] < 1:
                 time.sleep(1)  # crash loop: don't spin
             if not stopping[0]:  # a stop signal may have come during that sleep
                 spawn(info[1])
-    if worker_timeout:
-        signal.setitimer(signal.ITIMER_REAL, 0)
+    signal.setitimer(signal.ITIMER_REAL, 0)
     for ls in socks:
         ls.close()
+    if failed:
+        raise RuntimeError("workers fail to start; see the log above")
 
 
 def _serve_spawn(app, ls, workers, opts, relay=None, worker_timeout=0):
@@ -2225,10 +2280,11 @@ def _serve_spawn(app, ls, workers, opts, relay=None, worker_timeout=0):
     ev = ctx.Event()
     modname, attr = _app_name(app)
     beats = ctx.RawArray("d", workers)
+    boot_mark, boot_fails = [0.0] * workers, [0] * workers
 
     def start(i):
         pubsub = ([relay[0][i][j] for j in range(workers) if j != i], relay[1]) if relay else None
-        beats[i] = time.monotonic() + 30  # a spawned worker imports the app first: allow for a slow start
+        boot_mark[i] = beats[i] = time.monotonic() + 30  # a spawned worker imports the app first: allow for a slow start
         p = ctx.Process(target=_spawn_target, args=(modname, attr, ls, opts, ev, pubsub, (beats, i)), daemon=True)
         p.start()
         return p
@@ -2238,6 +2294,7 @@ def _serve_spawn(app, ls, workers, opts, relay=None, worker_timeout=0):
         signal.signal(signal.SIGBREAK, on_stop)
     signal.signal(signal.SIGTERM, on_stop)  # service managers and `docker stop`: drain like Ctrl-C
     procs = [start(i) for i in range(workers)]
+    failed = False
     try:
         while True:
             time.sleep(1)
@@ -2247,6 +2304,11 @@ def _serve_spawn(app, ls, workers, opts, relay=None, worker_timeout=0):
                     p.kill()
                     p.join(5)
                 if not p.is_alive():
+                    boot_fails[i] = boot_fails[i] + 1 if beats[i] == boot_mark[i] else 0
+                    if boot_fails[i] >= BOOT_ATTEMPTS:
+                        log.critical("worker failed to start %d times in a row: stopping the server", boot_fails[i])
+                        failed = True
+                        raise KeyboardInterrupt
                     log.warning("worker %d exited (code %s); restarting", p.pid, p.exitcode)
                     procs[i] = start(i)
     except KeyboardInterrupt:
@@ -2254,5 +2316,8 @@ def _serve_spawn(app, ls, workers, opts, relay=None, worker_timeout=0):
         ev.set()
         for p in procs:
             p.join(opts.get("grace", 10.0) + 2)
-            if p.is_alive():
-                p.terminate()
+            if p.is_alive():  # SIGTERM only sets the worker's stop flag, which a stuck handler never checks
+                p.kill()
+                p.join(1)
+        if failed:
+            raise RuntimeError("workers fail to start; see the log above")
