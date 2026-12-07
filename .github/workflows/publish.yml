@@ -2,6 +2,7 @@ name: Publish
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:   # manual run publishes hayabusa.__version__
 
 permissions:
   contents: read
@@ -18,6 +19,7 @@ jobs:
         with:
           python-version: "3.13"
       - name: Tag must match hayabusa.__version__
+        if: github.ref_type == 'tag'
         run: test "v$(python -c 'import hayabusa; print(hayabusa.__version__)')" = "$GITHUB_REF_NAME"
       - run: pip install build && python -m build
       - uses: pypa/gh-action-pypi-publish@release/v1
