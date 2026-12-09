@@ -39,6 +39,7 @@ python app.py
 ## Why
 
 - **Fast.** With its optional [Rust core](docs/rust-core.md), the fastest of the 14 Python frameworks measured on plain text, JSON and templates: 221,000 requests/s on plain text against 175,000 for the next best. In pure Python it is still first on templates and second on plain text. Running raw SQL it also leads the PostgreSQL benchmark, and it leads WebSocket echo and broadcasts over 2 million WebSocket messages per second across 2 workers. See [Benchmarks](#benchmarks).
+- **Small servers go far.** On one CPU and 1 GB shared with PostgreSQL, as on the cheapest VPS plans, the ORM with the Rust core served 9,072 one-row reads per second against Flask's 747, at 15 ms p99 instead of 214 ms and in 61 MiB instead of 136 MiB. See [On the cheapest VPS](#on-the-cheapest-vps).
 - **Synchronous.** No `async`, no `await`, no coloured functions. Handlers are plain functions and any blocking library works.
 - **Complete.** Routing, middleware, templates, an ORM with migrations for five databases, typed schemas that validate requests and responses, sessions, CSRF protection, static files (ETag and Last-Modified caching, long caching for fingerprinted builds, byte ranges for video seeking and resumed downloads, precompressed `.br` and `.gz`, folder `index.html`, single-page app fallback), and WebSockets with publish/subscribe.
 - **One process to deploy.** `python app.py` starts the pre-fork server. There is no gunicorn or uvicorn to install, configure and keep in step.
