@@ -185,8 +185,9 @@ def order(c):
 
 ```python
 from hayabusa import orm
+from hayabusa.db import Database
 
-db = orm.Database("postgresql://app:secret@db/app")  # or sqlite:///app.db, mysql://, mssql://, oracle://
+db = Database("postgresql://app:secret@db/app")      # or sqlite:///app.db, mysql://, mssql://, oracle://
 
 class Author(orm.Model):
     name = orm.Text(max_length=100)
@@ -197,7 +198,7 @@ class Book(orm.Model):
     author = orm.ForeignKey(Author, related_name="books")
 
 db.bind([Author, Book])                              # these models use db
-orm.migrate(db.models)
+orm.migrate(db.models)                               # or migration files: hayabusa makemigrations, hayabusa migrate
 
 Book.objects.filter(price__lt=20, author__name__icontains="ann").select_related("author").order_by("-price")[:10]
 ```
@@ -277,7 +278,9 @@ hayabusa dev            # restarts on change; http://localhost:3000
 ```
 mysite/
   app.py              routes and the server entry point
+  database.py         the database and its migrations folder
   models.py           ORM models
+  migrations/         0001_initial.py
   templates/          base.html, index.html
   static/             served at /static
   Dockerfile
@@ -293,7 +296,8 @@ mysite/
 | [Requests and responses](docs/requests-and-responses.md) | the context, forms, uploads, cookies, streaming, static files and their caching, ranges and compression |
 | [Schemas](docs/schemas.md) | typed validation of request data and responses |
 | [Templates](docs/templates.md) | syntax, layouts, escaping |
-| [ORM](docs/orm.md) | models, queries, relations, transactions, migrations |
+| [ORM](docs/orm.md) | models, queries, relations, transactions, raw SQL |
+| [Migrations](docs/migrations.md) | numbered schema and data changes, per database, with or without the ORM |
 | [Middleware](docs/middleware.md) | security headers, CSRF, sessions, CORS |
 | [WebSockets](docs/websockets.md) | callbacks, publish/subscribe, authentication |
 | [Testing](docs/testing.md) | in-process requests |
@@ -320,7 +324,7 @@ python examples/chat/app.py           # WebSocket chat rooms
 ## Repository layout
 
 ```
-hayabusa/     the framework: server.py, orm.py, schema.py, templates.py, middleware.py, cli.py
+hayabusa/     the framework: server.py, db.py, migrations.py, orm.py, schema.py, templates.py, middleware.py, cli.py
 core/         the optional Rust core (hayabusa-core)
 docs/         documentation
 examples/     runnable apps
@@ -335,7 +339,7 @@ deploy/       Dockerfile and Compose file for the examples
 pip install -e . -r requirements-dev.txt
 bash tests/pg_setup.sh                # optional: the PostgreSQL the Postgres cases use
 python tests/test_app.py && python tests/test_server.py && python tests/test_ws.py
-python tests/test_orm.py && python tests/test_schema.py
+python tests/test_orm.py && python tests/test_migrations.py && python tests/test_schema.py
 ```
 
 ## License

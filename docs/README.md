@@ -13,7 +13,8 @@ Hayabusa (隼, the peregrine falcon) is a fast, fully synchronous Python web fra
 - [Requests and responses](requests-and-responses.md): the context `c`, forms, uploads, cookies, streaming, static files
 - [Schemas](schemas.md): typed validation of request data and of responses
 - [Templates](templates.md): HTML templates with layouts
-- [ORM](orm.md): models, queries, relations, transactions, migrations
+- [ORM](orm.md): models, queries, relations, transactions, raw SQL
+- [Migrations](migrations.md): schema and data changes in numbered files, per database, with or without the ORM
 - [Middleware](middleware.md): security headers, CSRF, sessions, CORS
 - [WebSockets](websockets.md): live connections and publish/subscribe across workers
 - [Testing](testing.md): in-process requests

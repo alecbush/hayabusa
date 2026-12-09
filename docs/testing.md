@@ -53,11 +53,11 @@ Point the app at a throwaway database before importing it:
 import os, tempfile
 os.environ["DATABASE_URL"] = "sqlite:///" + os.path.join(tempfile.mkdtemp(), "test.db")
 
-from app import app          # noqa: E402
-from models import db        # noqa: E402
-from hayabusa import orm     # noqa: E402
+from app import app               # noqa: E402
+from database import db           # noqa: E402
+from hayabusa import migrations   # noqa: E402
 
-orm.migrate(db.models)
+migrations.upgrade(db)
 ```
 
 ## The framework's own tests
@@ -68,6 +68,7 @@ python tests/test_app.py        # templates, static files, middleware, @threaded
 python tests/test_server.py     # HTTP server and routing    (some cases need Postgres on 127.0.0.1:5433)
 python tests/test_ws.py         # WebSockets
 python tests/test_orm.py        # ORM on SQLite              (the Postgres half needs 127.0.0.1:5433)
+python tests/test_migrations.py # migrations without the ORM, and the migrate commands
 python tests/test_schema.py     # schemas: validation of input and output
 python tests/fuzz_parser.py 60  # HTTP parser against h11 for 60 seconds
 python tests/soak.py 120        # mixed hostile traffic for 2 minutes (needs Postgres)

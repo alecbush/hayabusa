@@ -52,7 +52,10 @@ hayabusa dev         # one worker, debug on, restarts when a .py file changes
 ```
 mysite/
   app.py              routes, middleware, and the `app.listen()` entry point
-  models.py           the database, the ORM models, and db.bind() for them
+  database.py         the database, and the folder of its migration files
+  models.py           the ORM models, and db.bind() for them
+  migrations/
+    0001_initial.py   creates the notes table
   templates/
     base.html         the page frame, with {% block %} regions
     index.html        extends base.html
@@ -64,14 +67,23 @@ mysite/
 
 The layout is a convention, not a requirement. The only fixed names are `templates/`, which `c.render()` reads, and whatever folder you pass to `app.static()`. Both resolve relative to the file that creates the app, so the app works from any working directory.
 
-The generated `models.py` opens the database and binds the models to it:
+The generated `database.py` opens the database and names its migrations folder:
 
 ```python
 import os
 
+from hayabusa.db import Database
+
+db = Database(os.environ.get("DATABASE_URL", "sqlite:///app.db"),
+              migrations=os.path.join(os.path.dirname(os.path.abspath(__file__)), "migrations"))
+```
+
+`models.py` defines the ORM models and binds them to that database:
+
+```python
 from hayabusa import orm
 
-db = orm.Database(os.environ.get("DATABASE_URL", "sqlite:///app.db"))
+from database import db
 
 
 class Note(orm.Model):
@@ -82,24 +94,27 @@ class Note(orm.Model):
 db.bind([Note])
 ```
 
+`migrations/0001_initial.py` creates their table. When you change the models, `hayabusa makemigrations` writes the next file and `hayabusa migrate` applies it; see [Migrations](migrations.md). `database.py` names the folder next to itself, so the app finds it from any working directory.
+
 The generated `app.py` is a complete small site: a page that lists notes from the database and a form that adds one.
 
 ```python
 import os
 
-from hayabusa import Hayabusa, HTTPException, orm, threaded
+from hayabusa import Hayabusa, HTTPException, migrations, threaded
 from hayabusa import middleware as mw
 
-from models import Note, db
+from database import db
+from models import Note
 
 app = Hayabusa()
-app.use(mw.secure_headers(hsts=False))
+app.use(mw.secure_headers(hsts=False))   # set hsts=True once the site is HTTPS-only
 app.use(mw.csrf())
 app.static("/static", "static")
 
 
 @app.get("/")
-@threaded
+@threaded                                # talks to the database, so it runs on the thread pool
 def index(c):
     return c.render("index.html", notes=Note.objects.order_by("-id")[:50])
 
@@ -114,11 +129,12 @@ def add_note(c):
     return c.redirect("/", 303)
 
 
-app.get("/healthz", lambda c: c.text("ok"))
+app.get("/healthz", lambda c: c.text("ok"))   # for load balancers and container health checks
+
 
 if __name__ == "__main__":
-    orm.migrate(db.models)
-    app.listen()
+    migrations.upgrade(db)               # applies the migrations/ files not yet applied
+    app.listen()                         # PORT, HOST and WEB_CONCURRENCY environment variables apply
 ```
 
 ## The one rule: inline or `@threaded`
@@ -138,6 +154,7 @@ Mark every handler that talks to a database or another service as `@threaded`. F
 | Read requests and build responses | [Requests and responses](requests-and-responses.md) |
 | Render HTML | [Templates](templates.md) |
 | Store data | [ORM](orm.md) |
+| Change the database schema | [Migrations](migrations.md) |
 | Add sessions, CSRF protection, CORS and security headers | [Middleware](middleware.md) |
 | Push live updates | [WebSockets](websockets.md) |
 | Test without a socket | [Testing](testing.md) |

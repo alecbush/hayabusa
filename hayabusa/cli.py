@@ -67,7 +67,8 @@ if __name__ == "__main__":
 
 from hayabusa.db import Database
 
-db = Database(os.environ.get("DATABASE_URL", "sqlite:///app.db"), migrations="migrations")
+db = Database(os.environ.get("DATABASE_URL", "sqlite:///app.db"),
+              migrations=os.path.join(os.path.dirname(os.path.abspath(__file__)), "migrations"))
 ''',
     "models.py": '''from hayabusa import orm
 
