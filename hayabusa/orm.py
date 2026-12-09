@@ -2227,12 +2227,15 @@ def _source(name, defs, up, down):
     return text
 
 
-def make_migration(models, name=None, path="migrations", dry_run=False, empty=False):
-    """compare the models with the schema the migration files in `path` build, and write the next file: `up`
+def make_migration(models, name=None, path=None, dry_run=False, empty=False):
+    """compare the models with the schema the migration files in `path` (by default their database's
+    migrations folder) build, and write the next file: `up`
     closes the difference, `down` undoes it. Both are plain lists to edit (a rename shows up as a drop and
     an add: replace the pair with RenameColumn). Returns the new file's path (with dry_run its text, and
     nothing is written), or None when the models and the files agree. No database is needed.
     empty=True writes a file with empty lists, for changes you write yourself (migrations.RunSQL, RunPython)."""
+    if path is None:  # the folder of the database the models are bound to
+        path = _db(None, models[0]).migrations if models else "migrations"
     if empty:
         return new_migration(path, name or "data", dry_run)
     migs, old, new, defs = _load(path), {}, _state(models), {}

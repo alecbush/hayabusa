@@ -1,15 +1,16 @@
 """migrations: numbered files of schema changes, applied once per database and recorded in it. Needs no models.
 
     from hayabusa import migrations
-    migrations.new("migrations", "add_status")          # writes migrations/0001_add_status.py to fill in:
+    db = Database(url, migrations="migrations")         # each database has its own folder (default "migrations")
+    migrations.new(db.migrations, "add_status")         # writes migrations/0001_add_status.py to fill in:
 
         from hayabusa import migrations
         up = [migrations.RunSQL("ALTER TABLE tickets ADD status VARCHAR(20)")]
         down = [migrations.RunSQL("ALTER TABLE tickets DROP COLUMN status")]
 
-    migrations.upgrade("migrations", db)                # apply every file not yet applied, in order of file name
-    migrations.downgrade("migrations", db)              # revert the last one applied
-    migrations.status("migrations", db)                 # -> {"applied": [...], "pending": [...], "unknown": [...]}
+    migrations.upgrade(db)                              # apply every file not yet applied, in order of file name
+    migrations.downgrade(db)                            # revert the last one applied
+    migrations.status(db)                               # -> {"applied": [...], "pending": [...], "unknown": [...]}
 
 A file sets `up` (a list of operations), `down` (the operations that undo them, or None), and optionally `pre`
 (preconditions) and `on_fail`. Each database records what it applied in its hayabusa_migrations table.
@@ -23,6 +24,7 @@ import re
 import runpy
 import time
 
+from . import db as _db
 from .db import DatabaseError, IntegrityError
 
 __all__ = ["Migration", "Operation", "RunSQL", "RunPython", "Precondition", "TableExists", "ColumnExists",
@@ -196,6 +198,8 @@ class Migration:
 
 def _load(migrations):
     """a list of Migration, or the path of a folder of migration files, which run in order of file name"""
+    if isinstance(migrations, _db.Database):
+        migrations = migrations.migrations
     if not isinstance(migrations, (str, os.PathLike)):
         out = list(migrations)
     else:
@@ -282,14 +286,15 @@ def _lock(db):
                 db._execute(lock[1])
 
 
-def upgrade(migrations, db, dry_run=False, to=None):
+def upgrade(db, migrations=None, dry_run=False, to=None):
     """apply each migration not yet recorded, in order -> names applied (or, with dry_run, {name: [sql]}).
-    migrations is a list of Migration or the path of a folder of migration files; `to` stops after that one.
+    migrations is a list of Migration or the path of a folder of migration files, by default db.migrations;
+    `to` stops after that one.
     Each migration runs in one transaction on PostgreSQL, SQLite and SQL Server (all-or-nothing). MySQL and
     Oracle commit DDL immediately, so a failure there can leave a migration half-applied.
     Preconditions are checked when a migration is about to run; dry_run does not check them.
     Migrations the database applied that are not in `migrations` (from another branch) are logged, not touched."""
-    migs = _load(migrations)
+    migs = _load(db if migrations is None else migrations)
     names = {m.name for m in migs}
     if to is not None:
         migs = migs[:migs.index(_find(migs, to)) + 1]
@@ -321,11 +326,11 @@ def upgrade(migrations, db, dry_run=False, to=None):
     return out
 
 
-def downgrade(migrations, db, dry_run=False, to=None):
+def downgrade(db, migrations=None, dry_run=False, to=None):
     """revert applied migrations, newest first, by running their `down` operations -> names reverted (or, with
     dry_run, {name: [sql]}). Without `to` only the last applied one is reverted; to=name goes back to that
     migration, which stays applied; to="base" reverts all. Nothing runs if one of them has no `down`."""
-    migs = _load(migrations)
+    migs = _load(db if migrations is None else migrations)
     with contextlib.nullcontext() if dry_run else _lock(db):
         done = _applied(db)
         todo = [m for m in (migs if to in (None, "base") else migs[migs.index(_find(migs, to)) + 1:]) if m.name in done]
@@ -340,10 +345,10 @@ def downgrade(migrations, db, dry_run=False, to=None):
         return [m.name for m in todo]
 
 
-def status(migrations, db):
+def status(db, migrations=None):
     """-> {"applied": names in both, "pending": names not yet applied, "unknown": names the database applied
-    that migrations does not hold, e.g. from another branch}. Changes nothing."""
-    names = [m.name for m in _load(migrations)]
+    that migrations (by default db.migrations) does not hold, e.g. from another branch}. Changes nothing."""
+    names = [m.name for m in _load(db if migrations is None else migrations)]
     done = _applied(db)
     return {"applied": [n for n in names if n in done], "pending": [n for n in names if n not in done],
             "unknown": [n for n in done if n not in names]}

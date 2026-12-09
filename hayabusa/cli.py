@@ -229,7 +229,7 @@ def migrate(args):
     args = [a for a in args if a != "--sql"] or ["up"]
     if args == ["check"]:
         text = orm.make_migration(db.models, dry_run=True)
-        pending = list(migrations.upgrade("migrations", db, dry_run=True))
+        pending = list(migrations.upgrade(db, dry_run=True))
         drift = not text and not pending and {k: v for k, v in orm.diff(db.models, db).items() if v}
         if text:
             print("models.py has changes that no migration file holds (run `hayabusa makemigrations`):\n\n" + text)
@@ -242,7 +242,7 @@ def migrate(args):
         print("up to date")
     elif args[0] in ("up", "down") and len(args) <= 2:
         run = migrations.upgrade if args[0] == "up" else migrations.downgrade
-        done = run("migrations", db, dry_run=sql, to=args[1] if len(args) == 2 else None)
+        done = run(db, dry_run=sql, to=args[1] if len(args) == 2 else None)
         for name in done:
             print("-- %s\n%s" % (name, "\n".join(done[name])) if sql else
                   ("applied " if args[0] == "up" else "reverted ") + name)

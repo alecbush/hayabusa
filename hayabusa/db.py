@@ -122,9 +122,10 @@ class _Held:
 class Database:
     """one database: a URL, a dialect, and one connection per thread"""
 
-    def __init__(self, url, **options):
+    def __init__(self, url, migrations="migrations", **options):
         u = urlsplit(url)
         self.url = url
+        self.migrations = migrations  # the folder of this database's migration files (hayabusa.migrations)
         self.scheme = u.scheme.split("+")[0]
         self.options = dict(parse_qsl(u.query), **options)
         self._tl = threading.local()
