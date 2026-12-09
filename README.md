@@ -111,6 +111,17 @@ Requests per second for routes that each run one query against PostgreSQL 16: re
 
 Hayabusa ran 8 pool threads per worker; the other stacks had up to 32 database connections per worker. Each side got the setting that did best in trial runs. Hayabusa and Falcon use psycopg. This table was measured later than the others, on a slower machine: compare rows within it.
 
+#### On the cheapest VPS
+
+The same three routes in Docker, with PostgreSQL 16 and the app sharing one CPU and about 1 GB of memory (384 MB for the database, 512 MB for the app), as on the smallest VPS plans. Both stacks ran 2 workers; each number is the median of three 10-second runs with 64 connections. Memory is the app container's after the load. Run it with `sh bench/lowspec/run.sh`.
+
+| Stack | Server | One row | 20 rows | Update | p99 ms (one / 20 / update) | Memory |
+|---|---|---:|---:|---:|---|---:|
+| **Hayabusa ORM + Rust core** | built in | **9,072** | **5,821** | **3,720** | 15.3 / 23.4 / 37.1 | 61 MiB |
+| Flask + SQLAlchemy ORM | gunicorn gthread | 747 | 753 | 919 | 214.1 / 373.8 / 140.4 | 136 MiB |
+
+Flask with 2 × 4 threads or 3 sync workers measured the same (about 850 requests/s on one row). The load generator ran on the same machine, so these numbers leave out network latency and TLS.
+
 ### WebSockets
 
 Messages per second with 64 connections sending 32-byte text messages. Echo: each connection sends a message and waits for it to come back. Room: the connections sit in rooms of 16, and every message must reach all 16 members.
