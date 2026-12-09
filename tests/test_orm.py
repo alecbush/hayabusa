@@ -10,6 +10,7 @@ import uuid
 
 from hayabusa import migrations, orm
 from hayabusa.orm import Q, F, Count, Sum, Avg, Min, Max
+from hayabusa.db import Database
 
 UTC = dt.timezone.utc
 
@@ -160,7 +161,7 @@ class Suite:
 
     @classmethod
     def setUpClass(cls):
-        cls.db = orm.Database(cls.url)
+        cls.db = Database(cls.url)
         bind_all(cls.db)
         orm.drop_tables(MODELS + [Gadget], cls.db)
         orm.migrate(MODELS, cls.db)
@@ -632,7 +633,7 @@ class Suite:
             Loose.objects.count()
         with self.assertRaises(RuntimeError):
             Loose(name="x").save()
-        other = orm.Database(self.url)
+        other = Database(self.url)
         other.bind([Loose])
         self.assertIs(Loose._meta.db, other)
         self.assertEqual(other.models, [Loose])
@@ -722,7 +723,7 @@ class Integration(unittest.TestCase):
     def test_threads_and_server_json(self):
         import threading
         from hayabusa import Hayabusa
-        db = orm.Database("postgresql://postgres@127.0.0.1:5433/postgres")
+        db = Database("postgresql://postgres@127.0.0.1:5433/postgres")
         bind_all(db)
         orm.drop_tables(MODELS, db)
         orm.migrate(MODELS, db)
@@ -776,7 +777,7 @@ class ConnectionLimitTests(unittest.TestCase):
         return errors
 
     def check_limit(self, url, sep):
-        db = orm.Database(url + sep + "max_connections=3")
+        db = Database(url + sep + "max_connections=3")
         db.execute("DROP TABLE IF EXISTS lim_t")
         db.execute("CREATE TABLE lim_t (n integer)")
         seen, most = set(), [0]
@@ -813,7 +814,7 @@ class ConnectionLimitTests(unittest.TestCase):
         import tempfile
         import threading
         path = os.path.join(tempfile.mkdtemp(), "lim.db").replace(os.sep, "/")
-        db = orm.Database("sqlite:///%s?max_connections=1&pool_timeout=0.3" % path)
+        db = Database("sqlite:///%s?max_connections=1&pool_timeout=0.3" % path)
         inside, leave = threading.Event(), threading.Event()
 
         def hold():
@@ -836,7 +837,7 @@ class MigrationLockTests(unittest.TestCase):
     def test_servers_that_migrate_at_once_take_turns(self):
         import threading
         url = "postgresql://postgres@127.0.0.1:5433/postgres"
-        setup = orm.Database(url)
+        setup = Database(url)
         for tname in ("lock_t", "hayabusa_migrations"):
             setup.execute("DROP TABLE IF EXISTS %s" % tname)
         running, overlap = [0], [0]
@@ -851,7 +852,7 @@ class MigrationLockTests(unittest.TestCase):
         applied, errors = [], []
 
         def server():  # its own Database: separate connections, like separate servers
-            db = orm.Database(url)
+            db = Database(url)
             try:
                 applied.extend(migrations.upgrade(db, steps))
             except Exception as e:
@@ -882,7 +883,7 @@ class GeneratedSQL(unittest.TestCase):
     """SQL for databases not available here: checked as text, not executed"""
 
     def sql(self, url, qs):
-        return qs.using(orm.Database(url)).sql()
+        return qs.using(Database(url)).sql()
 
     def test_mysql(self):
         sql, params = self.sql("mysql://u:p@h/db", Book.objects.filter(author__name__icontains="a", price__gt=5)
@@ -919,7 +920,7 @@ class GeneratedSQL(unittest.TestCase):
         self.assertIn('"active" NUMBER(1) NOT NULL', ddl[0])
 
     def test_migration_sql(self):
-        my, ms, ora = (orm.Database(u) for u in ("mysql://u:p@h/d", "mssql://u:p@h/d", "oracle://u:p@h/d"))
+        my, ms, ora = (Database(u) for u in ("mysql://u:p@h/d", "mssql://u:p@h/d", "oracle://u:p@h/d"))
         self.assertEqual(orm.RenameColumn(ParentV1, "title", "label").sql(ms),
                          ["EXEC sp_rename N'mig_parents.title', N'label', N'COLUMN'"])
         self.assertEqual(orm.RenameColumn(ParentV1, "title", "label").sql(my),
@@ -940,7 +941,7 @@ class GeneratedSQL(unittest.TestCase):
         self.assertIn('LEFT JOIN "books_labels" t1 ON t1."book_id" = t0."id" LEFT JOIN "labels" t2 ON t2."id" = t1."label_id"', sql)
 
     def test_update_subquery_shape(self):
-        db = orm.Database("mysql://u:p@h/db")
+        db = Database("mysql://u:p@h/db")
         qs = Book.objects.using(db).filter(author__name="Ann")
         comp = orm._Compiler(Book, db)
         sub = qs._pk_subquery(comp)

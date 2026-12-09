@@ -8,8 +8,9 @@ from datetime import date
 from decimal import Decimal
 
 from hayabusa import Hayabusa, HTTPException, orm, schema
+from hayabusa.db import Database
 
-db = orm.Database(os.environ.get("DATABASE_URL", "sqlite:///app.db"))
+db = Database(os.environ.get("DATABASE_URL", "sqlite:///app.db"))
 
 
 class Author(orm.Model):

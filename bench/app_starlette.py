@@ -1,10 +1,11 @@
 import jinja2
 from hayabusa import orm
+from hayabusa.db import Database
 from common import TEMPLATE, ROWS
 from starlette.applications import Starlette
 from starlette.responses import PlainTextResponse, JSONResponse, HTMLResponse
 from starlette.routing import Route
-db = orm.Database("postgresql://postgres@127.0.0.1:5433/postgres")
+db = Database("postgresql://postgres@127.0.0.1:5433/postgres")
 class Item(orm.Model):
     __table__ = "items"
     name = orm.Text(); price = orm.Int()

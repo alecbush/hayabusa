@@ -7,11 +7,12 @@ import os
 from random import randint
 
 from hayabusa import Hayabusa, orm
+from hayabusa.db import Database
 
 from common import HOST, N_ITEMS, PG_URL, PORT, WORKERS
 
 app = Hayabusa(threaded=True)
-db = orm.Database(PG_URL + "?sslmode=disable")
+db = Database(PG_URL + "?sslmode=disable")
 
 if os.environ.get("RAW") == "1":
     app.get("/db/one", lambda c: c.json(db.query_one("SELECT id, name, price FROM bench_items WHERE id = :id",

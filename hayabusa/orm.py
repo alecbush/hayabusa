@@ -1,7 +1,8 @@
 """orm: a full ORM for hayabusa that targets PostgreSQL, MySQL/MariaDB, SQLite, SQL Server and Oracle.
 
     from hayabusa import orm
-    db = orm.Database("postgresql://user:pass@localhost/app")    # or sqlite:///app.db, mysql://..., mssql://..., oracle://...
+    from hayabusa.db import Database
+    db = Database("postgresql://user:pass@localhost/app")        # or sqlite:///app.db, mysql://..., mssql://..., oracle://...
 
     class Author(orm.Model):
         name = orm.Text(max_length=100)
@@ -44,9 +45,9 @@ import uuid as _uuid
 from . import db as _db
 from .migrations import Operation, _load, _table, _write, table_columns
 from .migrations import new as new_migration
-from .db import Database, DatabaseError, IntegrityError, MultipleObjectsReturned  # noqa: F401 re-exported
+from .db import DatabaseError, IntegrityError, MultipleObjectsReturned  # noqa: F401 re-exported
 
-__all__ = ["Database", "Model", "Int", "BigInt", "Float", "Decimal", "Text", "Bool", "DateTime",
+__all__ = ["Model", "Int", "BigInt", "Float", "Decimal", "Text", "Bool", "DateTime",
            "Date", "Time", "JSON", "Bytes", "UUID", "ForeignKey", "ManyToMany", "Q", "F", "Count", "Sum", "Avg",
            "Min", "Max",
            "migrate", "drop_tables", "diff", "RenameColumn", "DropColumn",

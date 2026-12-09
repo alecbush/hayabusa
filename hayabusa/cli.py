@@ -1,18 +1,22 @@
 """hayabusa command line.
 
-    hayabusa new mysite        create a project folder (app.py, models.py, templates/, static/, Dockerfile)
+    hayabusa new mysite        create a project folder (app.py, database.py, models.py, templates/, static/, ...)
     hayabusa dev [app.py]      run it for development: one worker, debug on, restart when a .py file changes
     hayabusa skill [folder]    install the AI agent skill and API reference in folder/.claude/skills/hayabusa
 
-Migration files (in the project folder: models.py with `db = orm.Database(url)` and `db.bind([...])`):
+Migrations, run in the project folder. Each Database in database.py has its own folder of migration files,
+Database(url, migrations="migrations"); models.py, when there is one, binds models to them.
 
-    hayabusa makemigrations [name]        write the next file in migrations/ from what changed in models.py
-    hayabusa makemigrations --empty name  write an empty one, for changes to data you write yourself
+    hayabusa makemigrations [name]        write the next file from what changed in the models
+    hayabusa makemigrations --empty name  write an empty one, for changes you write yourself (RunSQL, RunPython)
     hayabusa migrate [up [rev]] [--sql]   apply the files not yet applied, up to rev if given
     hayabusa migrate down [rev] [--sql]   revert the last one, or back to rev (rev stays; "base" reverts all)
-    hayabusa migrate check                exit 1 if models.py, migrations/ and the database disagree
+    hayabusa migrate status               list applied, pending, and unknown (applied, but not in the folder)
+    hayabusa migrate check                exit 1 if anything is pending or unknown, or models and files disagree
 
---sql prints the statements and runs nothing. Production needs no command: `python app.py` is the server.
+--db name picks one database of database.py (needed with several for down, a rev, and --empty).
+--module mod reads the databases from mod.py instead. --sql prints the statements and runs nothing.
+Production needs no command: `python app.py` is the server.
 """
 import os
 import signal
@@ -24,10 +28,11 @@ FILES = {
     "app.py": '''"""{name}.   Develop:  hayabusa dev      Run:  python app.py"""
 import os
 
-from hayabusa import Hayabusa, HTTPException, orm, threaded
+from hayabusa import Hayabusa, HTTPException, migrations, threaded
 from hayabusa import middleware as mw
 
-from models import Note, db
+from database import db
+from models import Note
 
 app = Hayabusa()
 app.use(mw.secure_headers(hsts=False))   # set hsts=True once the site is HTTPS-only
@@ -55,14 +60,18 @@ app.get("/healthz", lambda c: c.text("ok"))   # for load balancers and container
 
 
 if __name__ == "__main__":
-    orm.migrate(db.models)               # creates tables and adds new columns; never drops anything
+    migrations.upgrade(db)               # applies the migrations/ files not yet applied
     app.listen()                         # PORT, HOST and WEB_CONCURRENCY environment variables apply
 ''',
-    "models.py": '''import os
+    "database.py": '''import os
 
-from hayabusa import orm
+from hayabusa.db import Database
 
-db = orm.Database(os.environ.get("DATABASE_URL", "sqlite:///app.db"))
+db = Database(os.environ.get("DATABASE_URL", "sqlite:///app.db"), migrations="migrations")
+''',
+    "models.py": '''from hayabusa import orm
+
+from database import db
 
 
 class Note(orm.Model):
@@ -71,6 +80,23 @@ class Note(orm.Model):
 
 
 db.bind([Note])
+''',
+    "migrations/0001_initial.py": '''"""initial"""
+from hayabusa import orm
+
+t_notes = orm.table('notes', {
+    'id': orm.AutoField(),
+    'text': orm.Text(max_length=500),
+    'created': orm.DateTime(),
+})
+
+up = [
+    orm.CreateTables(t_notes),
+]
+
+down = [
+    orm.DropTable('notes'),
+]
 ''',
     "templates/base.html": '''<!doctype html>
 <html lang="en">
@@ -203,51 +229,113 @@ def dev(script):
         stop(proc)
 
 
-def _project():
-    """the project as `hayabusa new` lays it out -> (orm, models.db): the database and the models bound to it"""
-    from hayabusa import orm
+def _options(args):
+    """pull --db name and --module mod out of args -> (args, db, module)"""
+    out, opts = [], {"--db": None, "--module": "database"}
+    it = iter(args)
+    for a in it:
+        if a in opts:
+            opts[a] = next(it, None) or sys.exit("hayabusa: %s needs a value" % a)
+        else:
+            out.append(a)
+    return out, opts["--db"], opts["--module"]
+
+
+def _databases(module, only=None):
+    """the Databases the project defines -> {name: db}; models.py, when there is one, is imported to bind models"""
+    from hayabusa.db import Database
     sys.path.insert(0, os.getcwd())
     try:
-        db = __import__("models").db
-    except (ImportError, AttributeError) as e:
-        sys.exit("hayabusa: this needs models.py with db = orm.Database(url) in the current folder (%s)" % e)
-    if not isinstance(db, orm.Database) or not db.models:
-        sys.exit("hayabusa: models.db must be an orm.Database with models bound to it: db.bind([...])")
-    return orm, db
+        mod = __import__(module)
+    except ImportError as e:
+        sys.exit("hayabusa: this needs %s.py with db = Database(url) in the current folder (%s)" % (module, e))
+    if os.path.exists("models.py") and module != "models":
+        __import__("models")
+    found = {}
+    for name, v in vars(mod).items():
+        if isinstance(v, Database) and all(v is not d for d in found.values()):
+            found[name] = v
+    if not found:
+        sys.exit("hayabusa: %s.py defines no Database" % module)
+    if only is not None:
+        if only not in found:
+            sys.exit("hayabusa: %s.py has no database %r (it has %s)" % (module, only, ", ".join(found)))
+        return {only: found[only]}
+    return found
 
 
-def makemigrations(args):
-    orm, db = _project()
-    path = orm.make_migration(db.models, ([a for a in args if a != "--empty"] or [None])[0], empty="--empty" in args)
-    print("wrote %s: read it, then run `hayabusa migrate`" % path if path else "no changes: models.py matches migrations/")
+def _one(dbs, what):
+    if len(dbs) > 1:
+        sys.exit("hayabusa: %s needs --db: there are several databases (%s)" % (what, ", ".join(dbs)))
+    return dbs
 
 
-def migrate(args):
+def makemigrations(args, dbs):
+    name = ([a for a in args if a != "--empty"] or [None])[0]
+    if "--empty" in args:
+        from hayabusa import migrations
+        db = next(iter(_one(dbs, "makemigrations --empty").values()))
+        print("wrote %s: fill it in, then run `hayabusa migrate`" % migrations.new(db.migrations, name or "data"))
+        return
+    bound = {n: db for n, db in dbs.items() if db.models}
+    if not bound:
+        sys.exit("hayabusa makemigrations: no models are bound to a database (write files with --empty name)")
+    from hayabusa import orm
+    for n, db in bound.items():
+        path = orm.make_migration(db.models, name)
+        print("wrote %s: read it, then run `hayabusa migrate`" % path if path else
+              "no changes: the models of %s match %s/" % (n, db.migrations))
+
+
+def migrate(args, dbs):
     from hayabusa import migrations
-    orm, db = _project()
     sql = "--sql" in args
     args = [a for a in args if a != "--sql"] or ["up"]
-    if args == ["check"]:
-        text = orm.make_migration(db.models, dry_run=True)
-        pending = list(migrations.upgrade(db, dry_run=True))
-        drift = not text and not pending and {k: v for k, v in orm.diff(db.models, db).items() if v}
-        if text:
-            print("models.py has changes that no migration file holds (run `hayabusa makemigrations`):\n\n" + text)
-        if pending:
-            print("not applied to the database (run `hayabusa migrate`): " + ", ".join(pending))
-        if drift:
-            print("the database differs from the models although every migration is applied: %r" % drift)
-        if text or pending or drift:
+    several = len(dbs) > 1
+
+    def where(n):
+        return " (%s)" % n if several else ""
+
+    if args == ["status"]:
+        for n, db in dbs.items():
+            s = migrations.status(db)
+            print("%s%s" % (db.migrations, where(n)))
+            for k in ("applied", "pending", "unknown"):
+                print("  %-8s %s" % (k, ", ".join(s[k]) or "-"))
+    elif args == ["check"]:
+        bad = False
+        for n, db in dbs.items():
+            s = migrations.status(db)
+            text = drift = None
+            if db.models:
+                from hayabusa import orm
+                text = orm.make_migration(db.models, dry_run=True)
+                drift = not text and not s["pending"] and {k: v for k, v in orm.diff(db.models, db).items() if v}
+            if text:
+                print("the models have changes that no migration file holds%s (run `hayabusa makemigrations`):\n\n%s"
+                      % (where(n), text))
+            if s["pending"]:
+                print("not applied to the database%s (run `hayabusa migrate`): %s" % (where(n), ", ".join(s["pending"])))
+            if s["unknown"]:
+                print("applied to the database%s but not in %s/: %s" % (where(n), db.migrations, ", ".join(s["unknown"])))
+            if drift:
+                print("the database%s differs from the models although every migration is applied: %r" % (where(n), drift))
+            bad = bad or bool(text or s["pending"] or s["unknown"] or drift)
+        if bad:
             sys.exit(1)
         print("up to date")
     elif args[0] in ("up", "down") and len(args) <= 2:
+        rev = args[1] if len(args) == 2 else None
+        if args[0] == "down" or rev is not None:  # a revision belongs to one database's folder
+            dbs = _one(dbs, "migrate " + " ".join(args))
         run = migrations.upgrade if args[0] == "up" else migrations.downgrade
-        done = run(db, dry_run=sql, to=args[1] if len(args) == 2 else None)
-        for name in done:
-            print("-- %s\n%s" % (name, "\n".join(done[name])) if sql else
-                  ("applied " if args[0] == "up" else "reverted ") + name)
-        if not done:
-            print("nothing to do")
+        for n, db in dbs.items():
+            done = run(db, dry_run=sql, to=rev)
+            for name in done:
+                print("-- %s%s\n%s" % (name, where(n), "\n".join(done[name])) if sql else
+                      ("applied " if args[0] == "up" else "reverted ") + name + where(n))
+            if not done:
+                print("nothing to do" + where(n))
     else:
         sys.exit(__doc__.strip())
 
@@ -261,15 +349,16 @@ def main(argv=None):
     elif args and args[0] == "dev" and len(args) <= 2:
         dev(args[1] if len(args) == 2 else "app.py")
     elif args and args[0] in ("makemigrations", "migrate"):
-        from hayabusa import migrations, orm
+        from hayabusa import db, migrations
+        rest, only, module = _options(args[1:])
         try:
             if args[0] == "migrate":
-                migrate(args[1:])
-            elif args[0] == "makemigrations" and len([a for a in args[1:] if a != "--empty"]) <= 1:
-                makemigrations(args[1:])
+                migrate(rest, _databases(module, only))
+            elif args[0] == "makemigrations" and len([a for a in rest if a != "--empty"]) <= 1:
+                makemigrations(rest, _databases(module, only))
             else:
                 sys.exit(__doc__.strip())
-        except (ValueError, orm.DatabaseError, migrations.PreconditionFailed) as e:  # a clear refusal, not a traceback
+        except (ValueError, db.DatabaseError, migrations.PreconditionFailed) as e:  # a clear refusal, not a traceback
             sys.exit("hayabusa %s: %s" % (args[0], e))
     else:
         sys.exit(__doc__.strip())

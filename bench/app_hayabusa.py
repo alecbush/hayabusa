@@ -4,8 +4,9 @@ import real
 from hayabusa import orm, templates as tpl
 from common import TEMPLATE, ROWS
 from hayabusa import Hayabusa, HTTPException
+from hayabusa.db import Database
 
-db = orm.Database("postgresql://postgres@%s:5433/postgres" % os.environ.get("PGHOST", "127.0.0.1"))
+db = Database("postgresql://postgres@%s:5433/postgres" % os.environ.get("PGHOST", "127.0.0.1"))
 
 
 class Item(orm.Model):

@@ -70,5 +70,43 @@ class RawMigrationTests(unittest.TestCase):
         subprocess.run([sys.executable, "-c", code], check=True, env=env)
 
 
+class CommandLineTests(unittest.TestCase):
+    """hayabusa migrate in a project with two databases and no models"""
+
+    def test_two_databases(self):
+        root = tempfile.mkdtemp()
+        with open(os.path.join(root, "database.py"), "w") as f:
+            f.write("from hayabusa.db import Database\n"
+                    "main = Database('sqlite:///main.db', migrations='migrations/main')\n"
+                    "events = Database('sqlite:///events.db', migrations='migrations/events')\n")
+        env = dict(os.environ, PYTHONPATH=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+        def run(*args, code=0):
+            out = subprocess.run([sys.executable, "-m", "hayabusa", *args], cwd=root, env=env,
+                                 capture_output=True, text=True)
+            self.assertEqual(out.returncode, code, out.stdout + out.stderr)
+            return out.stdout + out.stderr
+
+        self.assertIn("needs --db", run("makemigrations", "--empty", "x", code=1))
+        self.assertIn("no models", run("makemigrations", code=1))
+        for db, table in (("main", "tickets"), ("events", "log")):
+            path = run("makemigrations", "--empty", table, "--db", db).split()[1].rstrip(":")
+            with open(os.path.join(root, path)) as f:
+                text = f.read()
+            with open(os.path.join(root, path), "w") as f:
+                f.write(text.replace("up = [\n]", "up = [migrations.RunSQL('CREATE TABLE %s (id INT)')]" % table)
+                        .replace("down = [\n]", "down = [migrations.RunSQL('DROP TABLE %s')]" % table))
+        self.assertIn("pending  0001_tickets", run("migrate", "status"))
+        self.assertIn("not applied", run("migrate", "check", code=1))
+        out = run("migrate")
+        self.assertIn("applied 0001_tickets (main)", out)
+        self.assertIn("applied 0001_log (events)", out)
+        self.assertIn("up to date", run("migrate", "check"))
+        self.assertIn("needs --db", run("migrate", "down", code=1))
+        os.rename(os.path.join(root, "migrations", "events", "0001_log.py"), os.path.join(root, "0001_log.py"))
+        self.assertIn("unknown  0001_log", run("migrate", "status", "--db", "events"))
+        self.assertIn("not in migrations/events/: 0001_log", run("migrate", "check", code=1))
+
+
 if __name__ == "__main__":
     unittest.main()

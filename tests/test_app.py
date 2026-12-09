@@ -15,6 +15,7 @@ import unittest
 
 from hayabusa import Hayabusa, HTTPException, cli, orm, threaded
 from hayabusa import middleware as mw
+from hayabusa.db import Database
 from hayabusa.templates import TemplateError, Templates, template
 
 WIN = os.name == "nt"
@@ -756,7 +757,7 @@ class DatabaseForkTests(unittest.TestCase):
     @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
     def test_child_does_not_reuse_the_parents_connection(self):
         path = os.path.join(tempfile.mkdtemp(), "t.db")
-        db = orm.Database("sqlite:///" + path)
+        db = Database("sqlite:///" + path)
         db.execute("create table t (x integer)")
         mine = db._conn()
         r, w = os.pipe()
@@ -776,7 +777,7 @@ class DatabaseForkTests(unittest.TestCase):
             import psycopg
         except ImportError:
             self.skipTest("psycopg not installed (pip install -r requirements-dev.txt)")
-        db = orm.Database("postgresql://u@127.0.0.1:1/x")  # nothing listens on port 1
+        db = Database("postgresql://u@127.0.0.1:1/x")  # nothing listens on port 1
         with self.assertRaises(psycopg.OperationalError):
             db.execute("select 1")
         t0 = time.time()
@@ -791,7 +792,7 @@ class ScaffoldTests(unittest.TestCase):
         cli.new(root)
         for f in ("SKILL.md", "api-core.md", "api-orm.md", "api-schema-templates-middleware.md"):  # the agent skill ships in the package and lands in every new project
             self.assertTrue(os.path.getsize(os.path.join(root, ".claude", "skills", "hayabusa", f)) > 1000, f)
-        code = ("import app, models; from hayabusa import orm; orm.migrate(models.db.models)\n"
+        code = ("import app, database; from hayabusa import migrations; migrations.upgrade(database.db)\n"
                 "st, h, b = app.app.request('/notes', method='POST', body='text=hi+%3Cb%3E',"
                 " headers={'Content-Type': 'application/x-www-form-urlencoded'})\n"
                 "assert (st, h['location']) == (303, '/'), st\n"
@@ -814,15 +815,13 @@ class ScaffoldTests(unittest.TestCase):
             self.assertEqual(out.returncode, code, out.stdout + out.stderr)
             return out.stdout + out.stderr
 
-        self.assertIn("no migration file holds", run("migrate", "check", code=1))
-        self.assertIn("0001_initial.py", run("makemigrations"))
-        self.assertIn("no changes", run("makemigrations"))
+        self.assertIn("no changes", run("makemigrations"))                 # new ships migrations/0001_initial.py
         self.assertIn("not applied", run("migrate", "check", code=1))
         self.assertIn("CREATE TABLE", run("migrate", "--sql"))
         self.assertIn("applied 0001_initial", run("migrate"))
         self.assertIn("up to date", run("migrate", "check"))
         with open(os.path.join(root, "models.py"), "w") as f:   # a lookup table, and notes that point at it
-            f.write("from hayabusa import orm\n\ndb = orm.Database('sqlite:///app.db')\n\n\n"
+            f.write("from hayabusa import orm\n\nfrom database import db\n\n\n"
                     "class Kind(orm.Model):\n    name = orm.Text(max_length=20)\n\n\n"
                     "class Note(orm.Model):\n    text = orm.Text(max_length=500)\n"
                     "    created = orm.DateTime(auto_now_add=True)\n    kind = orm.ForeignKey(Kind, null=True)\n\n\n"
