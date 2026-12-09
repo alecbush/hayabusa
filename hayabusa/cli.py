@@ -223,12 +223,13 @@ def makemigrations(args):
 
 
 def migrate(args):
+    from hayabusa import migrations
     orm, db = _project()
     sql = "--sql" in args
     args = [a for a in args if a != "--sql"] or ["up"]
     if args == ["check"]:
         text = orm.make_migration(db.models, dry_run=True)
-        pending = list(orm.upgrade("migrations", db, dry_run=True))
+        pending = list(migrations.upgrade("migrations", db, dry_run=True))
         drift = not text and not pending and {k: v for k, v in orm.diff(db.models, db).items() if v}
         if text:
             print("models.py has changes that no migration file holds (run `hayabusa makemigrations`):\n\n" + text)
@@ -240,7 +241,7 @@ def migrate(args):
             sys.exit(1)
         print("up to date")
     elif args[0] in ("up", "down") and len(args) <= 2:
-        run = orm.upgrade if args[0] == "up" else orm.downgrade
+        run = migrations.upgrade if args[0] == "up" else migrations.downgrade
         done = run("migrations", db, dry_run=sql, to=args[1] if len(args) == 2 else None)
         for name in done:
             print("-- %s\n%s" % (name, "\n".join(done[name])) if sql else
@@ -260,7 +261,7 @@ def main(argv=None):
     elif args and args[0] == "dev" and len(args) <= 2:
         dev(args[1] if len(args) == 2 else "app.py")
     elif args and args[0] in ("makemigrations", "migrate"):
-        from hayabusa import orm
+        from hayabusa import migrations, orm
         try:
             if args[0] == "migrate":
                 migrate(args[1:])
@@ -268,7 +269,7 @@ def main(argv=None):
                 makemigrations(args[1:])
             else:
                 sys.exit(__doc__.strip())
-        except (ValueError, orm.DatabaseError, orm.PreconditionFailed) as e:  # a clear refusal, not a traceback
+        except (ValueError, orm.DatabaseError, migrations.PreconditionFailed) as e:  # a clear refusal, not a traceback
             sys.exit("hayabusa %s: %s" % (args[0], e))
     else:
         sys.exit(__doc__.strip())

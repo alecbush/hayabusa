@@ -835,13 +835,13 @@ class ScaffoldTests(unittest.TestCase):
             with open(path) as f:
                 text = f.read()
             with open(path, "w") as f:
-                f.write(text.replace("up = [\n]", pre + "up = [\n%s]" % "".join("    orm.RunSQL(%r),\n" % x for x in up)))
+                f.write(text.replace("up = [\n]", pre + "up = [\n%s]" % "".join("    migrations.RunSQL(%r),\n" % x for x in up)))
 
         fill("0003_kind_rows", ["INSERT INTO kinds (id, name) VALUES (1, 'memo'), (2, 'todo')",
                                 "INSERT INTO notes (text, created, kind_id) VALUES ('n', '2026-01-01', 2)"])
         self.assertIn("applied 0003_kind_rows", run("migrate"))
         fill("0004_retire_todo", ["UPDATE notes SET kind_id = 1 WHERE kind_id = 2", "DELETE FROM kinds WHERE id = 2"],
-             pre="pre = [orm.SQLCheck('SELECT COUNT(*) FROM kinds WHERE id = 1', 1)]\n\n")
+             pre="pre = [migrations.SQLCheck('SELECT COUNT(*) FROM kinds WHERE id = 1', 1)]\n\n")
         self.assertIn("UPDATE notes SET kind_id = 1", run("migrate", "--sql"))
         self.assertIn("applied 0004_retire_todo", run("migrate"))
         self.assertIn("no changes", run("makemigrations"))
