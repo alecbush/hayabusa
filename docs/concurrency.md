@@ -32,7 +32,7 @@ from hayabusa import threaded
 @app.get("/orders/:id")
 @threaded
 def order(c):
-    return c.json(Order.objects.get(id=int(c.req.param("id"))))
+    return c.json(Order.get(id=int(c.req.param("id"))))
 ```
 
 A `@threaded` handler, together with the middleware in front of it, runs on the worker's thread pool. The event loop parks the connection, keeps serving everyone else, and sends the response when the handler returns. Requests pipelined on one connection are still answered in order.

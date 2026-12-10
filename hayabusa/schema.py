@@ -19,7 +19,7 @@
     @app.post("/books")
     def create_book(c):
         data = BookIn.parse(c.req.json())           # bad input answers 422 {"errors": {"price": "must be ..."}}
-        book = Book.objects.create(**data.to_dict())
+        book = Book.create(**data.to_dict())
         return c.json(BookOut.dump(book), 201)      # only the declared fields leave; a mismatch is a 500
 
 Field types: str, int, float, bool, Decimal, datetime, date, time, UUID, Enum classes, Literal[...], Any,

@@ -39,10 +39,10 @@ class Book(orm.Model):
 db.bind([Author, Tag, Book])     # these models (and the Book.tags link table) now use db
 orm.migrate([Author, Tag, Book]) # CREATE TABLE / ADD COLUMN for whatever is missing; never drops
 
-ann = Author.objects.create(name="Ann", email="ann@example.com")
-go = Book.objects.create(title="Go", price="12.50", author=ann)
-Book.objects.create(title="Zig", price=30, author=ann)
-assert [b.title for b in Book.objects.filter(price__lt=20, author__name__icontains="an")] == ["Go"]
+ann = Author.create(name="Ann", email="ann@example.com")
+go = Book.create(title="Go", price="12.50", author=ann)
+Book.create(title="Zig", price=30, author=ann)
+assert [b.title for b in Book.filter(price__lt=20, author__name__icontains="an")] == ["Go"]
 assert db.query("SELECT title FROM books WHERE price < :max", max=20) == [{"title": "Go"}]
 ```
 
@@ -177,26 +177,26 @@ with db.transaction() as tx:     # tx is db
 ```python
 try:
     with db.transaction():
-        Author.objects.create(name="Tmp", email="tmp@example.com")
+        Author.create(name="Tmp", email="tmp@example.com")
         raise RuntimeError("abort")
 except RuntimeError:
     pass
-assert not Author.objects.filter(email="tmp@example.com").exists()
+assert not Author.filter(email="tmp@example.com").exists()
 
 with db.transaction():
-    Author.objects.create(name="Outer", email="outer@example.com")
+    Author.create(name="Outer", email="outer@example.com")
     try:
         with db.transaction():                       # SAVEPOINT
-            Author.objects.create(name="Inner", email="inner@example.com")
+            Author.create(name="Inner", email="inner@example.com")
             raise ValueError
     except ValueError:
         pass
-assert Author.objects.filter(email="outer@example.com").exists()
-assert not Author.objects.filter(email="inner@example.com").exists()
+assert Author.filter(email="outer@example.com").exists()
+assert not Author.filter(email="inner@example.com").exists()
 
 @db.transaction()
 def rename(author_id, name):
-    Author.objects.filter(id=author_id).update(name=name)
+    Author.filter(id=author_id).update(name=name)
 rename(ann.id, "Ann")
 ```
 
@@ -286,11 +286,11 @@ class Device(orm.Model):
     count = orm.BigInt(default=0)
 
 db.bind([Device]); orm.migrate([Device])
-d = Device.objects.create(label="probe", seen=datetime.datetime.now(datetime.timezone.utc), at=datetime.time(8, 30))
-d2 = Device.objects.get(id=d.id)
+d = Device.create(label="probe", seen=datetime.datetime.now(datetime.timezone.utc), at=datetime.time(8, 30))
+d2 = Device.get(id=d.id)
 assert isinstance(d2.id, uuid.UUID) and d2.seen.tzinfo is datetime.timezone.utc and d2.readings == []
 assert Device._meta.table == "devices"
-assert Book.objects.get(title="Go").price == decimal.Decimal("12.50")
+assert Book.get(title="Go").price == decimal.Decimal("12.50")
 ```
 
 #### Instances
@@ -307,7 +307,7 @@ assert Book.objects.get(title="Go").price == decimal.Decimal("12.50")
 | `==` / `hash` | Two instances are equal when they have the same class and the same non-`None` primary key. The hash is computed from the class and the primary key. |
 | `repr(obj)` | `<Book id=1>` |
 | `Model.DoesNotExist`, `Model.MultipleObjectsReturned` | Per-model subclasses of `orm.DoesNotExist` and `orm.MultipleObjectsReturned`. |
-| `Model.objects` | A new `QuerySet` of all rows, created on each access. Reading it on an instance raises `AttributeError`. |
+| `Model.<query method>` | `Model.all()`, `Model.filter(...)`, `Model.get(...)`, `Model.create(...)`, `Model.upsert(...)` and every other `QuerySet` method except `update` and `delete` start a new `QuerySet` of all rows. Called on an instance they raise `AttributeError("filter() is called on the class: Book.filter(...)")`. A field named like one of them (`count`, `values`, ...) hides that method on its model; `Model.all().count()` still works. There is no `Model.objects`. |
 
 ```python
 b = Book(title="Rust", price="9.999", author=ann)    # nothing saved yet
@@ -322,11 +322,11 @@ try:
 except orm.ValidationError as e:
     assert e.errors == {"title": "is required", "price": "must be a decimal number"}
 try:
-    Author.objects.create(name="Dup", email="ann@example.com")
+    Author.create(name="Dup", email="ann@example.com")
 except orm.IntegrityError as e:
     print("unique violated:", e)          # UNIQUE constraint failed: authors.email
 b.delete()
-assert not Book.objects.filter(title="Rust").exists()
+assert not Book.filter(title="Rust").exists()
 ```
 
 #### Schema helpers (no migration files)
@@ -360,7 +360,7 @@ assert orm.diff([Note])["missing_tables"] == ["notes"]
 | `on_delete` | `"CASCADE"`, `"SET NULL"` (needs `null=True`), `"RESTRICT"` or `"NO ACTION"`. Anything else raises `ValueError`. The database enforces it through the `REFERENCES ... ON DELETE` clause. The ORM itself never cascades. On Oracle, `RESTRICT` emits no clause. |
 
 - The column is always `<name>_id`. It gets an index automatically unless `unique=True`. The column type follows the target's primary key.
-- `obj.author` loads the related object on first access through `<Target>.objects.get(pk)`, then caches it. A missing row raises `DoesNotExist`. `obj.author_id` is the raw key and costs no query.
+- `obj.author` loads the related object on first access through `<Target>.get(pk)`, then caches it. A missing row raises `DoesNotExist`. `obj.author_id` is the raw key and costs no query.
 - Assigning `obj.author = x` takes an instance or `None`. A non-instance raises `TypeError`. An unsaved instance raises `ValueError`. Assigning `obj.author_id = 5` also works.
 - The reverse accessor `target.<related_name>` is a `QuerySet` filtered to this target. Its `.create(**kw)` fills in the foreign key.
 - You can filter with `filter(author=ann)`, `filter(author_id=1)`, `filter(author__id=1)` (no join), or `filter(author__name="Ann")`, which joins. A one-to-one relation is `ForeignKey(..., unique=True)`.
@@ -379,10 +379,10 @@ assert orm.diff([Note])["missing_tables"] == ["notes"]
 | `set(iterable) -> None` | Replaces the links with exactly the given set, in a transaction. |
 | `create(**kw) -> instance` | Saves a new target instance and links it, in a transaction. |
 
-- **Filtering through the relation:** `Book.objects.filter(tags__name="go")` and `Tag.objects.filter(books__title="Go")` both work, and so does `Author.objects.filter(books__tags__name="go")`. These joins can return the same row more than once. See [Pitfalls](#pitfalls).
+- **Filtering through the relation:** `Book.filter(tags__name="go")` and `Tag.filter(books__title="Go")` both work, and so does `Author.filter(books__tags__name="go")`. These joins can return the same row more than once. See [Pitfalls](#pitfalls).
 
 ```python
-py, web = Tag.objects.create(name="python"), Tag.objects.create(name="web")
+py, web = Tag.create(name="python"), Tag.create(name="web")
 go.tags.add(py, web, py)                   # duplicate ignored
 assert {t.name for t in go.tags.all()} == {"python", "web"}
 go.tags.remove(web)
@@ -402,17 +402,57 @@ class Person(orm.Model):
     boss = orm.ForeignKey("Person", null=True, on_delete="SET NULL", related_name="reports")
     friends = orm.ManyToMany("Person", related_name="friend_of")
 db.bind([Person]); orm.migrate([Person])
-boss = Person.objects.create(name="B")
-emp = Person.objects.create(name="E", boss=boss)
+boss = Person.create(name="B")
+emp = Person.create(name="E", boss=boss)
 emp.friends.add(boss)
 assert boss.reports.get().name == "E" and boss.friend_of.get().name == "E"
 boss.delete()
 assert emp.refresh().boss_id is None                                          # SET NULL by the database
 ```
 
+#### Query builder
+
+`db.select`, `db.insert`, `db.update` and `db.delete` build SQL over table and column names, with no model. Each builder method returns a new builder.
+
+| Method | Behavior |
+|---|---|
+| `db.select(*columns, **aggs)` | Columns are names (see below); none means `*`. Keyword values must be `Count`/`Sum`/`Avg`/`Min`/`Max` (else `TypeError`); the keyword is the column alias. |
+| `.from_(table)` | Required before running; otherwise `ValueError`. |
+| `.join(table, left, right)`, `.left_join(...)` | `JOIN table ON left = right`. |
+| `.where(*q, **lookups)` | The model lookups (`price__lt`, `title__icontains`, `id__in`, `published__isnull`, ...) on names; `Q` objects; dicts for qualified names (`{"b.price__lt": 10}`). `F("b.cost")` refers to a column. Calls AND together. |
+| `.group_by(*columns)`, `.having(*q, **lookups)` | `having` lookups use the aggregate names: `having(n__gt=1)`. |
+| `.order_by(*keys)` | Names or aggregate names, `-` for descending. Replaces earlier ordering. |
+| `.limit(n)`, `.offset(n)`, `.distinct()` | As on `QuerySet`. |
+| `.all() -> [dict]`, `iter(select)` | Every row as a dict. Two result columns with the same name raise `ValueError` (alias one). |
+| `.first() -> dict or None`, `.value()` | The first row, or its first column. `value()` returns `None` when there is no row. |
+| `.count() -> int` | `SELECT COUNT(*) FROM (<select>) sub`. |
+| `db.insert(table).values(*dicts, **row)` | One row per dict; keywords add one more row. `.execute()` inserts them in one transaction and returns the summed row count. No rows raise `ValueError`. |
+| `.on_conflict(*columns, update=None)` | Upsert on those unique columns, with the same SQL as `Model.upsert`. On a match it sets every other column of the row, or the `update=` names; `update=()` keeps the row. |
+| `db.update(table).set(*dicts, **values)` | Values may be `F` expressions. Nothing to set raises `ValueError`. |
+| `db.delete(table)` | |
+| `.where(...)` on update and delete | As on select, unqualified names. Without `where` every row changes. |
+| `.execute() -> int` | Runs an insert, update or delete; returns the driver's row count (MySQL counts an upsert that updated as 2). A builder that is never executed does nothing. On a select it raises `TypeError`. |
+| `.sql() -> (str, list)` | The statement and its parameters. An insert of several rows raises `ValueError`; use `.statements()`, a list of `(sql, params)`. |
+
+- Names are `col`, `t.col`, `t.*`, `*`, and with an alias `"books b"`, `"b.title AS t"` or `"b.title t"`. They are quoted (so they are case-sensitive on PostgreSQL and Oracle). Anything else raises `ValueError`; write such SQL with `db.query`. Insert and set columns must be plain names.
+- Values are bound and unconverted, as with `db.query`: a model instance stands for its primary key; JSON must be text; SQLite needs `str(decimal)`.
+- Results are unconverted driver values (SQLite returns decimals as numbers and dates as text).
+
+```python
+from hayabusa.orm import Count, F, Q
+q = (db.select("a.name", n=Count("*")).from_("books b").join("authors a", "a.id", "b.author_id")
+     .group_by("a.name").having(n__gte=1).order_by("-n"))
+assert q.first()["name"] == "Ann" and q.count() == 1
+assert db.select("title").from_("books").where(Q(title="Go") | Q(title="Zig")).order_by("title").value() == "Go"
+assert db.insert("tags").values({"name": "a"}, {"name": "b"}).execute() == 2
+db.insert("tags").values(name="a").on_conflict("name", update=()).execute()      # kept, no error
+assert db.update("books").set(title=F("title")).where(title="Go").execute() == 1
+assert db.delete("tags").where(name__in=["a", "b"]).execute() == 2
+```
+
 ### Queries
 
-`Model.objects` returns a new `QuerySet`. A `QuerySet` is lazy: it runs its SQL when it is iterated, `len()`-ed, `bool()`-ed, indexed, `repr()`-ed, or when you call one of the evaluating methods. After it has run, that same object caches its rows. Chained methods return new, uncached `QuerySet` objects.
+`Model.all()`, `Model.filter(...)` and the other query methods on the model class return a new `QuerySet`. A `QuerySet` is lazy: it runs its SQL when it is iterated, `len()`-ed, `bool()`-ed, indexed, `repr()`-ed, or when you call one of the evaluating methods. After it has run, that same object caches its rows. Chained methods return new, uncached `QuerySet` objects.
 
 #### Methods that return a new QuerySet
 
@@ -446,7 +486,8 @@ assert emp.refresh().boss_id is None                                          # 
 | `sql() -> (str, list)` | The `SELECT` statement and parameters this query would run, without running it. |
 | `create(**kw) -> instance` | `Model(**kw).save()`. On a reverse foreign-key `QuerySet` it also sets the foreign key. |
 | `bulk_create(objs, batch=500) -> list` | Validates every object, then inserts them one `INSERT` per object inside a single transaction, and fills in the primary keys. `batch` is accepted but has no effect. |
-| `get_or_create(defaults=None, **lookups) -> (obj, created)` | Use plain field names as `lookups`: they are also passed to `create`. Runs `get(**lookups)`. On `DoesNotExist` it runs `create(**lookups, **defaults)` in a transaction. If another writer inserted the row in the meantime, it catches the `IntegrityError` and calls `get` again. There is no `update_or_create`. |
+| `get_or_create(defaults=None, **lookups) -> (obj, created)` | Use plain field names as `lookups`: they are also passed to `create`. Runs `get(**lookups)`. On `DoesNotExist` it runs `create(**lookups, **defaults)` in a transaction. If another writer inserted the row in the meantime, it catches the `IntegrityError` and calls `get` again. There is no `update_or_create`; see `upsert`. |
+| `upsert(on, update=None, **kw) -> instance` | One statement that inserts `Model(**kw)` or, when a row with the same `on` fields (a name or a list of names) exists, updates that row: `INSERT ... ON CONFLICT DO UPDATE` on PostgreSQL and SQLite, `ON DUPLICATE KEY UPDATE` on MySQL, `MERGE` on SQL Server and Oracle. The `on` fields need a unique constraint (PostgreSQL and SQLite raise `DatabaseError` without one; MySQL matches on any unique key). The new row is validated like `save()`, and fields not given take their defaults. On a match it sets the fields given except `on`, plus `auto_now` fields; `update=[names]` picks them instead, and `update=()` changes nothing. It then reads the row back by the `on` values and returns it. Unknown names raise `ValueError`. |
 | `update(**values) -> int` | Runs one `UPDATE ... WHERE pk IN (subquery)` and returns the number of rows changed. Values are field names (a foreign key by name, with an instance or a key) and are validated with the field rules: a bad value raises `ValidationError`, and `None` on a non-null field raises `ValidationError`. Unknown names and the primary key raise `ValueError`. `F` expressions are allowed and are not validated. `auto_now` fields are set. Instances already in memory are not changed. `save()` is not called. |
 | `delete() -> int` | Runs one `DELETE ... WHERE pk IN (subquery)` and returns the number of rows deleted, which does not include rows the database cascaded. |
 | `raw(sql, params=()) -> list` | Runs your own `SELECT` with the **driver's** placeholders: `?` on SQLite and SQL Server, `$1` on PostgreSQL, `%s` on MySQL, `:1` on Oracle. `params` is a sequence. It returns instances of the model. Result columns are matched to model columns by name, ignoring case. An unknown column raises `KeyError`. Select every column of the model, because an attribute that is not selected reads back as the `Field` object. |
@@ -481,25 +522,25 @@ On an annotation (`HAVING`), only `exact`, `ne`, `gt`, `gte`, `lt`, `lte`, `in`,
 ```python
 from hayabusa.orm import Q, F
 
-qs = Book.objects.filter(Q(price__lt=20) | Q(title__icontains="zig"), ~Q(title="C")).order_by("-price", "title")
+qs = Book.filter(Q(price__lt=20) | Q(title__icontains="zig"), ~Q(title="C")).order_by("-price", "title")
 assert [b.title for b in qs] == ["Zig", "Go"]
-assert [b.title for b in Book.objects.filter(author__name__startswith="An", price__gte=F("price"))
+assert [b.title for b in Book.filter(author__name__startswith="An", price__gte=F("price"))
         .order_by("title")] == ["C", "Go", "Zig"]
-n = Book.objects.filter(author=ann).update(price=F("price") * 2)          # one UPDATE
-assert n == 3 and Book.objects.get(title="Go").price == decimal.Decimal("25.00")
-assert Book.objects.filter(title__in=[]).count() == 0
-assert Book.objects.filter(published=None).count() == 3                 # IS NULL
-assert Book.objects.filter(price__range=(1, 30)).count() == 2
-assert list(Book.objects.order_by("title")[1:3].values_list("title", flat=True)) == ["Go", "Zig"]
-assert list(Book.objects.values("title", "author__name").order_by("title")[:1]) == [{"title": "C", "author__name": "Ann"}]
-assert Book.objects.order_by("price").first().title == "C"
-assert Book.objects.filter(title="Go").exists()
-print(Book.objects.filter(price__gt=10).sql())   # ('SELECT t0."id", ... WHERE t0."price" > ?', ['10'])
+n = Book.filter(author=ann).update(price=F("price") * 2)                  # one UPDATE
+assert n == 3 and Book.get(title="Go").price == decimal.Decimal("25.00")
+assert Book.filter(title__in=[]).count() == 0
+assert Book.filter(published=None).count() == 3                         # IS NULL
+assert Book.filter(price__range=(1, 30)).count() == 2
+assert list(Book.order_by("title")[1:3].values_list("title", flat=True)) == ["Go", "Zig"]
+assert list(Book.values("title", "author__name").order_by("title")[:1]) == [{"title": "C", "author__name": "Ann"}]
+assert Book.order_by("price").first().title == "C"
+assert Book.filter(title="Go").exists()
+print(Book.filter(price__gt=10).sql())           # ('SELECT t0."id", ... WHERE t0."price" > ?', ['10'])
 try:
-    Book.objects.get(title="nope")
+    Book.get(title="nope")
 except Book.DoesNotExist:
     pass
-assert [b.title for b in Book.objects.raw("SELECT * FROM books WHERE price > ? ORDER BY id", [40])] == ["Zig"]
+assert [b.title for b in Book.raw("SELECT * FROM books WHERE price > ? ORDER BY id", [40])] == ["Zig"]
 ```
 
 #### Aggregates
@@ -518,25 +559,25 @@ Result types are the same on every database:
 ```python
 from hayabusa.orm import Count, Sum, Avg, Min, Max
 
-r = Book.objects.aggregate(n=Count("id"), total=Sum("price"), avg=Avg("price"), lo=Min("price"), hi=Max("price"))
+r = Book.aggregate(n=Count("id"), total=Sum("price"), avg=Avg("price"), lo=Min("price"), hi=Max("price"))
 assert r == {"n": 3, "total": decimal.Decimal("87.00"), "avg": decimal.Decimal("29"),
              "lo": decimal.Decimal("2.00"), "hi": decimal.Decimal("60.00")}
-bob = Author.objects.create(name="Bob", email="bob@example.com")
-top = Author.objects.annotate(n=Count("books")).filter(n__gte=1).order_by("-n")
+bob = Author.create(name="Bob", email="bob@example.com")
+top = Author.annotate(n=Count("books")).filter(n__gte=1).order_by("-n")
 assert [(a.name, a.n) for a in top] == [("Ann", 3)]
-assert Author.objects.annotate(n=Count("books")).count() == Author.objects.count()
-per_author = Book.objects.values("author__name").annotate(total=Sum("price"))
+assert Author.annotate(n=Count("books")).count() == Author.count()
+per_author = Book.values("author__name").annotate(total=Sum("price"))
 assert list(per_author) == [{"author__name": "Ann", "total": decimal.Decimal("87.00")}]
 ```
 
 #### Loading related rows
 
 ```python
-for b in Book.objects.select_related("author").order_by("id"):
+for b in Book.select_related("author").order_by("id"):
     b.author.name                                    # no extra query
-for a in Author.objects.prefetch_related("books").order_by("id"):
+for a in Author.prefetch_related("books").order_by("id"):
     [x.title for x in a.books]                       # one extra query in total, not one per author
-for b in Book.objects.prefetch_related("tags", "author"):
+for b in Book.prefetch_related("tags", "author"):
     list(b.tags)
 ```
 
@@ -559,7 +600,7 @@ The ORM also raises standard exceptions:
 - `TypeError`: unknown keyword arguments to `Model()`; a non-aggregate passed to `annotate` or `aggregate`; assigning the wrong type to a foreign key; a `ForeignKey` used as the primary key.
 - `RuntimeError`: the model is not bound to a database.
 - `KeyError`: an unknown URL scheme, or a `raw()` column that is not in the model.
-- `AttributeError`: `instance.objects`, or assigning to a many-to-many attribute.
+- `AttributeError`: a query method called on an instance (`book.filter(...)`), or assigning to a many-to-many attribute.
 - **The driver's own exceptions** (not translated): the first failed connect attempt, and errors in `execute_raw`. That includes `BEGIN`, `COMMIT` and `ROLLBACK` inside `transaction()`.
 
 ```python
@@ -568,7 +609,7 @@ try:
 except orm.DatabaseError as e:
     assert not isinstance(e, orm.IntegrityError) and "no such table" in str(e)
 try:
-    Book.objects.create(title="X", author_id=999999)       # foreign keys are on in SQLite
+    Book.create(title="X", author_id=999999)               # foreign keys are on in SQLite
 except orm.IntegrityError:
     pass
 ```
@@ -653,7 +694,7 @@ Every operation takes a model class or an `orm.table(...)`. Where noted, it also
 | `AddIndex(model, *field_names, unique=False, name=None)` | `CREATE [UNIQUE] INDEX`. The default name is `ix_` or `ux_`, then `<table>_<cols>`, cut to 30 characters. |
 | `DropIndex(model_or_table, *column_names, unique=False, name=None)` | Drops an index named the same way as `AddIndex` names them. |
 | `RunSQL(sql, **params)` | Runs the SQL through `db.execute(sql, **params)`, so `:name` parameters work. `sql` is a string, a list of strings, or a dict keyed by dialect name with `"*"` as the fallback. When neither key matches, it raises `ValueError`. |
-| `RunPython(fn)` | Calls `fn(db)`. Query with `Model.objects.using(db)`. `--sql` shows it as `-- python: fn`. |
+| `RunPython(fn)` | Calls `fn(db)`. Query with `Model.using(db)`. `--sql` shows it as `-- python: fn`. |
 | `RebuildTable(model, renames=None)` | Creates `_new_<table>` from the model, copies the shared columns (`renames={new_col: old_col}`), fills new columns with their constant defaults, drops the old table, renames the new one and adds the indexes again. A new `NOT NULL` column without a constant default raises `ValueError`. |
 
 Every operation implements `op.sql(db) -> list[str]` and `op.run(db)`. To write a custom operation, subclass `orm.Operation` (not exported in `__all__`) and implement `sql`. To make `makemigrations` account for the change, also implement `state`.
@@ -737,10 +778,10 @@ assert orm.downgrade(code[:3], db2, to="0001") == ["0003_rename", "0002_seed"]
 - **The first connect error is not an `orm` exception.** Catch `Exception`, or the driver's error, as well as `orm.DatabaseError`, around code that may make the first connection.
 - **`ne` and `exclude` drop NULL rows:** `filter(x__ne=3)` and `exclude(x=3)` do not return rows where `x IS NULL`. Add `| Q(x=None)` to include them.
 - **`exclude()` with no arguments matches nothing.**
-- **Joins through to-many relations repeat rows:** `Author.objects.filter(books__price__gt=1)` returns an author once per matching book. Add `.distinct()`. `count()` already counts each row once. Annotating two to-many aggregates in one query, such as `Count("books")` and `Count("tags")`, multiplies the counts.
+- **Joins through to-many relations repeat rows:** `Author.filter(books__price__gt=1)` returns an author once per matching book. Add `.distinct()`. `count()` already counts each row once. Annotating two to-many aggregates in one query, such as `Count("books")` and `Count("tags")`, multiplies the counts.
 - **Slicing a sliced QuerySet gives wrong rows:** `qs[:5][2:]` returns up to 5 rows from offset 2, not 3 rows. `qs[:5][7:9]` produces a negative `LIMIT`, which SQLite treats as no limit. Slice once, from the unsliced QuerySet.
 - **`aggregate()` ignores slices:** `qs.order_by("-price")[:3].aggregate(s=Sum("price"))` sums every filtered row. Sum in Python, or use a subquery in raw SQL.
-- **`update()` and `delete()` on an ordered slice hit arbitrary rows:** the ordering is dropped from the `pk IN (subquery LIMIT n)`. For example, `Book.objects.order_by("-price")[:3].delete()` deletes 3 unspecified rows. Fetch the primary keys first: `ids = list(qs.values_list("id", flat=True)); Book.objects.filter(id__in=ids).delete()`.
+- **`update()` and `delete()` on an ordered slice hit arbitrary rows:** the ordering is dropped from the `pk IN (subquery LIMIT n)`. For example, `Book.order_by("-price")[:3].delete()` deletes 3 unspecified rows. Fetch the primary keys first: `ids = list(qs.values_list("id", flat=True)); Book.filter(id__in=ids).delete()`.
 - **`save()` on a row that was deleted elsewhere** runs an `UPDATE` that matches nothing. It raises nothing and inserts nothing.
 - **`save()` validates every field**, even with `update_fields`. A row loaded from the database with a value that fails validation (for example a `Text` longer than `max_length`) cannot be saved until you fix that value.
 - **`auto_now_add` overwrites explicit values** on the first save. To keep your own value, use `default=` instead.
@@ -753,7 +794,7 @@ assert orm.downgrade(code[:3], db2, to="0001") == ["0003_rename", "0002_seed"]
 - **`ForeignKey(column=...)` is ignored:** the column is always `<name>_id`.
 - **Model subclasses do not inherit fields.** Repeat the fields, or build the classes with a helper function.
 - **`bulk_create` sends one `INSERT` per row**, inside one transaction. `batch` does nothing.
-- **Mass assignment:** never write `Model.objects.create(**request_json)`. Pick the fields a client may set.
+- **Mass assignment:** never write `Model.create(**request_json)`. Pick the fields a client may set.
 - **`to_dict()` and `c.json(obj)` send every column**, including secrets such as password hashes. Build the dict yourself for public output.
 - **`order_by()` replaces the ordering, and without it row order is undefined.** Pagination with slices needs an explicit `order_by`.
 - **Migrations on MySQL and Oracle are not atomic.** Back up the database before running migrations that drop or alter anything. Run them from one place (a release step) on SQLite and Oracle, which have no migration lock.

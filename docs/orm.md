@@ -1,6 +1,6 @@
 # ORM
 
-`hayabusa.orm` maps classes to tables. It works with PostgreSQL, SQLite, MySQL/MariaDB, SQL Server and Oracle.
+`hayabusa.orm` has two parts. A `Model` maps a class to a table and carries the usual ORM functions: `Book.create(...)`, `Book.filter(...)`, `book.save()`. A `Database` is the connection and a query builder over table names: `db.select(...).from_("books")`. It works with PostgreSQL, SQLite, MySQL/MariaDB, SQL Server and Oracle.
 
 ```python
 from hayabusa import orm
@@ -77,19 +77,24 @@ orm.migrate(db.models)
 ## Create, read, update, delete
 
 ```python
-ann = Author.objects.create(name="Ann", email="ann@example.com")
+ann = Author.create(name="Ann", email="ann@example.com")
 
 book = Book(title="Fast Python", price="29.90", author=ann)
 book.save()                                   # INSERT; later saves UPDATE
 
-book = Book.objects.get(id=1)                 # exactly one row, or an exception
+book = Book.get(id=1)                         # exactly one row, or an exception
 book.price += 5
 book.save()
 book.delete()
 
-author, created = Author.objects.get_or_create(email="bob@example.com", defaults={"name": "Bob"})
-Book.objects.bulk_create([Book(title=t, author=ann) for t in titles])
+author, created = Author.get_or_create(email="bob@example.com", defaults={"name": "Bob"})
+author = Author.upsert(on="email", email="bob@example.com", name="Robert")   # insert, or update the match
+Book.bulk_create([Book(title=t, author=ann) for t in titles])
 ```
+
+`upsert` is one statement: it inserts the row, or, when a row with the same `on` fields exists, updates that row. The `on` fields need a unique constraint. On a match it changes the fields you passed except `on` (and `auto_now` fields); `update=["name"]` names them instead, and `update=()` leaves the row as it is. It returns the row as it is afterwards.
+
+Query methods are called on the class, never on an instance: `ann.filter(...)` raises `AttributeError`, because it would read as a query about that one row. A field named like a query method (`count`, say) hides that method on its model; use `Book.all().count()` there. Bulk `update` and `delete` run on a query set: `Book.filter(...).update(...)`, `Book.all().delete()`.
 
 `get()` raises `orm.DoesNotExist` when no row matches and `orm.MultipleObjectsReturned` when several do. Each model also has its own subclass, so `except Book.DoesNotExist` works.
 
@@ -109,14 +114,14 @@ def on_error(err, c):
 
 `obj.to_dict()` returns the fields as a dict, and `c.json(obj)` uses it, so model instances can be returned as JSON directly. Send only the fields a client may see.
 
-Never pass a request body straight into a model (`Book.objects.create(**c.req.json())`): the client could set any column. Pick the fields you accept.
+Never pass a request body straight into a model (`Book.create(**c.req.json())`): the client could set any column. Pick the fields you accept.
 
 ## Queries
 
 A query set is lazy. Nothing reaches the database until you loop over it, slice it, or call a method that needs a result.
 
 ```python
-qs = Book.objects.filter(price__lt=20).exclude(published=None).order_by("-published", "title")
+qs = Book.filter(price__lt=20).exclude(published=None).order_by("-published", "title")
 for book in qs[:10]:
     ...
 ```
@@ -132,31 +137,31 @@ for book in qs[:10]:
 | `field__contains`, `__startswith`, `__endswith` | substring match |
 | `field__iexact`, `__icontains`, `__istartswith`, `__iendswith` | the same, ignoring case |
 
-Follow relations with a double underscore: `Book.objects.filter(author__name="Ann")`, `Author.objects.filter(books__tags__name="python")`.
+Follow relations with a double underscore: `Book.filter(author__name="Ann")`, `Author.filter(books__tags__name="python")`.
 
 Combine conditions with `Q` objects, and refer to columns with `F`:
 
 ```python
 from hayabusa.orm import Q, F
 
-Book.objects.filter(Q(price__lt=10) | Q(title__icontains="free"), ~Q(author=ann))
-Book.objects.filter(author=ann).update(price=F("price") * 2)     # one UPDATE statement, returns the row count
-Book.objects.filter(published__lt=cutoff).delete()               # returns the row count
+Book.filter(Q(price__lt=10) | Q(title__icontains="free"), ~Q(author=ann))
+Book.filter(author=ann).update(price=F("price") * 2)             # one UPDATE statement, returns the row count
+Book.filter(published__lt=cutoff).delete()                       # returns the row count
 ```
 
 Methods that return a query set: `filter`, `exclude`, `order_by`, `distinct`, `limit`, `offset`, slicing, `select_related`, `prefetch_related`, `annotate`, `values`, `values_list`, `using(db)`.
 
-Methods that run the query: iteration, `get`, `first`, `count`, `exists`, `aggregate`, `update`, `delete`, `raw`.
+Methods that run the query: iteration, `get`, `first`, `count`, `exists`, `aggregate`, `update`, `delete`, `raw`. Every one of them except `update` and `delete` is also on the model class: `Book.filter(...)`, `Book.count()`.
 
 ```python
-Book.objects.filter(author=ann).count()
-Book.objects.filter(title="X").exists()
-Book.objects.order_by("price").first()                           # None if there is no row
-Book.objects.values("title", "author__name")                     # dicts
-Book.objects.values_list("title", flat=True)                     # plain values
-Book.objects.raw("SELECT * FROM books WHERE price > ?", [10])    # your own SQL, model instances back
+Book.filter(author=ann).count()
+Book.filter(title="X").exists()
+Book.order_by("price").first()                                   # None if there is no row
+Book.values("title", "author__name")                             # dicts
+Book.values_list("title", flat=True)                             # plain values
+Book.raw("SELECT * FROM books WHERE price > ?", [10])            # your own SQL, model instances back
                                                                  # (placeholders are the database's own: ? on SQLite, $1 on PostgreSQL)
-Book.objects.filter(price__gt=10).sql()                          # (sql, params), for debugging
+Book.filter(price__gt=10).sql()                                  # (sql, params), for debugging
 ```
 
 ### Aggregates
@@ -164,8 +169,8 @@ Book.objects.filter(price__gt=10).sql()                          # (sql, params)
 ```python
 from hayabusa.orm import Avg, Count, Max, Min, Sum
 
-Book.objects.aggregate(n=Count("id"), average=Avg("price"), top=Max("price"))
-Author.objects.annotate(n=Count("books")).order_by("-n")         # each author gets .n
+Book.aggregate(n=Count("id"), average=Avg("price"), top=Max("price"))
+Author.annotate(n=Count("books")).order_by("-n")                 # each author gets .n
 ```
 
 ## Relations
@@ -185,16 +190,16 @@ python.books.all()
 Loading a relation inside a loop runs one query per row. Load it up front instead:
 
 ```python
-Book.objects.select_related("author")          # one query with a JOIN; for foreign keys
-Author.objects.prefetch_related("books")       # one extra query for all authors; for reverse and many-to-many
+Book.select_related("author")                  # one query with a JOIN; for foreign keys
+Author.prefetch_related("books")               # one extra query for all authors; for reverse and many-to-many
 ```
 
 ## Transactions
 
 ```python
 with db.transaction():
-    order = Order.objects.create(user=user, total=total)
-    Product.objects.filter(id=pid, stock__gte=1).update(stock=F("stock") - 1)
+    order = Order.create(user=user, total=total)
+    Product.filter(id=pid, stock__gte=1).update(stock=F("stock") - 1)
 ```
 
 The block commits when it ends and rolls back if an exception leaves it. Blocks nest, using savepoints. Outside a block, each statement commits on its own.
@@ -209,7 +214,7 @@ The block commits when it ends and rolls back if an exception leaves it. Blocks 
 - By default a process opens one connection per thread that queries: up to `threads + 1` per worker (65 with the default `threads=64`). Add `max_connections=N` to the URL to cap what one worker process opens: `postgresql://app@db/app?max_connections=10`. A thread keeps its connection while a statement or a `db.transaction()` block runs; in between, another thread may take it over, so connections are shared without being reopened. When all N are in use, a query waits up to `pool_timeout` seconds (default 5) and then raises `orm.DatabaseError`. The database must allow `servers x workers x N` connections in total.
 - With SQLite, use a file. `sqlite:///:memory:` gives every thread its own separate empty database.
 
-To use more than one database, bind each group of models to its own `orm.Database`. For a single query on another database, pass it: `Book.objects.using(replica).filter(...)`, `book.save(db=archive)`.
+To use more than one database, bind each group of models to its own `orm.Database`. For a single query on another database, pass it: `Book.using(replica).filter(...)`, `book.save(db=archive)`.
 
 ## Migrations
 
@@ -304,8 +309,8 @@ from models import Status, Ticket
 
 
 def retire_legacy(db):
-    Ticket.objects.using(db).filter(status_id="legacy").update(status_id="closed")
-    Status.objects.using(db).filter(code="legacy").delete()
+    Ticket.using(db).filter(status_id="legacy").update(status_id="closed")
+    Status.using(db).filter(code="legacy").delete()
 
 
 up = [orm.RunPython(retire_legacy)]
@@ -400,9 +405,51 @@ Before you run migrations:
 
 When several servers start at once, run migrations from one place (a release step, or one designated server), not from every server.
 
+## Query builder
+
+For queries over tables rather than models (reports, joins the models do not describe, tables without a model), build SQL on the `orm.Database`. Rows come back as dicts. Each method returns a new builder, so a half-built query can be reused.
+
+```python
+from hayabusa.orm import Count, Sum, F, Q
+
+top = (db.select("a.name", books=Count("*"), total=Sum("b.price"))
+       .from_("books b")
+       .join("authors a", "a.id", "b.author_id")          # JOIN authors a ON a.id = b.author_id
+       .where(published__isnull=False)
+       .group_by("a.name")
+       .having(books__gte=2)                              # conditions on the aggregates, by name
+       .order_by("-total")
+       .limit(10))
+top.all()        # [{"name": "Ann", "books": 3, "total": Decimal("61.30")}, ...]
+top.first()      # the first row, or None
+top.count()      # how many rows the select returns
+top.sql()        # (sql, params), for debugging
+
+db.select("b.title", "p.name AS publisher").from_("books b") \
+    .join("authors a", "a.id", "b.author_id") \
+    .left_join("publishers p", "p.id", "a.publisher_id") \
+    .where({"a.name__icontains": "ann"}) \
+    .all()
+db.select("title").from_("books").where(Q(price__lt=10) | Q(title__startswith="Go")).value()   # first column
+
+db.insert("tags").values({"name": "python"}, {"name": "web"}).execute()           # 2 rows, one transaction
+db.insert("tags").values(name="python").on_conflict("name", update=()).execute()  # skip if it exists
+db.insert("stock").values(sku="A1", qty=5).on_conflict("sku").execute()           # upsert: sets qty on a match
+db.update("books").set(price=F("price") * 2).where(author_id=7).execute()         # -> rows changed
+db.delete("books").where(published__lt=cutoff).execute()                          # -> rows deleted
+```
+
+- `where` takes the same lookups as model queries (`price__lt`, `title__icontains`, `id__in`, ...), `Q` objects, and dicts for qualified names (`{"b.price__lt": 10}`), which a keyword cannot spell. `F("b.cost")` compares with another column.
+- Names are `column`, `table.column`, `table.*` or `*`, and with an alias `"books b"` or `"b.title AS t"`. They are checked and quoted; anything else (a function, a subquery) raises `ValueError`, so write that query with `db.query`. Values are always bound parameters.
+- Aggregates are keyword arguments of `select` (`n=Count("*")`, `Sum("b.price")`, `Count("b.author_id", distinct=True)`); `having` and `order_by` refer to them by name.
+- `join(table, left, right)` and `left_join(...)` join on `left = right`.
+- Writes run with `.execute()`, which returns the driver's row count. A builder that never runs `.execute()` does nothing. `update` and `delete` without `where` touch every row, as in SQL.
+- `on_conflict(*columns, update=None)` makes the insert an upsert on those unique columns: on a match it sets every other column given, or the `update=` list; `update=()` keeps the row. MySQL matches on any unique key and counts an updated row as 2.
+- Values are sent as given, without the model fields' conversion: a model instance stands for its primary key, and JSON must already be text.
+
 ## Raw SQL
 
-For a query the ORM should not build, write SQL with named parameters and run it on the `orm.Database`. Every value is sent as a bound parameter, never pasted into the SQL, so user input cannot change the statement. Pick the method by what you expect back:
+For a query neither the models nor the builder should build, write SQL with named parameters and run it on the `orm.Database`. Every value is sent as a bound parameter, never pasted into the SQL, so user input cannot change the statement. Pick the method by what you expect back:
 
 ```python
 db = orm.Database(os.environ["DATABASE_URL"])

@@ -30,10 +30,10 @@ else:
         price = orm.Int()
     db.bind([Item])
 
-    app.get("/db/one", lambda c: c.json(Item.objects.get(id=randint(1, N_ITEMS))))
-    app.get("/db/many", lambda c: c.json(list(Item.objects.filter(id__gte=randint(1, N_ITEMS - 20)).order_by("id")[:20])))
+    app.get("/db/one", lambda c: c.json(Item.get(id=randint(1, N_ITEMS))))
+    app.get("/db/many", lambda c: c.json(list(Item.filter(id__gte=randint(1, N_ITEMS - 20)).order_by("id")[:20])))
     app.get("/db/update", lambda c: c.json(
-        {"updated": Item.objects.filter(id=randint(1, N_ITEMS)).update(price=randint(1, 1000))}))
+        {"updated": Item.filter(id=randint(1, N_ITEMS)).update(price=randint(1, 1000))}))
 
 if __name__ == "__main__":
     logging.getLogger("hayabusa").setLevel(logging.WARNING)

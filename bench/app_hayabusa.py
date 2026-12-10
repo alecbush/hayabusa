@@ -17,7 +17,7 @@ db.bind([Item])
 
 
 def items(n):
-    return list(Item.objects.order_by("id")[:n].values())
+    return list(Item.order_by("id")[:n].values())
 
 
 page = tpl.template(TEMPLATE)
@@ -29,7 +29,7 @@ app.get("/text", lambda c: c.text("Hello, World!"))
 app.get("/json", lambda c: c.json({"message": "Hello, World!"}))
 app.get("/html", lambda c: c.html(page(title="Items", rows=ROWS)))
 app.get("/html-jinja", lambda c: c.html(jpage.render(title="Items", rows=ROWS)))
-app.get("/db/one", lambda c: c.json(Item.objects.get(id=7)))
+app.get("/db/one", lambda c: c.json(Item.get(id=7)))
 app.get("/db/many", lambda c: c.json(items(20)))
 app.get("/db/html", lambda c: c.html(page(title="Items", rows=items(20))))
 
@@ -55,7 +55,7 @@ def add_item(c):
     data, err = real.validate(c.req.json())
     if err:
         return c.json({"error": err}, 422)
-    Item.objects.create(**data)
+    Item.create(**data)
     real.log.info("%s POST /api/items %s", c.get("uid"), data["name"])
     return c.json({"ok": True}, 201)
 

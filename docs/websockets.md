@@ -62,7 +62,7 @@ Every callback is optional and receives `(event, ws)`.
 @app.post("/orders")
 @threaded
 def create_order(c):
-    order = Order.objects.create(**order_fields(c))
+    order = Order.create(**order_fields(c))
     app.publish("orders", json.dumps({"id": order.id, "total": str(order.total)}))
     return c.json(order, 201)
 ```

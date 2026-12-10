@@ -28,7 +28,7 @@ A field with a default is optional. A field without one is required.
 @threaded
 def create_book(c):
     data = BookIn.parse(c.req.json())
-    book = Book.objects.create(**data.to_dict())
+    book = Book.create(**data.to_dict())
     return c.json(book, 201)
 ```
 
@@ -73,7 +73,7 @@ For a `PATCH`, `partial()` checks only the fields that were sent and returns the
 @app.patch("/books/:id{[0-9]+}")
 @threaded
 def update_book(c):
-    book = Book.objects.get(id=int(c.req.param("id")))
+    book = Book.get(id=int(c.req.param("id")))
     for name, value in BookIn.partial(c.req.json()).items():
         setattr(book, name, value)
     return c.json(book.save())
@@ -93,7 +93,7 @@ class UserOut(schema.Schema):
 @app.get("/users/:id{[0-9]+}")
 @threaded
 def user(c):
-    return c.json(UserOut.dump(User.objects.get(id=int(c.req.param("id")))))
+    return c.json(UserOut.dump(User.get(id=int(c.req.param("id")))))
 ```
 
 For a list, call it for each item: `[UserOut.dump(u) for u in users]`.

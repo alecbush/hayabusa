@@ -38,7 +38,7 @@ app.static("/static", "static")
 @app.get("/")
 @threaded                                # talks to the database, so it runs on the thread pool
 def index(c):
-    return c.render("index.html", notes=Note.objects.order_by("-id")[:50])
+    return c.render("index.html", notes=Note.order_by("-id")[:50])
 
 
 @app.post("/notes")
@@ -47,7 +47,7 @@ def add_note(c):
     text = (c.req.parseBody().get("text") or "").strip()
     if not 1 <= len(text) <= 500:
         raise HTTPException(422, "text must be 1-500 characters")
-    Note.objects.create(text=text)
+    Note.create(text=text)
     return c.redirect("/", 303)
 
 

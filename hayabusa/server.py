@@ -11,7 +11,7 @@
     @app.get("/users/:id{[0-9]+}")
     @threaded                                   # may block: runs on the worker's thread pool
     def user(c):
-        return c.json(User.objects.get(id=int(c.req.param("id"))))
+        return c.json(User.get(id=int(c.req.param("id"))))
 
     @app.use("/api/*")
     def auth(c, next):

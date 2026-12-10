@@ -67,25 +67,25 @@ def errors(err, c):
 
 @app.post("/authors")
 def create_author(c):
-    return c.json(Author.objects.create(**AuthorIn.parse(c.req.json()).to_dict()).to_dict(), 201)
+    return c.json(Author.create(**AuthorIn.parse(c.req.json()).to_dict()).to_dict(), 201)
 
 
 @app.get("/authors/:id{[0-9]+}")
 def get_author(c):
-    a = Author.objects.prefetch_related("books").get(id=int(c.req.param("id")))
+    a = Author.prefetch_related("books").get(id=int(c.req.param("id")))
     return c.json({**a.to_dict(), "books": [b.to_dict() for b in a.books]})
 
 
 @app.post("/books")
 def create_book(c):
-    book = Book.objects.create(**BookIn.parse(c.req.json()).to_dict())
+    book = Book.create(**BookIn.parse(c.req.json()).to_dict())
     return c.json(BookOut.dump(book), 201)
 
 
 @app.get("/books")
 def list_books(c):
     """?q=title words&max_price=20&author=Ann&order=-price&page=2"""
-    qs = Book.objects.select_related("author")
+    qs = Book.select_related("author")
     if c.req.query("q"):
         qs = qs.filter(title__icontains=c.req.query("q"))
     if c.req.query("max_price"):
@@ -105,7 +105,7 @@ def list_books(c):
 
 @app.patch("/books/:id{[0-9]+}")
 def update_book(c):
-    b = Book.objects.get(id=int(c.req.param("id")))
+    b = Book.get(id=int(c.req.param("id")))
     for k, v in BookIn.partial(c.req.json()).items():   # only the fields that were sent
         setattr(b, k, v)
     return c.json(BookOut.dump(b.save()))
@@ -113,15 +113,15 @@ def update_book(c):
 
 @app.delete("/books/:id{[0-9]+}")
 def delete_book(c):
-    if not Book.objects.filter(id=int(c.req.param("id"))).delete():
+    if not Book.filter(id=int(c.req.param("id"))).delete():
         raise HTTPException(404, "not found")
     return c.newResponse(b"", 204)
 
 
 @app.get("/stats")
 def stats(c):
-    return c.json(Book.objects.aggregate(books=orm.Count("id"), avg_price=orm.Avg("price"),
-                                         cheapest=orm.Min("price"), authors=orm.Count("author", distinct=True)))
+    return c.json(Book.aggregate(books=orm.Count("id"), avg_price=orm.Avg("price"),
+                                 cheapest=orm.Min("price"), authors=orm.Count("author", distinct=True)))
 
 
 if __name__ == "__main__":

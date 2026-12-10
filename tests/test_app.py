@@ -847,8 +847,8 @@ class ScaffoldTests(unittest.TestCase):
         self.assertIn("no changes", run("makemigrations"))
         self.assertIn("up to date", run("migrate", "check"))
         code = ("import models\n"
-                "assert list(models.Kind.objects.values_list('name', flat=True)) == ['memo']\n"
-                "assert models.Note.objects.get(text='n').kind_id == 1\n")
+                "assert list(models.Kind.values_list('name', flat=True)) == ['memo']\n"
+                "assert models.Note.get(text='n').kind_id == 1\n")
         out = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True)
         self.assertEqual(out.returncode, 0, out.stderr)
 

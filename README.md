@@ -178,7 +178,7 @@ from hayabusa import threaded
 @app.get("/orders/:id")
 @threaded
 def order(c):
-    return c.json(Order.objects.get(id=int(c.req.param("id"))))
+    return c.json(Order.get(id=int(c.req.param("id"))))
 ```
 
 ### ORM
@@ -199,7 +199,7 @@ class Book(orm.Model):
 db.bind([Author, Book])                              # these models use db
 orm.migrate(db.models)
 
-Book.objects.filter(price__lt=20, author__name__icontains="ann").select_related("author").order_by("-price")[:10]
+Book.filter(price__lt=20, author__name__icontains="ann").select_related("author").order_by("-price")[:10]
 ```
 
 ### Schemas
@@ -221,7 +221,7 @@ class NoteOut(schema.Schema):
 @threaded
 def create_note(c):
     data = NoteIn.parse(c.req.json())           # 422 {"errors": {"text": "is required"}}
-    note = Note.objects.create(**data.to_dict())
+    note = Note.create(**data.to_dict())
     return c.json(NoteOut.dump(note), 201)      # only the declared fields leave the server
 ```
 
