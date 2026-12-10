@@ -14,7 +14,7 @@ The API is not Flask, FastAPI or Django; names differ. Look up every call you ar
 | File | Covers |
 |---|---|
 | `api-core.md` | `Hayabusa`, routing, middleware registration, sub-apps, errors, `c.req`, `c` responses, streaming/SSE, static files, `@threaded`, WebSockets and pub/sub, `listen()`/`serve()`, env vars, `app.request()` testing, CLI, pitfalls |
-| `api-orm.md` | `hayabusa.db` (`Database`, raw SQL, transactions), `hayabusa.migrations` (migration files and runner), `hayabusa.orm` (models, fields, relations, QuerySet, schema operations, exceptions) |
+| `api-orm.md` | `hayabusa.db` (`Database`, raw SQL, transactions), `hayabusa.migrations` (migration files and runner), `hayabusa.orm` (models, fields, relations, QuerySet, `make_migration`, exceptions) |
 | `api-schema-templates-middleware.md` | `hayabusa.schema` validation, `hayabusa.templates` syntax and `c.render`, `hayabusa.middleware` (`session`, `csrf`, `cors`, `secure_headers`, `sign`/`unsign`) |
 
 Search them with grep (e.g. `grep -n "def \|^### " api-core.md`) instead of guessing.
@@ -61,7 +61,7 @@ Response builders return a value the handler must `return`: `c.text`, `c.json`, 
 5. **Middleware patterns** are only `"*"`, exact paths and `"/prefix/*"`; `"/users/:id"` never matches.
 6. **`c.header()` appends**, never replaces. Set the content type through the builder (`c.body(..., content_type=...)`).
 7. **Routing:** no 405, no automatic OPTIONS, trailing slash matters, static routes beat patterns, patterns match in registration order. Register `app.static("/", ...)` last.
-8. **Database and ORM:** `from hayabusa.db import Database` (not `orm.Database`); the project keeps `db = Database(url, migrations="migrations")` in `database.py`, and `models.py` calls `db.bind([Model, ...])`. The ORM is optional: `db.query`/`db.execute` run raw SQL. Create tables with `orm.migrate(models)` in development, or migration files (`hayabusa makemigrations`, `hayabusa migrate`, applied at start by `migrations.upgrade(db)`; db first) in production. Transactions: `with db.transaction():`. There is no `class Meta`, no `atomic`, no field `choices`. Every DB call belongs in a `@threaded` handler.
+8. **Database and ORM:** `from hayabusa.db import Database` (not `orm.Database`); the project keeps `db = Database(url, migrations="migrations")` in `database.py`, and `models.py` calls `db.bind([Model, ...])`. The ORM is optional: `db.query`/`db.execute` run raw SQL. Create tables with `orm.migrate(models)` in development, or migration files (`hayabusa makemigrations`, `hayabusa migrate`, applied at start by `migrations.upgrade(db)`; db first) in production. A migration file is two functions, `up(db)` and `down(db)`, that run SQL with `db.execute()`; `makemigrations` compares the models with the live database and writes that SQL for its engine. Transactions: `with db.transaction():`. There is no `class Meta`, no `atomic`, no field `choices`. Every DB call belongs in a `@threaded` handler.
 9. **Templates** live in `<app folder>/templates`; `{{ x }}` escapes, `{{! x }}` is raw, control blocks close with `{% end %}` (`{% block %}` closes with `{% endblock %}`; check `api-schema-templates-middleware.md` for the exact tags), no `{# #}` comments, an empty block body is an error. Nothing is injected: pass every value to `c.render` explicitly.
 10. **Never enable `debug=True` / `HAYABUSA_DEBUG=1` in production**: it sends tracebacks to clients.
 
@@ -78,7 +78,7 @@ Do not pass `Host` or `Content-Length` headers to it. Use it in unit tests and t
 
 ## Commands
 
-`hayabusa new mysite` (project scaffold), `hayabusa dev [app.py]` (one worker, debug, auto-restart), `hayabusa makemigrations [name]`, `hayabusa makemigrations --empty name`, `hayabusa migrate [up|down] [rev] [--sql]`, `hayabusa migrate status`, `hayabusa migrate check` (all take `--db name` and `--module mod`), `hayabusa skill [folder]` (install this skill). Production: `python app.py`.
+`hayabusa new mysite` (project scaffold), `hayabusa dev [app.py]` (one worker, debug, auto-restart), `hayabusa makemigrations [name]`, `hayabusa makemigrations --empty name`, `hayabusa migrate [up|down] [rev] [--dry-run]`, `hayabusa migrate status`, `hayabusa migrate check` (all take `--db name` and `--module mod`), `hayabusa skill [folder]` (install this skill). Production: `python app.py`.
 
 ## Debugging a hang
 

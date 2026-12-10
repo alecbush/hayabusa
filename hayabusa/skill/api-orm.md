@@ -9,8 +9,8 @@ Three modules, each needing only the ones above it:
 | Module | Holds |
 |---|---|
 | `hayabusa.db` | `Database`: connections, raw SQL (`query`, `query_one`, `query_value`, `execute`), `transaction()`, `bind(models)`, and the exceptions. Usable with no ORM. |
-| `hayabusa.migrations` | Migration files and the runner: `Migration`, `RunSQL`, `RunPython`, preconditions, `upgrade`, `downgrade`, `status`, `new`. Needs no ORM. |
-| `hayabusa.orm` | Models, fields, QuerySet, `migrate()`, `diff()`, `drop_tables()`, the schema operations and `make_migration`. Optional. |
+| `hayabusa.migrations` | Migration files and the runner: `Migration`, `upgrade`, `downgrade`, `status`, `new`, `table_columns`. A migration is two functions, `up(db)` and `down(db)`. Needs no ORM. |
+| `hayabusa.orm` | Models, fields, QuerySet, `migrate()`, `diff()`, `drop_tables()` and `make_migration`, which writes migration files as SQL from the models. Optional. |
 
 A project keeps its databases in `database.py` (`db = Database(url, migrations="migrations")`) and binds its models in `models.py`. An app can have several databases, each with its own migrations folder and history.
 
@@ -566,11 +566,10 @@ All of these are importable from `hayabusa.orm`.
 | `DoesNotExist` | `Exception` | `get()` finds no row, `refresh()` finds the row gone, or a foreign-key access points to a missing row. Each model has a subclass `Model.DoesNotExist`. This is **not** a `DatabaseError`. |
 | `MultipleObjectsReturned` | `Exception` | `get()` finds more than one row (as the per-model subclass), or `query_one` / `query_value` gets more than one row (as the base class). |
 | `ValidationError` | `ValueError` | `save()`, `create()`, `bulk_create()` or `update()` gets a bad value or a missing required one. `.errors` is a dict `{field_name: message}`. `str(e)` is `"f1: msg; f2: msg"`. |
-| `migrations.PreconditionFailed` | `Exception` | A migration's precondition is false and its `on_fail` is `"halt"`. Not re-exported by `orm`. |
 
 The ORM also raises standard exceptions:
 
-- `ValueError`: a bad lookup, field path or slice; a raw-SQL parameter mismatch; `migrate()` adding a `NOT NULL` column with no default; a bad `on_delete`; linking or deleting an unsaved object; a bad migration name or `to`.
+- `ValueError`: a bad lookup, field path or slice; a raw-SQL parameter mismatch; `migrate()` adding a `NOT NULL` column with no default; a bad `on_delete`; linking or deleting an unsaved object; a bad migration name or `to`; a migration file with no `up`; `downgrade` of a migration with no `down`; `make_migration` while migration files are pending.
 - `TypeError`: unknown keyword arguments to `Model()`; a non-aggregate passed to `annotate` or `aggregate`; assigning the wrong type to a foreign key; a `ForeignKey` used as the primary key.
 - `RuntimeError`: the model is not bound to a database.
 - `KeyError`: an unknown URL scheme, or a `raw()` column that is not in the model.
@@ -597,7 +596,7 @@ from hayabusa import migrations
 There are two ways to manage the schema:
 
 1. `orm.migrate(models)` creates missing tables and columns, and that is all it does. See [Schema helpers](#schema-helpers-no-migration-files).
-2. **Migration files** cover renames, drops, type changes and data changes. `hayabusa.migrations` runs them and needs no ORM; `hayabusa.orm` adds the schema operations and writes files from the models. Each database has its own folder (`Database(url, migrations="migrations")`) and records what it applied in its table `hayabusa_migrations`, with columns `name` (primary key, at most 200 characters), `applied` (ISO 8601 text in UTC) and `ran` (0 or 1; 0 means `mark_ran` recorded it without running it). Each migration runs once per database. Development, QA and production each have their own database, so each has its own history.
+2. **Migration files** cover renames, drops, type changes and data changes. `hayabusa.migrations` runs them and needs no ORM; `orm.make_migration` writes files from the models. Each database has its own folder (`Database(url, migrations="migrations")`) and records what it applied in its table `hayabusa_migrations`, with columns `name` (primary key, at most 200 characters) and `applied` (ISO 8601 text in UTC). Each migration runs once per database. Development, QA and production each have their own database, so each has its own history.
 
 #### CLI
 
@@ -605,116 +604,67 @@ The CLI runs as `hayabusa ...`, or as `python -m hayabusa ...`. Run it in the pr
 
 | Command | Behavior |
 |---|---|
-| `hayabusa makemigrations [name]` | For each database with bound models, writes `<folder>/NNNN_<name>.py` from the difference between `db.models` and the schema the existing files build. The name defaults to `initial`, or `auto` when files already exist. It needs no database connection. It prints `no changes: the models of <db> match <folder>/` when there is nothing to do. With no bound models it exits with status 1. |
-| `hayabusa makemigrations --empty [name]` | Writes a file with empty `up` and `down` lists, importing `from hayabusa import migrations`. The name defaults to `data`. Needs no models. |
+| `hayabusa makemigrations [name]` | For each database with bound models, compares `db.models` with the live database and writes `<folder>/NNNN_<name>.py`: the SQL that closes the difference (`orm.make_migration`). The name defaults to `initial`, or `auto` when the database has applied migrations. It connects to the database, which must have every file applied: with files pending it exits with status 1 (`apply the pending migrations first`). It prints `no changes: the models of <db> match its database` when there is nothing to do. With no bound models it exits with status 1. |
+| `hayabusa makemigrations --empty [name]` | Writes a file whose `up(db)` and `down(db)` raise `NotImplementedError` until filled in (`migrations.new`). The name defaults to `data`. Needs no models. |
 | `hayabusa migrate` / `hayabusa migrate up [rev]` | Applies every pending file in file-name order, stopping after `rev` when given. `rev` is a full name or a unique prefix such as `0003`. It prints `applied <name>`, or `nothing to do`. |
 | `hayabusa migrate down [rev]` | Without `rev`, reverts the last applied file. With `rev`, reverts every file after `rev`, and `rev` stays applied. `base` reverts all files. It prints `reverted <name>`. |
-| `... --sql` | Added to `migrate`, `migrate up` or `migrate down`: prints `-- <name>` and the SQL for each migration, and runs nothing. Preconditions are not checked. |
+| `... --dry-run` | Added to `migrate`, `migrate up` or `migrate down`: prints `would apply <name>` or `would revert <name>` for each migration, and runs nothing. It does not print SQL: read the files. |
 | `hayabusa migrate status` | Prints, per database, its folder and the `applied`, `pending` and `unknown` names (see `status()` below). Changes nothing. |
-| `hayabusa migrate check` | Exits with status 1 and prints the reason if any of these is true: a file is not applied, the database has applied migrations that are not in the folder (unknown), or, for a database with bound models, the models have changes that no file holds or every file is applied but `orm.diff()` still finds missing tables, missing columns or extra columns. Otherwise it prints `up to date` and exits with status 0. |
+| `hayabusa migrate check` | Exits with status 1 and prints the reason if any of these is true: a file is not applied, the database has applied migrations that are not in the folder (unknown), or, for a database with bound models and no pending file, the models and the database differ (it prints the file `makemigrations` would write). Otherwise it prints `up to date` and exits with status 0. |
 
-Errors (`ValueError`, `DatabaseError`, `migrations.PreconditionFailed`) exit with status 1 and the message `hayabusa <command>: <message>`.
+Errors (`ValueError`, `DatabaseError`) exit with status 1 and the message `hayabusa <command>: <message>`.
 
 #### Migration file format
 
 ```python
-# migrations/0002_add_slug.py   (as written by makemigrations)
+# migrations/0002_add_slug.py   (as written by makemigrations add_slug, on SQLite)
 """add_slug"""
-from hayabusa import orm
 
-t_books = orm.table('books', {
-    'id': orm.AutoField(),
-    'title': orm.Text(max_length=200, index=True),
-    'slug': orm.Text(max_length=200, null=True),
-    'author_id': orm.ForeignKey(orm.table('authors', {'id': orm.AutoField()})),
-})
 
-up = [
-    orm.CreateTables(t_books),
-]
+def up(db):
+    db.execute('ALTER TABLE "books" ADD COLUMN "slug" VARCHAR(200)')
+    db.execute('CREATE INDEX "ix_books_slug" ON "books" ("slug")')
 
-down = [
-    orm.DropColumn('books', 'slug'),
-]
+
+def down(db):
+    db.execute('DROP INDEX IF EXISTS "ix_books_slug"')
+    db.execute('ALTER TABLE "books" DROP COLUMN "slug"')
 ```
 
 ```python
 # migrations/0003_seed.py   (as written by makemigrations --empty seed, then filled in)
 """seed"""
-from hayabusa import migrations
+from hayabusa import migrations   # only needed for table_columns
 
-up = [
-    migrations.RunSQL("INSERT INTO tags (name) VALUES (:n)", n="new"),
-]
 
-down = [
-    migrations.RunSQL("DELETE FROM tags WHERE name = :n", n="new"),
-]
+def up(db):
+    if not migrations.table_columns(db, "tags"):       # a check is a plain `if`; `assert` or `raise` halts
+        db.execute("CREATE TABLE tags (id INTEGER PRIMARY KEY, name VARCHAR(30) NOT NULL)")
+    for name in ("new", "used"):
+        db.execute("INSERT INTO tags (name) VALUES (:n)", n=name)
+
+
+def down(db):
+    db.execute("DELETE FROM tags WHERE name IN (:names)", names=["new", "used"])
 ```
 
-A migration file is a module. Its stem, the file name without `.py`, is the migration name. It is run with `runpy` and may set four names:
+A migration file is a module. Its stem, the file name without `.py`, is the migration name. It is run with `runpy` and defines two functions:
 
-| Name | Default | Meaning |
+| Name | Required | Meaning |
 |---|---|---|
-| `up` | `()` | A list of operations. |
-| `down` | `None` | A list of operations that undo `up`. `None` means the migration cannot be reverted. |
-| `pre` | `()` | A list of preconditions. |
-| `on_fail` | `"halt"` | `"halt"`, `"skip"` or `"mark_ran"`. |
+| `up(db)` | yes (`ValueError` when missing) | Makes the change. It gets the `Database`: call `db.execute(sql, **params)`, `db.query(...)`, `db.query_value(...)`. Loops and `if` are plain Python. |
+| `down(db)` | no | Undoes `up`. Without it the migration cannot be reverted. |
 
+- There are no operation or precondition classes: a check is a plain `if`. Per-engine SQL: branch on `db.dialect.name` (`"postgresql"`, `"sqlite"`, `"mysql"`, `"mssql"`, `"oracle"`).
 - Files are sorted by name. Files starting with `_` or `.` are ignored. New files are numbered one past the highest 4-digit prefix in the folder.
-- `orm.table(name, columns, unique=())` freezes a table definition so that the file keeps its meaning after the model changes. `columns` maps column names to fields. A `ForeignKey` key must end in `_id`, or `ValueError` is raised. `unique` lists the column groups of `__unique_together__`. The result can stand in for a model in every operation.
-- **What `makemigrations` detects:** new and dropped tables, new and dropped columns, `index` added or removed, and changes to type, `max_length`, `max_digits`/`places`, `tz`, `null` or `unique` (emitted as `AlterColumn`). A `unique` change is applied only on SQLite.
-- **What it does not detect:**
-  - Renames. They appear as a drop plus an add, which loses data. Replace the pair with `RenameColumn` or `RenameTable`.
-  - `__unique_together__` changes.
-  - `default` changes.
-  - Anything that `RunSQL` or `RunPython` did.
-- A new `NOT NULL` column without a constant default makes `makemigrations` raise `ValueError`.
+- Generated files hold plain SQL for the engine of the database they were compared with, and do not import the ORM. Development and production must run the same database engine. The scaffold's `0001_initial.py` is SQLite SQL: for another engine, delete it and run `hayabusa makemigrations`.
+- **What `makemigrations` finds:** new tables (link tables included), new columns and their indexes, and columns the models no longer have (written as `DROP COLUMN`). The database does not hold a dropped column's definition, so the generated `down` then starts with `raise NotImplementedError("add <table>.<column> back by hand: its definition is not known")`. Replace that line with the right `ALTER TABLE ... ADD`.
+- **What it does not find** (write these by hand in a `makemigrations --empty` file):
+  - A rename. It appears as a drop plus an add, which loses data. Edit the file into `ALTER TABLE ... RENAME COLUMN old TO new` (and the reverse in `down`). An index keeps its old name `ix_<table>_<old column>`: drop and recreate it in the same file.
+  - A change of type, nullability, `unique` or index on an existing column.
+  - A table whose model was deleted.
+- A new `NOT NULL` column on an existing table without a constant default (or `null=True`) makes `makemigrations` raise `ValueError`.
 - Edit generated files freely until they have run somewhere. After that, add new files instead.
-
-#### Operations
-
-`hayabusa.migrations` has the operations that need no models:
-
-| Operation | Effect |
-|---|---|
-| `migrations.RunSQL(sql, **params)` | Runs the SQL through `db.execute(sql, **params)`, so `:name` parameters work. `sql` is a string, a list of strings, or a dict keyed by dialect name with `"*"` as the fallback. When neither key matches, it raises `ValueError`. |
-| `migrations.RunPython(fn)` | Calls `fn(db)`. Query with `Model.objects.using(db)`. `--sql` shows it as `-- python: fn`. |
-
-`hayabusa.orm` has the schema operations. Each takes a model class or an `orm.table(...)`; where noted, also a table name as a string.
-
-| Operation | Effect |
-|---|---|
-| `orm.CreateTables(*models)` | Does what `migrate()` does for these models: creates missing tables and adds missing columns and indexes. |
-| `orm.RenameColumn(model_or_table, old, new)` | Renames a column and keeps its data. On SQL Server it uses `sp_rename`. |
-| `orm.DropColumn(model_or_table, column)` | Drops the column, and its `ix_` index first on SQLite and SQL Server. **This destroys the column's data.** |
-| `orm.AlterColumn(model, field_name)` | Sets the column's type and nullability to match the field. On SQLite it runs `RebuildTable(model)`. |
-| `orm.RenameTable(old, new)` | Renames a table. Both arguments take a model, a `table()` or a name. |
-| `orm.DropTable(model_or_table)` | **Destroys the table and its data.** |
-| `orm.AddIndex(model, *field_names, unique=False, name=None)` | `CREATE [UNIQUE] INDEX`. The default name is `ix_` or `ux_`, then `<table>_<cols>`, cut to 30 characters. |
-| `orm.DropIndex(model_or_table, *column_names, unique=False, name=None)` | Drops an index named the same way as `AddIndex` names them. |
-| `orm.RebuildTable(model, renames=None)` | Creates `_new_<table>` from the model, copies the shared columns (`renames={new_col: old_col}`), fills new columns with their constant defaults, drops the old table, renames the new one and adds the indexes again. A new `NOT NULL` column without a constant default raises `ValueError`. |
-
-Every operation implements `op.sql(db) -> list[str]` and `op.run(db)`. To write a custom operation, subclass `migrations.Operation` and implement `sql`. To make `makemigrations` account for the change, also implement `state`.
-
-#### Preconditions
-
-A precondition is any callable `fn(db) -> bool`. These are built in, in `hayabusa.migrations`:
-
-| Precondition | True when |
-|---|---|
-| `TableExists(model_or_table)` | The table exists. |
-| `ColumnExists(model_or_table, column)` | The column exists. Case is ignored. |
-| `SQLCheck(sql, expect)` | The first value of the first row equals `expect`. `sql` is raw SQL with no parameters. |
-| `Not(pre)` | `pre` is false. |
-
-When a precondition is false, `on_fail` decides what happens:
-
-| `on_fail` | Effect |
-|---|---|
-| `"halt"` | Raises `PreconditionFailed`. This migration and the later ones do not run. |
-| `"skip"` | Logs a warning and leaves the migration pending. It is checked again on the next run. |
-| `"mark_ran"` | Records the migration as applied with `ran=0`, without running it. A later `downgrade` only deletes the record. |
 
 #### Python API
 
@@ -722,14 +672,14 @@ The database comes first. `migrations` defaults to `db.migrations`; pass a folde
 
 | Function | Behavior |
 |---|---|
-| `migrations.Migration(name, *operations, down=None, pre=(), on_fail="halt")` | A migration defined in code. `name` must be 1 to 200 characters. A bad `on_fail` raises `ValueError`. |
-| `migrations.upgrade(db, migrations=None, dry_run=False, to=None)` | Applies the pending migrations in order and returns the list of names applied, including `mark_ran` ones. With `dry_run` it returns `{name: [sql, ...]}` and runs nothing. `to` stops after that migration (a name or a unique prefix). Duplicate names raise `ValueError`. Migrations the database applied that are not in `migrations` (unknown) are logged as a warning on the `hayabusa` logger and left alone. |
-| `migrations.downgrade(db, migrations=None, dry_run=False, to=None)` | Reverts migrations newest first by running their `down` operations, and returns the names reverted (with `dry_run`, `{name: [sql]}`). With `to=None` it reverts only the last applied migration. `to=name` reverts the migrations after `name`. `to="base"` reverts all. If any target has `down=None`, it raises `ValueError` before running anything. |
+| `migrations.Migration(name, up, down=None)` | A migration defined in code. `up` and `down` are functions that take the database (`TypeError` otherwise). `name` must be 1 to 200 characters (`ValueError`). |
+| `migrations.upgrade(db, migrations=None, dry_run=False, to=None)` | Applies the pending migrations in order and returns the list of names applied. With `dry_run` it returns the names it would apply and runs nothing. `to` stops after that migration (a name or a unique prefix). Duplicate names raise `ValueError`. Migrations the database applied that are not in `migrations` (unknown) are logged as a warning on the `hayabusa` logger and left alone. |
+| `migrations.downgrade(db, migrations=None, dry_run=False, to=None)` | Reverts migrations newest first by calling their `down(db)`, and returns the names reverted (with `dry_run`, the names it would revert). With `to=None` it reverts only the last applied migration. `to=name` reverts the migrations after `name`. `to="base"` reverts all. If any target has no `down`, it raises `ValueError` before running anything. |
 | `migrations.status(db, migrations=None)` | Returns `{"applied": [...], "pending": [...], "unknown": [...]}`: names in both, names not yet applied, and names the database applied that `migrations` does not hold (for example from another git branch). Changes nothing. Build custom branch or environment checks on it. |
-| `migrations.new(path, name)` | Writes the next numbered file in `path` with empty `up` and `down` lists, and returns its path. |
+| `migrations.new(path, name, dry_run=False)` | Writes the next numbered file in `path`, with `up(db)` and `down(db)` that raise `NotImplementedError` until filled in, and returns its path (with `dry_run`, its text). |
 | `migrations.table_columns(db, table)` | The column names of `table`, or `[]` when it does not exist. |
 | `migrations.LOCK_WAIT` | `600.0`. The seconds `upgrade` and `downgrade` wait for another process's migration lock. |
-| `orm.make_migration(models, name=None, path=None, dry_run=False, empty=False)` | Writes the next file from the models and returns its path. `path` defaults to the `migrations` folder of the database the first model is bound to. Returns `None` when nothing changed. With `dry_run` it returns the file text and writes nothing. `empty=True` writes empty lists, as `migrations.new` does. |
+| `orm.make_migration(models, name=None, db=None, dry_run=False)` | Compares the models with the live database (`db`, by default the one the first model is bound to) and writes the next file into `db.migrations`, as SQL for that engine. Returns the file's path, or `None` when models and database agree. With `dry_run` it returns the file text and writes nothing. Raises `ValueError` when a migration file is pending. |
 
 How migrations run:
 
@@ -741,25 +691,35 @@ How migrations run:
 import os
 from hayabusa import migrations
 db2 = Database("sqlite:///mig.db", migrations="mig")
-path = orm.make_migration([Author, Tag, Book], path=db2.migrations)  # writes mig/0001_initial.py
-assert os.path.basename(path) == "0001_initial.py"                  # (path defaults to db.migrations: "migrations")
-assert orm.make_migration([Author, Tag, Book], path="mig") is None
-assert migrations.upgrade(db2, dry_run=True)["0001_initial"][0].startswith('CREATE TABLE "authors"')
+path = orm.make_migration([Author, Tag, Book], db=db2)             # compares with mig.db, writes mig/0001_initial.py
+assert os.path.basename(path) == "0001_initial.py"
+assert migrations.upgrade(db2, dry_run=True) == ["0001_initial"]   # names only; nothing ran
+try:
+    orm.make_migration([Author, Tag, Book], db=db2)
+except ValueError as e:
+    print(e)                                       # apply the pending migrations first (0001_initial): ...
 assert migrations.upgrade(db2) == ["0001_initial"]
 assert migrations.upgrade(db2) == []
+assert orm.make_migration([Author, Tag, Book], db=db2) is None     # models and database agree
 assert migrations.status(db2) == {"applied": ["0001_initial"], "pending": [], "unknown": []}
 
+
+def scratch(db):
+    db.execute("CREATE TABLE scratch (code TEXT PRIMARY KEY, n INTEGER)")
+
+def seed(db):
+    if not db.query_value("SELECT COUNT(*) FROM scratch"):         # a check is a plain if
+        db.execute("INSERT INTO scratch (code, n) VALUES (:c, :n)", c="a", n=1)
+
+def rename(db):
+    if "n" in migrations.table_columns(db, "scratch"):
+        db.execute("ALTER TABLE scratch RENAME COLUMN n TO qty")
+
 code = [
-    migrations.Migration("0001_scratch", migrations.RunSQL("CREATE TABLE scratch (code TEXT PRIMARY KEY, n INTEGER)"),
-                         down=[orm.DropTable("scratch")]),
-    migrations.Migration("0002_seed", migrations.RunSQL("INSERT INTO scratch (code, n) VALUES (:c, :n)", c="a", n=1),
-                         down=[migrations.RunSQL("DELETE FROM scratch WHERE code = :c", c="a")],
-                         pre=[migrations.TableExists("scratch"),
-                              migrations.Not(migrations.SQLCheck("SELECT COUNT(*) FROM scratch", 1))]),
-    migrations.Migration("0003_rename", orm.RenameColumn("scratch", "n", "qty"),
-                         down=[orm.RenameColumn("scratch", "qty", "n")],
-                         pre=[migrations.ColumnExists("scratch", "n")], on_fail="mark_ran"),
-    migrations.Migration("0004_py", migrations.RunPython(lambda db: db.execute("UPDATE scratch SET qty = qty + 1"))),
+    migrations.Migration("0001_scratch", scratch, down=lambda db: db.execute("DROP TABLE scratch")),
+    migrations.Migration("0002_seed", seed, down=lambda db: db.execute("DELETE FROM scratch WHERE code = :c", c="a")),
+    migrations.Migration("0003_rename", rename, down=lambda db: db.execute("ALTER TABLE scratch RENAME COLUMN qty TO n")),
+    migrations.Migration("0004_py", lambda db: db.execute("UPDATE scratch SET qty = qty + 1")),
 ]
 assert migrations.upgrade(db2, code, to="0003") == ["0001_scratch", "0002_seed", "0003_rename"]
 assert migrations.upgrade(db2, code) == ["0004_py"]                # logs 0001_initial as unknown: not in `code`
@@ -767,7 +727,7 @@ assert db2.query_value("SELECT qty FROM scratch") == 2
 try:
     migrations.downgrade(db2, code)                # 0004 has no down
 except ValueError as e:
-    print(e)                                       # migration 0004_py has no down operations: it cannot be reverted
+    print(e)                                       # migration 0004_py has no down(db): it cannot be reverted
 assert migrations.downgrade(db2, code[:3], to="0001") == ["0003_rename", "0002_seed"]
 ```
 
@@ -803,4 +763,4 @@ assert migrations.downgrade(db2, code[:3], to="0001") == ["0003_rename", "0002_s
 - **`to_dict()` and `c.json(obj)` send every column**, including secrets such as password hashes. Build the dict yourself for public output.
 - **`order_by()` replaces the ordering, and without it row order is undefined.** Pagination with slices needs an explicit `order_by`.
 - **Migrations on MySQL and Oracle are not atomic.** Back up the database before running migrations that drop or alter anything. Run them from one place (a release step) on SQLite and Oracle, which have no migration lock.
-- **`orm.migrate()` never changes existing columns.** A changed type, `null` or `unique` needs an `AlterColumn` migration. A new `NOT NULL` column needs a constant `default`.
+- **`orm.migrate()` never changes existing columns.** Neither does `make_migration`: a changed type, `null`, `unique` or index needs a migration you write by hand (`ALTER TABLE` in `up(db)`). A new `NOT NULL` column needs a constant `default`.

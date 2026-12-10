@@ -869,12 +869,12 @@ Installed as the `hayabusa` console script; also `python -m hayabusa`. Invalid u
 | `hayabusa new NAME` | Create project folder `NAME` (fails if it exists): `app.py`, `database.py`, `models.py`, `migrations/0001_initial.py`, `templates/base.html`, `templates/index.html`, `static/style.css`, `Dockerfile`, `requirements.txt`, `.gitignore`, plus the agent skill (as `hayabusa skill NAME`). |
 | `hayabusa skill [FOLDER]` | Copy the packaged agent skill files (`hayabusa/skill/*.md`) to `FOLDER/.claude/skills/hayabusa/` (default `.`), overwriting. |
 | `hayabusa dev [SCRIPT]` | Run `python SCRIPT` (default `app.py`) with `HAYABUSA_DEBUG=1` and `WEB_CONCURRENCY=1` (unless already set). Polls every 0.5 s for changed `.py` files under the script's directory (skipping dot-dirs, `__pycache__`, `node_modules`, `venv`) and restarts the server (SIGTERM, then kill after 15 s). Templates are not watched (debug mode reloads them). `SCRIPT` must call `app.listen()` under `if __name__ == "__main__":`. |
-| `hayabusa makemigrations [NAME]` | For each database with bound models, write the next migration file in its folder from changes in the models. |
-| `hayabusa makemigrations --empty NAME` | Write an empty migration for hand-written changes (`migrations.RunSQL`, `RunPython`). |
-| `hayabusa migrate [up [REV]] [--sql]` | Apply unapplied migrations (up to `REV`). `--sql` prints SQL and runs nothing. |
-| `hayabusa migrate down [REV] [--sql]` | Revert the last migration, or back to `REV` (`REV` stays applied; `base` reverts all). |
+| `hayabusa makemigrations [NAME]` | For each database with bound models, compare the models with the live database and write the next migration file in its folder, as SQL for that database's engine. Exits with an error while migration files are pending. |
+| `hayabusa makemigrations --empty NAME` | Write a migration file with `up(db)` and `down(db)` to fill in, for hand-written changes. |
+| `hayabusa migrate [up [REV]] [--dry-run]` | Apply unapplied migrations (up to `REV`). `--dry-run` prints `would apply NAME` and runs nothing. |
+| `hayabusa migrate down [REV] [--dry-run]` | Revert the last migration, or back to `REV` (`REV` stays applied; `base` reverts all). `--dry-run` prints `would revert NAME`. |
 | `hayabusa migrate status` | List applied, pending and unknown (applied to the database, but not in the folder) migrations. |
-| `hayabusa migrate check` | Exit 1 if anything is pending or unknown, or the models and the files disagree; prints `up to date` otherwise. |
+| `hayabusa migrate check` | Exit 1 if anything is pending or unknown, or (when nothing is pending) the models and the database differ; prints `up to date` otherwise. |
 
 The migration commands run in the project folder. They use every `Database` defined in `database.py` (`--module MOD` reads `MOD.py` instead) and import `models.py` when it exists. `--db NAME` picks one database; with several it is required for `migrate down`, a `REV` and `makemigrations --empty`. See `api-orm.md`. Production needs no CLI: run `python app.py`, whose scaffold calls `migrations.upgrade(db)` at start.
 

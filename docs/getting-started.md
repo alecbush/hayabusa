@@ -94,7 +94,7 @@ class Note(orm.Model):
 db.bind([Note])
 ```
 
-`migrations/0001_initial.py` creates their table. When you change the models, `hayabusa makemigrations` writes the next file and `hayabusa migrate` applies it; see [Migrations](migrations.md). `database.py` names the folder next to itself, so the app finds it from any working directory.
+`migrations/0001_initial.py` creates their table. It is written as SQL for SQLite: for another database engine, delete it and run `hayabusa makemigrations`. When you change the models, `hayabusa makemigrations` writes the next file and `hayabusa migrate` applies it; see [Migrations](migrations.md). `database.py` names the folder next to itself, so the app finds it from any working directory.
 
 The generated `app.py` is a complete small site: a page that lists notes from the database and a form that adds one.
 

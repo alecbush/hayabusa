@@ -60,6 +60,8 @@ from hayabusa import migrations   # noqa: E402
 migrations.upgrade(db)
 ```
 
+Migration files hold SQL for one database engine, so the test database must run the same engine as production.
+
 ## The framework's own tests
 
 ```bash

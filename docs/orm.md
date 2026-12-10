@@ -214,7 +214,7 @@ To use more than one database, bind each group of models to its own `Database`; 
 
 ## Migrations
 
-`orm.migrate()` covers adding tables and columns, and is enough while a project is young. For renames, drops, type changes and data changes there are migration files, which `hayabusa makemigrations` writes from the models: see [Migrations](migrations.md).
+`orm.migrate()` covers adding tables and columns, and is enough while a project is young. For renames, drops, type changes and data changes there are migration files: plain SQL in `up(db)` and `down(db)` functions. `hayabusa makemigrations` compares the models with the database and writes the new tables, new columns and dropped columns; you write the rest. See [Migrations](migrations.md).
 
 ## Raw SQL
 
@@ -247,4 +247,4 @@ db.execute("DELETE FROM books WHERE id IN (:ids)", ids=[3, 4, 5])
 - Dict keys are the column names the database reports: give computed and clashing columns an alias (`COUNT(*) AS n`). Two columns with the same name raise `ValueError`. Oracle reports unquoted names in capitals.
 - Values come as the driver returns them, without the ORM's field conversion: SQLite returns dates as text, for instance.
 
-Inside a migration, `migrations.RunPython(fn)` passes the database to `fn`, and `migrations.RunSQL(sql, **params)` runs `db.execute()` for you.
+A migration file's `up(db)` and `down(db)` get the database and call these same methods.
