@@ -1,21 +1,46 @@
 # Design: the data layer
 
-Status: proposed. Nothing on this page is built yet. The code on the branch today is the previous design:
-`hayabusa.db` (raw SQL), `hayabusa.migrations` (SQL in `up(db)`/`down(db)`), `hayabusa.orm` (models and QuerySet).
+Status: decided, being built. Build order at the end says what exists so far.
 
-## Layers
+## One package
 
-```
-hayabusa.db          Database: connection, pool, transactions
-                     Model and columns: the schema, one type mapping for every engine
-                     query builder: select, insert, update, delete
-                     db.sql(...): raw SQL, whole statements or fragments
-hayabusa.migrations  up(db)/down(db) files, the runner, the history table
-hayabusa.orm         (option B only) lookups, relations, save(), on top of the builder
+Everything about the database lives in `hayabusa.db`: the connection, models, both query styles and raw SQL. There is
+no separate ORM module.
+
+```python
+from hayabusa.db import Database, Model, Text, Int, ForeignKey, func, sql
 ```
 
-Every app has a `Database`. Models, migrations and queries all go through it. Every query the builder writes runs
-on SQLite, PostgreSQL, MySQL, SQL Server and Oracle. Raw SQL is the escape hatch, not the default.
+Inside, it is split into files:
+
+```
+hayabusa/db/
+    __init__.py       the public names
+    engine.py         Database: connection, pool, transactions, db.sql
+    dialects.py       per-engine SQL: types, quoting, DDL, LIMIT, value conversion, upsert
+    columns.py        Text, Int, ForeignKey, ManyToMany, ...
+    model.py          Model, db.Model, relations, save(), objects (lookups)
+    query.py          expressions; select, insert, update, delete
+    schema.py         DDL: create_table, add_column, ... and the model/database diff
+hayabusa/migrations.py   files, runner, history table
+```
+
+Every query, built or looked up, compiles through one compiler and runs on SQLite, PostgreSQL, MySQL, SQL Server
+and Oracle. Raw SQL is the escape hatch, not the default.
+
+## Decisions
+
+| Decision | Choice |
+|---|---|
+| Where models and queries live | one package, `hayabusa.db` |
+| Query styles | both: lookups (`Book.objects.filter(...)`) and the builder (`db.select(...)`); lookups compile through the builder |
+| Binding models | `class Book(db.Model)`; a plain `Model` plus `db.bind([...])` for shared models |
+| Foreign keys | Django style: field `author`, column `author_id` |
+| Typing | columns are generic descriptors: `Book.title` is a column on the class, a `str` on an instance |
+| Raw SQL | one entry, `db.sql(...)`, ending in the builder's verbs |
+| Migrations | `up(db)`/`down(db)` files; portable schema helpers; one folder per database |
+| Sync or async | sync only; async would be a separate API |
+| Read replicas | not now; `using(db)` on every query covers a second database |
 
 ## Database
 
@@ -36,40 +61,81 @@ with db.transaction():          # nested blocks become savepoints
 
 ## Models
 
-A model is a table. Columns live in `hayabusa.db`.
+`db.Model` is a base class bound to that database: a model that subclasses it needs no `bind` call.
 
 ```python
 # models.py
-from hayabusa.db import Model, AutoField, Text, Int, Bool, DateTime, ForeignKey
+from hayabusa.db import Text, Int, Bool, DateTime, ForeignKey, ManyToMany
 
 from database import db
 
 
-class Author(Model):
+class Author(db.Model):
     name = Text(max_length=100)
-    mentor_id = ForeignKey("Author", null=True, on_delete="SET NULL")
+    mentor = ForeignKey("Author", null=True, related_name="mentees", on_delete="SET NULL")
 
 
-class Book(Model):
+class Book(db.Model):
     __table__ = "books"                         # default: the class name in snake case, plural
+    __unique_together__ = [("author", "title")]
     title = Text(max_length=200)
     pages = Int(null=True)
     published = Bool(default=False)
-    author_id = ForeignKey(Author, on_delete="CASCADE")
-    created = DateTime(default=db.now)
-    __unique__ = [("author_id", "title")]
-
-
-db.bind([Author, Book])
+    author = ForeignKey(Author, related_name="books", on_delete="CASCADE")   # column author_id
+    tags = ManyToMany("Tag", related_name="books")
+    created = DateTime(auto_now_add=True)
 ```
 
-Column options: `null`, `unique`, `index`, `primary_key`, `default` (a constant or a function), `max_length`.
-Every model gets `id = AutoField()` unless it declares a primary key.
+Several databases: each model names its own, `class Event(events_db.Model)`.
 
-A model is a plain value class: `Book(title="Go", author_id=1)` builds an instance, and `book.title` reads a column.
-Rows come back from the database as instances.
+A model shared by several databases subclasses the plain `Model` and is bound by hand:
 
-## Select
+```python
+from hayabusa.db import Model
+
+class Setting(Model):
+    key = Text(max_length=50, primary_key=True)
+
+db.bind([Setting])
+```
+
+Column options: `null`, `unique`, `index`, `primary_key`, `default` (a constant or a function), `column` (the column
+name), plus each type's own (`max_length`, `max_digits`/`places`, `tz`, `auto_now`, `auto_now_add`). Every model gets
+`id = AutoField()` unless it declares a primary key.
+
+### Types
+
+Columns are generic descriptors. On the class they are columns, for queries; on an instance they are values:
+
+```python
+Book.title          # Text[str]: a column, Book.title == "Go" is an expression
+book.title          # str
+book.pages          # int | None        (null=True)
+book.author         # Author            (loaded on first access)
+book.author_id      # int
+```
+
+Editors and type checkers see the same.
+
+## Lookups
+
+```python
+Book.objects.filter(title__startswith="Go", pages__gt=100).order_by("-created")[:10]
+Book.objects.filter(author__name__in=["Ann", "Bo"])                     # the join is written for you
+Book.objects.filter(Q(pages__isnull=True) | Q(pages__lt=50)).count()
+Author.objects.annotate(n=Count("books")).filter(n__gt=2)
+Book.objects.select_related("author").prefetch_related("tags")
+
+book = Book.objects.create(title="Go", author=ann)
+book.author.name                       # one query on first access
+ann.books.all()
+book.title = "Go 2"; book.save()
+book.tags.add(go)
+book.delete()
+Book.objects.filter(author=ann).update(pages=F("pages") + 1)
+```
+
+## Builder
 
 ```python
 from hayabusa.db import func
@@ -79,9 +145,6 @@ books = (db.select(Book)
            .order_by(Book.created.desc())
            .limit(10)
            .all())                                                   # -> [Book]
-
-book = db.select(Book).where(Book.id == 3).one()                     # -> Book or None
-n = db.select(func.count()).from_(Book).where(Book.pages.is_(None)).value()
 
 rows = (db.select(Book.title, Author.name.label("author"))
           .join(Author, Book.author_id == Author.id)
@@ -95,22 +158,18 @@ rows = (db.select(Book.title, Author.name.label("author"))
    .all())
 ```
 
-Conditions use `&`, `|` and `~`, not `and`, `or` and `not`, which Python cannot overload:
+Conditions use `&`, `|` and `~`; Python cannot overload `and`, `or` and `not`. An expression refuses `bool()`, so
+`if Book.id == 3:` raises a TypeError instead of being silently true.
 
 ```python
 db.select(Book).where((Book.pages < 50) | Book.pages.is_(None)).all()
-db.select(Book).where(~Book.published & (Book.author_id == 1)).all()
 ```
-
-An expression refuses `bool()`, so `if Book.id == 3:` raises a TypeError instead of being silently true.
 
 Self-joins, subqueries, CTEs and window functions:
 
 ```python
 mentor = Author.alias("mentor")
-(db.select(Author.name, mentor.name.label("mentor"))
-   .left_join(mentor, Author.mentor_id == mentor.id)
-   .all())
+db.select(Author.name, mentor.name.label("mentor")).left_join(mentor, Author.mentor_id == mentor.id).all()
 
 busy = db.select(Book.author_id).where(Book.pages > 500)
 db.select(Author).where(Author.id.in_(busy)).all()
@@ -122,63 +181,31 @@ ranked = (db.select(Book.title, Book.author_id,
 db.select(ranked).where(ranked.c.rank <= 3).all()
 ```
 
-Loading related rows without N+1, in two queries:
+The two styles mix: `Book.objects.filter(author__name="Ann").where(Book.pages > Book.title.length())`.
 
-```python
-books = db.select(Book).where(Book.published).all()
-db.load(books, Book.author_id)              # sets book.author on each, one query for every author
-```
-
-## Insert
+### Insert, update, delete
 
 ```python
 book_id = db.insert(Book).values(title="Go", author_id=1).returning(Book.id).value()
-
-db.insert(Book).values([
-    {"title": "Go", "author_id": 1},
-    {"title": "Rust", "author_id": 2},
-]).run()                                                   # -> 2, one statement
-
-book = db.insert(Book(title="Go", author_id=1)).one()      # -> the instance, with id and defaults
-
+db.insert(Book).values([{"title": "Go", "author_id": 1}, {"title": "Rust", "author_id": 2}]).run()
 db.insert(Archive).from_(db.select(Book.id, Book.title).where(Book.created < cutoff)).run()
-
 db.insert(Book).values(id=3, title="Go 2").on_conflict(Book.id).update(title="Go 2").run()
 db.insert(Tag).values(name="go").on_conflict(Tag.name).ignore().run()
+
+db.update(Book).set(pages=Book.pages + 1).where(Book.author_id == 1).run()
+db.delete(Book).where(Book.created < cutoff).run()
+
+db.delete(Book).run()                    # no where: raises (update too)
+db.delete(Book).where(True).run()        # every row, on purpose
 ```
 
 `.returning()`: native on PostgreSQL, SQLite and SQL Server. On MySQL a single-row insert gets the id from the
 driver; a bulk insert with `.returning()` raises. Upsert: `ON CONFLICT` on PostgreSQL and SQLite, `ON DUPLICATE
 KEY` on MySQL, `MERGE` on SQL Server and Oracle.
 
-## Update
-
-```python
-db.update(Book).set(title="Go 2").where(Book.id == 3).run()                  # -> rows changed
-db.update(Book).set(pages=Book.pages + 1).where(Book.author_id == 1).run()   # computed in SQL
-
-book.title = "Go 2"
-db.update(book).run()                                     # every column, by primary key
-db.update(book, Book.title).run()                         # only the columns named
-```
-
-## Delete
-
-```python
-db.delete(Book).where(Book.id == 3).run()                 # -> rows deleted
-db.delete(Book).where(Book.author_id.in_(db.select(Author.id).where(Author.name == "Ann"))).run()
-db.delete(book).run()                                     # by primary key
-
-db.delete(Book).run()                                     # no where: raises
-db.delete(Book).where(True).run()                         # every row, on purpose
-```
-
-`update` without `where` is refused the same way.
-
 ## Raw SQL
 
-One entry, ending in the same verbs as the builder. It replaces `query`, `query_one`, `query_value`, `execute` and
-`execute_raw`.
+One entry, ending in the same verbs. It replaces `query`, `query_one`, `query_value`, `execute` and `execute_raw`.
 
 ```python
 db.sql("SELECT * FROM books WHERE pages > :p", p=100).all()            # -> [dict]
@@ -186,22 +213,14 @@ db.sql("SELECT * FROM books WHERE id = :id", id=3).one()               # -> dict
 db.sql("SELECT COUNT(*) FROM books").value()                           # -> value
 db.sql("UPDATE books SET pages = :p WHERE id = :id", p=1, id=3).run()  # -> rows changed
 db.sql("WITH RECURSIVE ...", x=1).all(Book)                            # -> [Book]
-```
 
-The same `sql()` is a fragment inside a builder query:
-
-```python
-from hayabusa.db import sql
-
-db.select(Book).where(sql("tsv @@ plainto_tsquery(:q)", q=term), Book.pages > 100).all()
+db.select(Book).where(sql("tsv @@ plainto_tsquery(:q)", q=term)).all()   # a fragment in a builder query
 ```
 
 `:name` parameters are always bound, never pasted into the SQL. A list becomes `IN (...)`; a model instance becomes
 its primary key.
 
 ## Verbs
-
-Every statement, built or written, ends in one of:
 
 | Verb | Returns |
 |---|---|
@@ -210,7 +229,7 @@ Every statement, built or written, ends in one of:
 | `.value()` | the first column of the one row, or None |
 | `.run()` | the number of rows changed |
 
-Nothing runs until a verb is called.
+Nothing runs until a verb is called. A lookup QuerySet runs when it is iterated, as now.
 
 ## Migrations
 
@@ -232,90 +251,36 @@ def down(db):
 
 Helpers: `create_table`, `drop_table`, `rename_table`, `add_column`, `drop_column`, `rename_column`,
 `alter_column`, `add_index`, `drop_index`. A column definition is written into the file, so the file keeps its
-meaning when the model changes. Data changes use the builder or `db.sql`:
-
-```python
-def up(db):
-    db.sql("UPDATE books SET slug = LOWER(title)").run()
-    if db.dialect.name == "postgresql":                    # engine-specific: say so with an if
-        db.sql("CREATE INDEX ix_books_tsv ON books USING gin (to_tsvector('english', title))").run()
-```
-
-```
-hayabusa makemigrations [name]        compare the models with the database, write the next file
-hayabusa makemigrations --empty name  an empty file to fill in
-hayabusa migrate [up [rev]] [--dry-run]
-hayabusa migrate down [rev] [--dry-run]
-hayabusa migrate status
-hayabusa migrate check
-```
+meaning when the model changes. Data changes use the builder or `db.sql`; engine-specific SQL goes under
+`if db.dialect.name == "postgresql":`.
 
 `makemigrations` compares the bound models with the live database (every file applied) and writes helper calls. It
 finds new tables, new and dropped columns, and changes of type, nullability and index. A rename shows up as a drop
-and an add: edit it into `rename_column`. Each `Database` has its own folder; unknown migrations (from another branch)
-are reported and left alone.
+and an add: edit it into `rename_column`.
 
-## Open: A or B
+## Open
 
-**A. Builder only.** Everything above, and no `hayabusa.orm`.
-
-**B. Builder plus ORM.** The same models gain relations and the familiar ORM calls. Every ORM query compiles
-through the builder, so there is one compiler.
-
-```python
-from hayabusa import orm
-
-
-class Author(orm.Model):
-    name = orm.Text(max_length=100)
-
-
-class Book(orm.Model):
-    title = orm.Text(max_length=200)
-    author = orm.ForeignKey(Author, related_name="books", on_delete="CASCADE")   # column author_id
-    tags = orm.ManyToMany("Tag", related_name="books")
-
-
-Book.objects.filter(author__publisher__country="JP", pages__gt=100).order_by("-created")[:10]
-Author.objects.annotate(n=orm.Count("books")).filter(n__gt=2)
-Book.objects.select_related("author").prefetch_related("tags")
-
-book = Book.objects.create(title="Go", author=ann)
-book.author.name                       # lazy: one query on first access
-ann.books.all()
-book.title = "Go 2"; book.save()
-book.delete()
-
-Book.objects.filter(author__name="Ann").where(Book.pages > Book.title.length())   # builder expressions mix in
-```
-
-When a query outgrows lookups, it moves to `db.select(...)` on the same models.
-
-| Need | A | B |
-|---|---|---|
-| filter along foreign keys | explicit join | `author__name="Ann"` |
-| related rows | `db.load(...)` | `book.author`, prefetch |
-| write one row | `db.insert(...)`, `db.update(book)` | `book.save()` |
-| hidden queries | none | lazy relations |
-| non-FK joins, CTEs, window functions | builder | builder |
-
-## Other open questions
-
-- `hayabusa.schema` validates requests and responses, not the database. With `Model` and columns in `db`, the name
-  now misleads more. Proposed: rename the module to `hayabusa.validation` and keep the class `Schema`.
-- With B: does `orm.Model` subclass `db.Model`, or is there one `Model` with relations added by `orm`?
+- `class Book(db.Model)` works, but mypy and pyright reject a property as a base class ("Name db.Model is not
+  defined", "Argument to class must be a base class"). Column types on instances still come through. The
+  type-checker-clean alternative is a class keyword, `class Book(Model, db=db)`. Decide before the scaffold and docs
+  move to `hayabusa.db` in step 7.
+- `hayabusa.schema` validates requests and responses, not the database. Proposed: rename the module to
+  `hayabusa.validation` and keep the class `Schema`.
 
 ## Build order
 
-Each step is tested on every engine and pushed before the next.
+Each step keeps every test passing and is pushed before the next.
 
-1. `Model`, columns, `Table` and DDL in `db`; the per-engine type and DDL code moves down from `orm`.
-2. Expressions and `select`: joins, grouping, aggregates, subqueries, CTEs.
+1. **Done.** The `hayabusa.db` package; one dialect class per engine (types, DDL and value conversion moved down from
+   the ORM); columns as typed descriptors (`Book.author_id` is a column too); `Model`, `db.Model`, relations and
+   lookups moved into `db`; table introspection (`table_columns`) moved from `migrations` to `db.schema`.
+   `hayabusa.orm` re-exports everything until step 7, so existing code keeps working.
+2. Expressions and `select`: column operators, joins, grouping, aggregates, subqueries, CTEs, window functions.
 3. `insert`, `update`, `delete`: returning, upsert, bulk.
 4. `db.sql`; the five raw functions go.
-5. Migrations: schema helpers, `makemigrations` writing helper calls.
-6. A: remove `orm`. B: move `orm` onto the builder.
-7. Scaffold, examples, docs and the skill reference.
+5. Lookups compile through the builder; the ORM's own compiler goes.
+6. Migrations: schema helpers on `db`, `makemigrations` writing helper calls, type/nullability/index detection.
+7. `hayabusa.orm` goes; scaffold, examples, docs and the skill reference move to `hayabusa.db`.
 
 ## Before calling it stable
 

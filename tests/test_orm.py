@@ -782,6 +782,58 @@ class PostgresTests(Suite, unittest.TestCase):
     url = "postgresql://postgres@127.0.0.1:5433/postgres"
 
 
+class DbModelTests(unittest.TestCase):
+    """class X(db.Model) is bound to db without bind(); columns are descriptors"""
+
+    def test_db_model(self):
+        from hayabusa.db import Model, Text, Int, ForeignKey, ManyToMany
+        db = Database("sqlite:///" + os.path.join(tempfile.mkdtemp(), "m.db"))
+        other = Database("sqlite:///" + os.path.join(tempfile.mkdtemp(), "o.db"))
+        self.assertIs(db.Model, db.Model)                                # one base per database
+        self.assertIsNot(db.Model, other.Model)
+
+        class DbmWriter(db.Model):
+            name = Text(max_length=20)
+
+        class DbmNovel(db.Model):
+            title = Text(max_length=20)
+            pages = Int(null=True)
+            writer = ForeignKey(DbmWriter, related_name="novels")
+            genres = ManyToMany("DbmGenre", related_name="novels")
+
+        class DbmGenre(db.Model):
+            name = Text(max_length=20)
+
+        class DbmEvent(other.Model):
+            kind = Text(max_length=20)
+
+        self.assertEqual(db.models, [DbmWriter, DbmNovel, DbmGenre])
+        self.assertEqual(other.models, [DbmEvent])
+        self.assertIs(DbmNovel._meta.db, db)
+        self.assertIs(DbmEvent._meta.db, other)
+        self.assertNotIn("Model", Model._registry)                        # the base is not a table
+        orm.migrate(db.models)
+        orm.migrate(other.models)
+        self.assertEqual(sorted(migrations.table_columns(db, "dbm_novels")), ["id", "pages", "title", "writer_id"])
+        self.assertEqual(migrations.table_columns(other, "dbm_novels"), [])
+
+        w = DbmWriter.objects.create(name="Ann")
+        n = DbmNovel.objects.create(title="Go", writer=w)
+        g = DbmGenre.objects.create(name="sf")
+        n.genres.add(g)                                                   # the link table uses db too
+        self.assertEqual([x.name for x in n.genres.all()], ["sf"])
+        self.assertEqual(DbmNovel.objects.get(writer__name="Ann").title, "Go")
+        # on the class a column, on an instance its value
+        self.assertIsInstance(DbmNovel.title, Text)
+        self.assertIsInstance(DbmNovel.writer_id, ForeignKey)             # the column of a foreign key
+        self.assertIs(DbmNovel.writer, DbmNovel.writer_id)
+        self.assertEqual((n.title, n.pages, n.writer_id, n.writer.name), ("Go", None, w.id, "Ann"))
+        bare = DbmNovel.__new__(DbmNovel)                                 # no values loaded
+        self.assertIsNone(bare.title)
+        db.close()
+        other.close()
+
+
 class GeneratedSQL(unittest.TestCase):
     """SQL for databases not available here: checked as text, not executed"""
 

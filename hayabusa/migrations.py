@@ -28,6 +28,7 @@ import time
 
 from . import db as _db
 from .db import DatabaseError, IntegrityError
+from .db.schema import table_columns
 
 __all__ = ["Migration", "upgrade", "downgrade", "status", "new", "table_columns"]
 
@@ -37,14 +38,6 @@ LOCK_WAIT = 600.0  # seconds upgrade()/downgrade() wait for another server's mig
 
 
 # per database (by db.dialect.name)
-_COLUMNS = {  # one row per column name of table :t in the current schema
-    "postgresql": "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() "
-                  "AND table_name = :t",
-    "sqlite": "SELECT name FROM pragma_table_info(:t)",
-    "mysql": "SELECT column_name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = :t",
-    "mssql": "SELECT column_name FROM information_schema.columns WHERE table_schema = SCHEMA_NAME() AND table_name = :t",
-    "oracle": "SELECT column_name FROM user_tab_columns WHERE table_name = :t",
-}
 # one run at a time: the first returns one row, true when this session got the lock, and never waits; the lock
 # belongs to the session, not a transaction. SQLite and Oracle have none (SQLite's writer lock serializes).
 _LOCK = {
@@ -63,11 +56,6 @@ _TRANSACTIONAL_DDL = ("postgresql", "sqlite", "mssql")  # MySQL and Oracle commi
 def _history(db):
     """the history table's name, quoted: Oracle would upper-case it otherwise"""
     return {"mysql": "`%s`", "mssql": "[%s]"}.get(db.dialect.name, '"%s"') % HISTORY
-
-
-def table_columns(db, table):
-    """-> the column names of table, [] when it does not exist"""
-    return [r[0] for r in db._named(_COLUMNS[db.dialect.name], {"t": table}).rows]
 
 
 class Migration:

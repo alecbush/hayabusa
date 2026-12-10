@@ -346,7 +346,7 @@ def main(argv=None):
     elif args and args[0] == "dev" and len(args) <= 2:
         dev(args[1] if len(args) == 2 else "app.py")
     elif args and args[0] in ("makemigrations", "migrate"):
-        from hayabusa import db, migrations
+        from hayabusa import db
         rest, only, module = _options(args[1:])
         try:
             if args[0] == "migrate":

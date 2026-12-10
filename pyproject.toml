@@ -28,7 +28,7 @@ oracle = ["oracledb"]
 hayabusa = "hayabusa.cli:main"
 
 [tool.setuptools]
-packages = ["hayabusa"]
+packages = ["hayabusa", "hayabusa.db"]
 
 [tool.setuptools.package-data]
 hayabusa = ["skill/*.md"]

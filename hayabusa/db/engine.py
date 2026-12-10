@@ -1,6 +1,5 @@
-"""db: a database connection and raw SQL, with no ORM.
+"""engine: Database, the connection to one database: pool, transactions, raw SQL.
 
-    from hayabusa.db import Database
     db = Database("postgresql://user:pass@localhost/app")    # or sqlite:///app.db, mysql://..., mssql://..., oracle://...
     db.query("SELECT title FROM books WHERE price < :max", max=20)   # -> [{"title": "Go"}]
     db.query_one("SELECT * FROM books WHERE id = :id", id=1)        # -> dict or None
@@ -8,11 +7,6 @@
     db.execute("UPDATE books SET price = :p WHERE id = :id", p=10, id=1)  # -> rows changed
     with db.transaction():
         ...
-
-hayabusa.orm builds on this module: its models run on a Database, bound with db.bind([Author, Book]).
-
-Drivers: SQLite uses the stdlib sqlite3. PostgreSQL needs psycopg 3, MySQL/MariaDB needs PyMySQL
-(or mysqlclient), SQL Server needs pyodbc, Oracle needs python-oracledb. Every value is sent as a bound parameter.
 """
 import contextlib
 import os
@@ -20,6 +14,8 @@ import re
 import threading
 import time
 from urllib.parse import parse_qsl, unquote, urlsplit
+
+from .dialects import DIALECTS
 
 __all__ = ["Database", "Result", "DatabaseError", "IntegrityError", "MultipleObjectsReturned"]
 
@@ -37,68 +33,6 @@ class MultipleObjectsReturned(Exception):
 
 
 FAIL_FAST_SECONDS = 2.0  # after a failed connect, fail at once for this long instead of waiting again
-
-
-# =====================================================================================================
-# dialects: everything that differs between databases
-# =====================================================================================================
-class Dialect:
-    """the SQL that differs per database at the connection level: placeholders and savepoints.
-    hayabusa.orm subclasses these with column types, DDL and value conversion."""
-    name = "?"
-
-    def param(self, n):
-        return "?"
-
-    def savepoint(self, name):
-        return "SAVEPOINT %s" % name
-
-    def release(self, name):
-        return "RELEASE SAVEPOINT %s" % name
-
-    def rollback_to(self, name):
-        return "ROLLBACK TO SAVEPOINT %s" % name
-
-
-class PostgresDialect(Dialect):
-    name = "postgresql"
-
-    def param(self, n):
-        return "$%d" % n
-
-
-class SQLiteDialect(Dialect):
-    name = "sqlite"
-
-
-class MySQLDialect(Dialect):
-    name = "mysql"
-
-    def param(self, n):
-        return "%s"
-
-
-class MSSQLDialect(Dialect):
-    name = "mssql"
-
-    def savepoint(self, name):
-        return "SAVE TRANSACTION %s" % name
-
-    def release(self, name):
-        return None  # SQL Server has no RELEASE
-
-    def rollback_to(self, name):
-        return "ROLLBACK TRANSACTION %s" % name
-
-
-class OracleDialect(Dialect):
-    name = "oracle"
-
-    def param(self, n):
-        return ":%d" % n
-
-    def release(self, name):
-        return None
 
 
 # =====================================================================================================
@@ -138,9 +72,7 @@ class Database:
         if hasattr(os, "register_at_fork"):  # a forked worker must not talk on its parent's connection
             os.register_at_fork(after_in_child=self._forget)
         self._u = u
-        self.dialect = {"postgresql": PostgresDialect, "postgres": PostgresDialect, "sqlite": SQLiteDialect,
-                        "mysql": MySQLDialect, "mariadb": MySQLDialect, "mssql": MSSQLDialect,
-                        "sqlserver": MSSQLDialect, "oracle": OracleDialect}[self.scheme]()
+        self.dialect = DIALECTS[self.scheme]()
 
     # -- connections ----------------------------------------------------------
     def _open(self):
@@ -369,11 +301,20 @@ class Database:
         finally:
             self._release()
 
+    @property
+    def Model(self):
+        """the base class of models that use this database: class Book(db.Model) needs no bind() call"""
+        base = self.__dict__.get("_model_base")
+        if base is None:
+            from .model import Model
+            base = self._model_base = type("Model", (Model,), {"_abstract": True, "_database": self,
+                                                               "__module__": __name__})
+        return base
+
     def bind(self, models):
         """make these models (and their many-to-many link tables) use this database: db.bind([Author, Book]).
         A model uses one database at a time: binding it again moves it. Bind at startup, before requests."""
-        from .orm import _dialect, _with_links  # only models call bind, so the ORM is loaded already
-        _dialect(self)  # the ORM's dialect from now on, so db.dialect.quote() and the like work
+        from .model import _with_links
         models = list(models)
         for m in _with_links(models):
             m._meta.db = self
