@@ -206,7 +206,7 @@ Each server is independent, so add servers behind the load balancer. Two things 
 
 - **WebSocket publish/subscribe** reaches the workers of one server. Bridge servers through a broker ([WebSockets](websockets.md#publish-and-subscribe)).
 - **In-memory caches** exist per worker. Use a shared cache when values must agree.
-- **Database connections** add up: `servers x workers x (threads + 1)` by default. Cap them per worker with `max_connections` in the database URL ([Connections](orm.md#connections)), or put a pooler such as PgBouncer in front.
-- **Migrations** may run on every server at start: a database lock makes them take turns on PostgreSQL, MySQL and SQL Server ([Migrations](orm.md#migrations)).
+- **Database connections** add up: `servers x workers x (threads + 1)` by default. Cap them per worker with `max_connections` in the database URL ([Connections](database.md#connections-threads-and-processes)), or put a pooler such as PgBouncer in front.
+- **Migrations** may run on every server at start: a database lock makes them take turns on PostgreSQL, MySQL and SQL Server ([Migrations](migrations.md)).
 
 Sessions are signed cookies and need no shared store.
