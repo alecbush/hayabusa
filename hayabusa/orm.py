@@ -35,7 +35,6 @@ Drivers: SQLite uses the stdlib sqlite3. PostgreSQL needs psycopg 3, MySQL/Maria
 model definitions and are quoted; every value is sent as a bound parameter.
 """
 import contextlib
-import copy
 import datetime as _dt
 import decimal as _decimal
 import json as _json
@@ -43,16 +42,14 @@ import logging
 import re
 import uuid as _uuid
 from . import db as _db
-from .migrations import Operation, _load, _table, _write, table_columns
-from .migrations import new as new_migration
+from .migrations import _write, table_columns
+from .migrations import status as _status
 from .db import DatabaseError, IntegrityError, MultipleObjectsReturned  # noqa: F401 re-exported
 
 __all__ = ["Model", "Int", "BigInt", "Float", "Decimal", "Text", "Bool", "DateTime",
            "Date", "Time", "JSON", "Bytes", "UUID", "ForeignKey", "ManyToMany", "Q", "F", "Count", "Sum", "Avg",
            "Min", "Max",
-           "migrate", "drop_tables", "diff", "RenameColumn", "DropColumn",
-           "AlterColumn", "RenameTable", "DropTable", "AddIndex", "CreateTables", "RebuildTable",
-           "DropIndex", "table", "make_migration",
+           "migrate", "drop_tables", "diff", "make_migration",
            "ValidationError", "DoesNotExist", "MultipleObjectsReturned",
            "IntegrityError", "DatabaseError"]
 
@@ -1922,330 +1919,53 @@ def diff(models, db=None):
 
 
 # =====================================================================================================
-# schema operations for migration files (the runner is hayabusa.migrations)
+# migration files, written from the difference between the models and the database
 # =====================================================================================================
-class RenameColumn(Operation):
-    def __init__(self, model_or_table, old, new):
-        self.table, self.old, self.new = _table(model_or_table), old, new
-
-    def sql(self, db):
-        d = _dialect(db)
-        if d.name == "mssql":
-            return ["EXEC sp_rename N'%s.%s', N'%s', N'COLUMN'" % (self.table.replace("'", "''"),
-                                                                  self.old.replace("'", "''"), self.new.replace("'", "''"))]
-        return ["ALTER TABLE %s RENAME COLUMN %s TO %s" % (d.quote(self.table), d.quote(self.old), d.quote(self.new))]
-
-    def state(self, state):
-        t = _entry(state, self.table)
-        t["cols"] = {self.new if c == self.old else c: f for c, f in t["cols"].items()}
-        t["unique"] = tuple(tuple(self.new if c == self.old else c for c in g) for g in t["unique"])
+def _drop_column_sql(dia, table, column):
+    out = []
+    ix = dia.quote(("ix_%s_%s" % (table, column))[:30])
+    if dia.name == "sqlite":  # SQLite refuses to drop an indexed column
+        out.append("DROP INDEX IF EXISTS %s" % ix)
+    elif dia.name == "mssql":
+        out.append("DROP INDEX IF EXISTS %s ON %s" % (ix, dia.quote(table)))
+    return out + ["ALTER TABLE %s DROP COLUMN %s" % (dia.quote(table), dia.quote(column))]
 
 
-class DropColumn(Operation):
-    """destroys the column's data"""
-
-    def __init__(self, model_or_table, column):
-        self.table, self.column = _table(model_or_table), column
-
-    def sql(self, db):
-        d = _dialect(db)
-        out = []
-        ix = d.quote(("ix_%s_%s" % (self.table, self.column))[:30])
-        if d.name == "sqlite":  # SQLite refuses to drop an indexed column
-            out.append("DROP INDEX IF EXISTS %s" % ix)
-        elif d.name == "mssql":
-            out.append("DROP INDEX IF EXISTS %s ON %s" % (ix, d.quote(self.table)))
-        out.append("ALTER TABLE %s DROP COLUMN %s" % (d.quote(self.table), d.quote(self.column)))
-        return out
-
-    def state(self, state):
-        t = _entry(state, self.table)
-        t["cols"].pop(self.column, None)
-        t["unique"] = tuple(g for g in t["unique"] if self.column not in g)
+def _fn(name, lines):
+    return "def %s(db):\n%s" % (name, "".join("    %s\n" % x for x in lines))
 
 
-class AlterColumn(Operation):
-    """change a column's type and nullability to match the model's current field definition.
-    On SQLite (which cannot alter columns) the table is rebuilt with its data, keeping foreign keys intact."""
-
-    def __init__(self, model, field):
-        self.model, self.field = model, field
-
-    def sql(self, db):
-        d = _dialect(db)
-        f = self.model._meta.by_name[self.field]
-        t, c = d.quote(self.model._meta.table), d.quote(f.column)
-        typ = d.column_type(f)
-        if d.name == "sqlite":
-            return RebuildTable(self.model).sql(db)
-        if d.name == "postgresql":
-            return ["ALTER TABLE %s ALTER COLUMN %s TYPE %s USING %s::%s, ALTER COLUMN %s %s NOT NULL" % (
-                t, c, typ, c, typ, c, "DROP" if f.null else "SET")]
-        if d.name == "mysql":
-            return ["ALTER TABLE %s MODIFY COLUMN %s %s %sNULL" % (t, c, typ, "" if f.null else "NOT ")]
-        if d.name == "mssql":
-            return ["ALTER TABLE %s ALTER COLUMN %s %s %sNULL" % (t, c, typ, "" if f.null else "NOT ")]
-        return ["ALTER TABLE %s MODIFY (%s %s %sNULL)" % (t, c, typ, "" if f.null else "NOT ")]  # oracle
-
-    def state(self, state):
-        f = self.model._meta.by_name[self.field]
-        _entry(state, self.model._meta.table)["cols"][f.column] = f
-
-
-class RenameTable(Operation):
-    def __init__(self, old, new):
-        self.old, self.new = _table(old), _table(new)
-
-    def sql(self, db):
-        d = _dialect(db)
-        if d.name == "mysql":
-            return ["RENAME TABLE %s TO %s" % (d.quote(self.old), d.quote(self.new))]
-        if d.name == "mssql":
-            return ["EXEC sp_rename N'%s', N'%s'" % (self.old.replace("'", "''"), self.new.replace("'", "''"))]
-        return ["ALTER TABLE %s RENAME TO %s" % (d.quote(self.old), d.quote(self.new))]
-
-    def state(self, state):
-        state[self.new] = state.pop(self.old, None) or _entry(state, self.new)
-
-
-class DropTable(Operation):
-    """destroys the table and its data"""
-
-    def __init__(self, model_or_table):
-        self.table = _table(model_or_table)
-
-    def sql(self, db):
-        return ["DROP TABLE %s" % _dialect(db).quote(self.table)]
-
-    def state(self, state):
-        state.pop(self.table, None)
-
-
-class AddIndex(Operation):
-    def __init__(self, model, *fields, unique=False, name=None):
-        self.model, self.fields, self.unique, self.name = model, fields, unique, name
-
-    def sql(self, db):
-        d = _dialect(db)
-        meta = self.model._meta
-        cols = [meta.by_name[f].column for f in self.fields]
-        name = self.name or ("%s_%s_%s" % ("ux" if self.unique else "ix", meta.table, "_".join(cols)))[:30]
-        return ["CREATE %sINDEX %s ON %s (%s)" % ("UNIQUE " if self.unique else "", d.quote(name), d.quote(meta.table),
-                                                 ", ".join(d.quote(c) for c in cols))]
-
-    def state(self, state):
-        if len(self.fields) == 1 and not self.unique:
-            _set_index(state, self.model._meta.table, self.model._meta.by_name[self.fields[0]].column, True)
-
-
-class DropIndex(Operation):
-    """drop an index that AddIndex or index=True made: DropIndex(Book, "title") takes column names"""
-
-    def __init__(self, model_or_table, *columns, unique=False, name=None):
-        self.table, self.columns, self.unique, self.name = _table(model_or_table), columns, unique, name
-
-    def sql(self, db):
-        d = _dialect(db)
-        name = self.name or ("%s_%s_%s" % ("ux" if self.unique else "ix", self.table, "_".join(self.columns)))[:30]
-        on = " ON %s" % d.quote(self.table) if d.name in ("mysql", "mssql") else ""
-        return ["DROP INDEX %s%s" % (d.quote(name), on)]
-
-    def state(self, state):
-        if len(self.columns) == 1 and not self.unique:
-            _set_index(state, self.table, self.columns[0], False)
-
-
-class CreateTables(Operation):
-    """create missing tables / add missing columns for these models (same as migrate())"""
-
-    def __init__(self, *models):
-        self.models = models
-
-    def sql(self, db):
-        return migrate(self.models, db, dry_run=True)
-
-    def state(self, state):
-        for m in _ordered(_with_links(self.models)):
-            new = _snapshot(m)
-            for c, f in new["cols"].items():
-                state.setdefault(m._meta.table, new)["cols"].setdefault(c, f)
-
-
-class RebuildTable(Operation):
-    """recreate a table from the model definition and copy the data across (the SQLite way to alter columns).
-    Columns present in both are copied; new columns get their defaults."""
-
-    def __init__(self, model, renames=None):
-        self.model, self.renames = model, renames or {}  # {new column: old column}
-
-    def sql(self, db):
-        d = _dialect(db)
-        meta = self.model._meta
-        have = set(table_columns(db, meta.table))
-        tmp = "_new_" + meta.table
-        cols = []
-        srcs = []
-        for f in meta.fields:
-            src = self.renames.get(f.column, f.column)
-            if src in have:
-                cols.append(d.quote(f.column))
-                srcs.append(d.quote(src))
-            elif not f.null and not (f.has_default() and not callable(f.default)):
-                raise ValueError("%s.%s is new and NOT NULL without a constant default" % (meta.table, f.name))
-        out = create_table_sql(self.model, d, table=tmp)
-        for f in meta.fields:  # constant defaults for brand-new columns
-            src = self.renames.get(f.column, f.column)
-            if src not in have and f.has_default() and not callable(f.default) and f.default is not None:
-                cols.append(d.quote(f.column))
-                srcs.append(_literal(f.default))
-        out.append("INSERT INTO %s (%s) SELECT %s FROM %s" % (d.quote(tmp), ", ".join(cols), ", ".join(srcs),
-                                                             d.quote(meta.table)))
-        out.append("DROP TABLE %s" % d.quote(meta.table))
-        out.append("ALTER TABLE %s RENAME TO %s" % (d.quote(tmp), d.quote(meta.table)))
-        for f in meta.fields:
-            if (f.index or isinstance(f, ForeignKey)) and not f.unique and not f.primary_key:
-                out.append(_index_sql(d, meta, f))
-        return out
-
-    def state(self, state):
-        state[self.model._meta.table] = _snapshot(self.model)
-
-
-# =====================================================================================================
-# migration files: written from the difference between the models and the schema the files already build
-# =====================================================================================================
-def table(name, columns, unique=()):
-    """a table as a migration file freezes it: table("books", {"id": AutoField(), "title": Text()}), keyed by
-    column. The result stands in for a model in every operation, so the file keeps its meaning after the
-    model it was written from changes. unique lists the column groups of __unique_together__."""
-    attrs = {"__table__": name, "__unique_together__": unique}
-    for col, f in columns.items():
-        if isinstance(f, ForeignKey):
-            if not col.endswith("_id"):
-                raise ValueError("foreign key column %r must end in _id" % col)
-            f.related_name, col = "+", col[:-3]  # no reverse accessor on the target
-        attrs[col] = f
-    return type("table:" + name, (Model,), attrs)  # (":" keeps it apart from real models in the registry)
-
-
-def _entry(state, table):
-    return state.setdefault(table, {"cols": {}, "unique": ()})
-
-
-def _set_index(state, table, column, on):
-    cols = _entry(state, table)["cols"]
-    if column in cols:
-        cols[column] = copy.copy(cols[column])  # (the field may belong to a model: change a copy)
-        cols[column].index = on
-
-
-def _snapshot(model):
-    meta = model._meta
-    return {"cols": {f.column: f for f in meta.fields},
-            "unique": tuple(tuple(meta.by_name[n].column for n in g) for g in meta.unique_together)}
-
-
-def _state(models):
-    """the schema that models describe, in the form the files are replayed into"""
-    state = {}
-    CreateTables(*models).state(state)
-    return state
-
-
-def _indexed(f):
-    return (f.index or isinstance(f, ForeignKey)) and not f.unique and not f.primary_key
-
-
-def _field_src(f, full=True):
-    """a field as the source text a migration file rebuilds it from. full=False leaves out what AlterColumn
-    does not apply (index, default): two fields with the same short text need no AlterColumn."""
-    a = []
-    if isinstance(f, ForeignKey):
-        t = f.target._meta
-        a.append("orm.table(%r, {%r: %s})" % (t.table, t.pk.column, _field_src(t.pk, False)))
-        if f.on_delete != "CASCADE":
-            a.append("on_delete=%r" % f.on_delete)
-    elif isinstance(f, AutoField):
-        a += ["big=True"] * f.big
-    elif isinstance(f, Decimal):
-        a += [str(f.max_digits), str(f.places)]
-    elif isinstance(f, Text) and f.max_length:
-        a.append("max_length=%d" % f.max_length)
-    elif isinstance(f, DateTime) and not f.tz:
-        a.append("tz=False")
-    a += [k + "=True" for k in ("null", "unique", "index")[:3 if full else 2] if getattr(f, k)]
-    if f.primary_key and not isinstance(f, AutoField):
-        a.append("primary_key=True")
-    d = f.default
-    if full and isinstance(d, (int, float, str, _decimal.Decimal)):  # the constant defaults ADD COLUMN can carry
-        a.append("default=%r" % (float(d) if isinstance(d, _decimal.Decimal) else d))
-    cls = next(c for c in type(f).__mro__ if c.__module__ == __name__)  # a custom field freezes as its orm base
-    return "orm.%s(%s)" % (cls.__name__, ", ".join(a))
-
-
-def _table_src(name, t):
-    cols = "".join("    %r: %s,\n" % (c, _field_src(f)) for c, f in t["cols"].items())
-    return "orm.table(%r, {\n%s}%s)" % (name, cols, ", unique=%r" % (list(t["unique"]),) if t["unique"] else "")
-
-
-def _ops(a, b, defs, suffix="", strict=True):
-    """the operations, as lines of source, that take schema state a to state b. Order: new tables and columns,
-    dropped columns, indexes, type changes, dropped tables. The tables they
-    use are added to defs as {variable: source}."""
-    def var(name):
-        v = "t_" + re.sub(r"\W", "_", name) + suffix
-        defs[v] = _table_src(name, b[name])
-        return v
-
-    schema = []
-    for name, t in b.items():  # (b lists foreign key targets first)
-        was = a.get(name) or {"cols": {}}
-        cols, had = t["cols"], was["cols"] or t["cols"]
-        new = [c for c in cols if c not in had]
-        for c in new if strict else ():
-            if not cols[c].null and "default=" not in _field_src(cols[c]):
-                raise ValueError("%s.%s: a new NOT NULL column on an existing table needs a constant default "
-                                 "(or null=True)" % (name, c))
-        if new or not was["cols"]:
-            schema.append("orm.CreateTables(%s)," % var(name))
-        schema += ["orm.DropColumn(%r, %r)," % (name, c) for c in had if c not in cols]
-        both = [(c, f, had[c]) for c, f in cols.items() if c in had]
-        for c, f, old in both:  # before the type changes: on SQLite those rebuild the table with b's indexes
-            if _indexed(f) != _indexed(old):
-                schema.append("orm.AddIndex(%s, %r)," % (var(name), c) if _indexed(f) else
-                              "orm.DropIndex(%r, %r)," % (name, c))
-        for c, f, old in both:
-            if _field_src(f, False) != _field_src(old, False):
-                note = "  # unique changed: only SQLite applies that here" if f.unique != old.unique else ""
-                schema.append("orm.AlterColumn(%s, %r),%s" % (var(name), c, note))
-    return schema + ["orm.DropTable(%r)," % n for n in reversed(list(a)) if n not in b]
-
-
-def _source(name, defs, up, down):
-    body = "".join("%s = %s\n\n" % kv for kv in defs.items()) + "up = [\n%s]\n\n" % "".join("    %s\n" % x for x in up)
-    body += "down = [\n%s]\n" % "".join("    %s\n" % x for x in down)
-    text = '"""%s"""\nfrom hayabusa import orm\n\n' % name.replace('"', "'") + body
-    return text
-
-
-def make_migration(models, name=None, path=None, dry_run=False, empty=False):
-    """compare the models with the schema the migration files in `path` (by default their database's
-    migrations folder) build, and write the next file: `up`
-    closes the difference, `down` undoes it. Both are plain lists to edit (a rename shows up as a drop and
-    an add: replace the pair with RenameColumn). Returns the new file's path (with dry_run its text, and
-    nothing is written), or None when the models and the files agree. No database is needed.
-    empty=True writes a file with empty lists, for changes you write yourself (migrations.RunSQL, RunPython)."""
-    if path is None:  # the folder of the database the models are bound to
-        path = _db(None, models[0]).migrations if models else "migrations"
-    if empty:
-        return new_migration(path, name or "data", dry_run)
-    migs, old, new, defs = _load(path), {}, _state(models), {}
-    for m in migs:
-        for op in m.operations:
-            op.state(old)
-    up = _ops(old, new, defs)
+def make_migration(models, name=None, db=None, dry_run=False):
+    """compare the models with the database (by default the one they are bound to) and write the next file
+    in its migrations folder: up(db) closes the difference, down(db) undoes it. Both are plain SQL for that
+    database's engine, to read and edit. Returns the new file's path (with dry_run its text, and nothing is
+    written), or None when the models and the database agree.
+    The database must have every migration file applied. Found: new tables, new columns and their indexes,
+    columns the models no longer have. Not found, write these by hand (migrations.new): a rename (it shows
+    up as a drop and an add), a change of type, nullability or index, a table whose model is gone."""
+    models = list(models)
+    db = _db(db, models[0] if models else None)
+    dia = _dialect(db)
+    st = _status(db)
+    if st["pending"]:
+        raise ValueError("apply the pending migrations first (%s): the models are compared with the database"
+                         % ", ".join(st["pending"]))
+    d = diff(models, db)
+    up = migrate(models, db, dry_run=True)
+    down = []
+    for t, cols in d["extra_columns"].items():
+        for c in cols:
+            up += _drop_column_sql(dia, t, c)
+            down.insert(0, 'raise NotImplementedError("add %s.%s back by hand: its definition is not known")' % (t, c))
+    todo = len(down)
+    for t, cols in d["missing_columns"].items():
+        for c in cols:
+            down += _drop_column_sql(dia, t, c)
+    down += ["DROP TABLE %s" % dia.quote(t) for t in reversed(d["missing_tables"])]
     if not up:
         return None
-    name = name or ("auto" if migs else "initial")
-    return _write(path, name, _source(name, defs, up, _ops(new, old, defs, "_old", False)), dry_run)
-
+    name = name or ("auto" if st["applied"] else "initial")
+    text = '"""%s"""\n\n\n%s\n\n%s' % (
+        name.replace('"', "'"), _fn("up", ["db.execute(%r)" % x for x in up]),
+        _fn("down", down[:todo] + ["db.execute(%r)" % x for x in down[todo:]]))
+    return _write(db.migrations, name, text, dry_run)

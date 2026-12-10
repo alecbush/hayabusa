@@ -4,17 +4,19 @@
     db = Database(url, migrations="migrations")         # each database has its own folder (default "migrations")
     migrations.new(db.migrations, "add_status")         # writes migrations/0001_add_status.py to fill in:
 
-        from hayabusa import migrations
-        up = [migrations.RunSQL("ALTER TABLE tickets ADD status VARCHAR(20)")]
-        down = [migrations.RunSQL("ALTER TABLE tickets DROP COLUMN status")]
+        def up(db):
+            db.execute("ALTER TABLE tickets ADD status VARCHAR(20)")
+
+        def down(db):
+            db.execute("ALTER TABLE tickets DROP COLUMN status")
 
     migrations.upgrade(db)                              # apply every file not yet applied, in order of file name
     migrations.downgrade(db)                            # revert the last one applied
     migrations.status(db)                               # -> {"applied": [...], "pending": [...], "unknown": [...]}
 
-A file sets `up` (a list of operations), `down` (the operations that undo them, or None), and optionally `pre`
-(preconditions) and `on_fail`. Each database records what it applied in its hayabusa_migrations table.
-hayabusa.orm adds schema operations built from models, and writes these files from the models (make_migration).
+A file defines up(db) and, to be revertible, down(db): plain functions that get the database. Each database
+records what it applied in its hayabusa_migrations table.
+hayabusa.orm writes these files from the models (orm.make_migration); the files themselves do not use it.
 """
 import contextlib
 import datetime as _dt
@@ -27,16 +29,11 @@ import time
 from . import db as _db
 from .db import DatabaseError, IntegrityError
 
-__all__ = ["Migration", "Operation", "RunSQL", "RunPython", "Precondition", "TableExists", "ColumnExists",
-           "SQLCheck", "Not", "PreconditionFailed", "upgrade", "downgrade", "status", "new", "table_columns"]
+__all__ = ["Migration", "upgrade", "downgrade", "status", "new", "table_columns"]
 
 _log = logging.getLogger("hayabusa")
 HISTORY = "hayabusa_migrations"
 LOCK_WAIT = 600.0  # seconds upgrade()/downgrade() wait for another server's migration run to end
-
-
-class PreconditionFailed(Exception):
-    """a migration's precondition is false and its on_fail is halt"""
 
 
 # per database (by db.dialect.name)
@@ -73,127 +70,16 @@ def table_columns(db, table):
     return [r[0] for r in db._named(_COLUMNS[db.dialect.name], {"t": table}).rows]
 
 
-def _table(x):
-    """a model class stands for its table"""
-    meta = getattr(x, "_meta", None)
-    return meta.table if meta is not None else x
-
-
-# =====================================================================================================
-# operations and preconditions
-# =====================================================================================================
-class Operation:
-    def sql(self, db):
-        """-> list of SQL statements for this database"""
-        raise NotImplementedError
-
-    def run(self, db):
-        for stmt in self.sql(db):
-            db._execute(stmt)
-
-    def state(self, state):
-        """apply this operation to a schema state {table: {"cols", "unique"}} (see orm.make_migration)"""
-
-    def __repr__(self):
-        return "%s(%s)" % (type(self).__name__, ", ".join("%s=%r" % kv for kv in vars(self).items()))
-
-
-class RunSQL(Operation):
-    """RunSQL("UPDATE tickets SET status_id = :new WHERE status_id = :old", new="closed", old="legacy"), run
-    as db.execute(). Pass a dict for SQL that differs per database: RunSQL({"postgresql": "...", "*": "..."})"""
-
-    def __init__(self, sql, **params):
-        self.statements, self.params = sql, params
-
-    def run(self, db):
-        for stmt in self.sql(db):
-            db.execute(stmt, **self.params)
-
-    def sql(self, db):
-        s = self.statements
-        if isinstance(s, dict):
-            s = s.get(db.dialect.name, s.get("*"))
-            if s is None:
-                raise ValueError("RunSQL has no statement for %s" % db.dialect.name)
-        return [s] if isinstance(s, str) else list(s)
-
-
-class RunPython(Operation):
-    """RunPython(fn) calls fn(db) inside the migration, for changes to data. With the ORM, query through the
-    database you are given, Status.objects.using(db), and use the models as they are when the migration
-    runs: a model that later loses a column the code reads breaks the old migration."""
-
-    def __init__(self, fn):
-        self.fn = fn
-
-    def sql(self, db):
-        return ["-- python: %s" % getattr(self.fn, "__name__", self.fn)]
-
-    def run(self, db):
-        self.fn(db)
-
-
-class Precondition:
-    """a check a migration runs before its operations: call it with the database -> true or false.
-    A plain function fn(db) works as a precondition too."""
-
-    def __call__(self, db):
-        raise NotImplementedError
-
-    __repr__ = Operation.__repr__
-
-
-class TableExists(Precondition):
-    def __init__(self, model_or_table):
-        self.table = _table(model_or_table)
-
-    def __call__(self, db):
-        return bool(table_columns(db, self.table))
-
-
-class ColumnExists(Precondition):
-    def __init__(self, model_or_table, column):
-        self.table, self.column = _table(model_or_table), column
-
-    def __call__(self, db):
-        return self.column.lower() in {c.lower() for c in table_columns(db, self.table)}
-
-
-class SQLCheck(Precondition):
-    """SQLCheck("SELECT COUNT(*) FROM tickets WHERE status_id = 'legacy'", 0): true when the first value the
-    query returns equals expect"""
-
-    def __init__(self, sql, expect):
-        self.sql, self.expect = sql, expect
-
-    def __call__(self, db):
-        rows = db._execute(self.sql).rows
-        return bool(rows) and rows[0][0] == self.expect
-
-
-class Not(Precondition):
-    def __init__(self, pre):
-        self.pre = pre
-
-    def __call__(self, db):
-        return not self.pre(db)
-
-
-# =====================================================================================================
-# migrations and the runner
-# =====================================================================================================
 class Migration:
-    """Migration(name, *operations, down=[operations that undo them], pre=[preconditions], on_fail="halt").
-    Without down it cannot be reverted. When a precondition is false, on_fail decides: "halt" raises
-    PreconditionFailed, "skip" leaves the migration pending (it is checked again next time), "mark_ran"
-    records it as applied without running it."""
+    """Migration(name, up, down=None): up and down are functions that get the database. Without down it
+    cannot be reverted."""
 
-    def __init__(self, name, *operations, down=None, pre=(), on_fail="halt"):
+    def __init__(self, name, up, down=None):
         if not name or len(name) > 200:
             raise ValueError("migration name must be 1-200 characters")
-        if on_fail not in ("halt", "skip", "mark_ran"):
-            raise ValueError("on_fail must be 'halt', 'skip' or 'mark_ran'")
-        self.name, self.operations, self.down, self.pre, self.on_fail = name, operations, down, pre, on_fail
+        if not callable(up) or not (down is None or callable(down)):
+            raise TypeError("migration %s: up and down must be functions that take the database" % name)
+        self.name, self.up, self.down = name, up, down
 
 
 def _load(migrations):
@@ -206,8 +92,9 @@ def _load(migrations):
         out = []
         for stem in _stems(migrations):
             ns = runpy.run_path(os.path.join(migrations, stem + ".py"))
-            out.append(Migration(stem, *ns.get("up", ()), down=ns.get("down"), pre=ns.get("pre", ()),
-                                 on_fail=ns.get("on_fail", "halt")))
+            if "up" not in ns:
+                raise ValueError("migration %s defines no up(db)" % stem)
+            out.append(Migration(stem, ns["up"], ns.get("down")))
     if len({m.name for m in out}) != len(out):
         raise ValueError("duplicate migration names")
     return out
@@ -226,37 +113,31 @@ def _find(migs, to):
 
 
 def _applied(db, create=False):
-    """-> {name: whether its operations ran}, in the order they were applied"""
+    """-> the names applied, in the order they were applied"""
     if not table_columns(db, HISTORY):
         if not create:
-            return {}
+            return []
         # applied is ISO 8601 text in UTC: the same on every database and driver
-        db.execute_raw("CREATE TABLE %s (name VARCHAR(200) NOT NULL PRIMARY KEY, applied VARCHAR(32) NOT NULL, "
-                       "ran SMALLINT NOT NULL)" % _history(db))
-    rows = db._execute("SELECT name, ran FROM %s ORDER BY applied, name" % _history(db)).rows
-    return {n: bool(r) for n, r in rows}
+        db.execute_raw("CREATE TABLE %s (name VARCHAR(200) NOT NULL PRIMARY KEY, applied VARCHAR(32) NOT NULL)"
+                       % _history(db))
+    return [r[0] for r in db._execute("SELECT name FROM %s ORDER BY applied, name" % _history(db)).rows]
 
 
-def _record(db, name, ran=True):
-    now = _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="microseconds")
-    db.execute("INSERT INTO %s (name, applied, ran) VALUES (:n, :a, :r)" % _history(db), n=name, a=now, r=int(ran))
-
-
-def _run(db, name, ops, up):
-    """run one migration's operations, then record it (up) or forget it (down)"""
+def _run(db, name, fn, up):
+    """call one migration's function, then record it (up) or forget it (down)"""
     d = db.dialect.name
     if d == "sqlite":  # table rebuilds must not fire ON DELETE CASCADE: FK enforcement off, checked at the end
         db.execute_raw("PRAGMA foreign_keys = OFF")
     try:
         with db.transaction() if d in _TRANSACTIONAL_DDL else contextlib.nullcontext():
-            for op in ops:  # one at a time: later operations see earlier changes
-                op.run(db)
+            fn(db)
             if d == "sqlite":
                 bad = db._execute("PRAGMA foreign_key_check").rows
                 if bad:
                     raise IntegrityError("migration %s breaks foreign keys: %r" % (name, bad[:5]))
             if up:
-                _record(db, name)
+                now = _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="microseconds")
+                db.execute("INSERT INTO %s (name, applied) VALUES (:n, :a)" % _history(db), n=name, a=now)
             else:
                 db.execute("DELETE FROM %s WHERE name = :n" % _history(db), n=name)
     finally:
@@ -287,12 +168,11 @@ def _lock(db):
 
 
 def upgrade(db, migrations=None, dry_run=False, to=None):
-    """apply each migration not yet recorded, in order -> names applied (or, with dry_run, {name: [sql]}).
-    migrations is a list of Migration or the path of a folder of migration files, by default db.migrations;
-    `to` stops after that one.
+    """apply each migration not yet recorded, in order -> names applied (with dry_run, the names it would
+    apply; nothing runs). migrations is a list of Migration or the path of a folder of migration files, by
+    default db.migrations; `to` stops after that one.
     Each migration runs in one transaction on PostgreSQL, SQLite and SQL Server (all-or-nothing). MySQL and
     Oracle commit DDL immediately, so a failure there can leave a migration half-applied.
-    Preconditions are checked when a migration is about to run; dry_run does not check them.
     Migrations the database applied that are not in `migrations` (from another branch) are logged, not touched."""
     migs = _load(db if migrations is None else migrations)
     names = {m.name for m in migs}
@@ -300,7 +180,7 @@ def upgrade(db, migrations=None, dry_run=False, to=None):
         migs = migs[:migs.index(_find(migs, to)) + 1]
     if dry_run:
         done = _applied(db)
-        return {m.name: [s for op in m.operations for s in op.sql(db)] for m in migs if m.name not in done}
+        return [m.name for m in migs if m.name not in done]
     out = []
     with _lock(db):
         done = _applied(db, create=True)  # read under the lock: another server may just have applied some
@@ -308,40 +188,26 @@ def upgrade(db, migrations=None, dry_run=False, to=None):
         if unknown:
             _log.warning("applied to the database but not in the migrations: %s", ", ".join(sorted(unknown)))
         for m in migs:
-            if m.name in done:
-                continue
-            failed = next((p for p in m.pre if not p(db)), None)
-            if failed is None:
-                _run(db, m.name, m.operations, True)
-            elif m.on_fail == "halt":
-                raise PreconditionFailed("migration %s: precondition %r is false" % (m.name, failed))
-            elif m.on_fail == "skip":
-                _log.warning("migration %s skipped: precondition %r is false", m.name, failed)
-                continue
-            else:
-                _log.warning("migration %s marked as applied without running: precondition %r is false",
-                             m.name, failed)
-                _record(db, m.name, ran=False)
-            out.append(m.name)
+            if m.name not in done:
+                _run(db, m.name, m.up, True)
+                out.append(m.name)
     return out
 
 
 def downgrade(db, migrations=None, dry_run=False, to=None):
-    """revert applied migrations, newest first, by running their `down` operations -> names reverted (or, with
-    dry_run, {name: [sql]}). Without `to` only the last applied one is reverted; to=name goes back to that
-    migration, which stays applied; to="base" reverts all. Nothing runs if one of them has no `down`."""
+    """revert applied migrations, newest first, by calling their down(db) -> names reverted (with dry_run,
+    the names it would revert). Without `to` only the last applied one is reverted; to=name goes back to that
+    migration, which stays applied; to="base" reverts all. Nothing runs if one of them has no down."""
     migs = _load(db if migrations is None else migrations)
     with contextlib.nullcontext() if dry_run else _lock(db):
         done = _applied(db)
         todo = [m for m in (migs if to in (None, "base") else migs[migs.index(_find(migs, to)) + 1:]) if m.name in done]
         todo = todo[::-1][:1] if to is None else todo[::-1]
         for m in todo:
-            if m.down is None and done[m.name]:
-                raise ValueError("migration %s has no down operations: it cannot be reverted" % m.name)
-        if dry_run:  # (a migration marked as applied only loses its record)
-            return {m.name: [s for op in m.down for s in op.sql(db)] if done[m.name] else [] for m in todo}
-        for m in todo:
-            _run(db, m.name, m.down if done[m.name] else (), False)
+            if m.down is None:
+                raise ValueError("migration %s has no down(db): it cannot be reverted" % m.name)
+        for m in () if dry_run else todo:
+            _run(db, m.name, m.down, False)
         return [m.name for m in todo]
 
 
@@ -370,6 +236,8 @@ def _write(path, name, text, dry_run=False):
 
 
 def new(path, name, dry_run=False):
-    """write the next numbered migration file in path, with empty up and down lists to fill in -> its path"""
-    text = '"""%s"""\nfrom hayabusa import migrations  # noqa: F401\n\nup = [\n]\n\ndown = [\n]\n' % name.replace('"', "'")
+    """write the next numbered migration file in path, with up(db) and down(db) to fill in -> its path"""
+    text = ('"""%s"""\n\n\ndef up(db):\n    raise NotImplementedError("write the change: db.execute(...)")\n\n\n'
+            'def down(db):\n    raise NotImplementedError("undo it; without down(db) the migration cannot be reverted")\n'
+            % name.replace('"', "'"))
     return _write(path, name, text, dry_run)

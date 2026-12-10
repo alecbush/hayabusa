@@ -815,10 +815,11 @@ class ScaffoldTests(unittest.TestCase):
             self.assertEqual(out.returncode, code, out.stdout + out.stderr)
             return out.stdout + out.stderr
 
-        self.assertIn("no changes", run("makemigrations"))                 # new ships migrations/0001_initial.py
+        self.assertIn("apply the pending migrations first", run("makemigrations", code=1))   # new ships 0001_initial.py
         self.assertIn("not applied", run("migrate", "check", code=1))
-        self.assertIn("CREATE TABLE", run("migrate", "--sql"))
+        self.assertIn("would apply 0001_initial", run("migrate", "--dry-run"))
         self.assertIn("applied 0001_initial", run("migrate"))
+        self.assertIn("no changes", run("makemigrations"))                 # the shipped file is what the models need
         self.assertIn("up to date", run("migrate", "check"))
         with open(os.path.join(root, "models.py"), "w") as f:   # a lookup table, and notes that point at it
             f.write("from hayabusa import orm\n\nfrom database import db\n\n\n"
@@ -826,22 +827,21 @@ class ScaffoldTests(unittest.TestCase):
                     "class Note(orm.Model):\n    text = orm.Text(max_length=500)\n"
                     "    created = orm.DateTime(auto_now_add=True)\n    kind = orm.ForeignKey(Kind, null=True)\n\n\n"
                     "db.bind([Kind, Note])\n")
+        self.assertIn("differ", run("migrate", "check", code=1))
         self.assertIn("0002_kinds.py", run("makemigrations", "kinds"))
+        self.assertIn("applied 0002_kinds", run("migrate"))
 
-        def fill(name, up, pre=""):  # an empty migration, filled in by hand
+        def fill(name, *up):  # an empty migration, filled in by hand
             self.assertIn(name + ".py", run("makemigrations", "--empty", name[5:]))
-            path = os.path.join(root, "migrations", name + ".py")
-            with open(path) as f:
-                text = f.read()
-            with open(path, "w") as f:
-                f.write(text.replace("up = [\n]", pre + "up = [\n%s]" % "".join("    migrations.RunSQL(%r),\n" % x for x in up)))
+            with open(os.path.join(root, "migrations", name + ".py"), "w") as f:
+                f.write("def up(db):\n%s" % "".join("    %s\n" % x for x in up))
 
-        fill("0003_kind_rows", ["INSERT INTO kinds (id, name) VALUES (1, 'memo'), (2, 'todo')",
-                                "INSERT INTO notes (text, created, kind_id) VALUES ('n', '2026-01-01', 2)"])
+        fill("0003_kind_rows", "db.execute(\"INSERT INTO kinds (id, name) VALUES (1, 'memo'), (2, 'todo')\")",
+             "db.execute(\"INSERT INTO notes (text, created, kind_id) VALUES ('n', '2026-01-01', 2)\")")
         self.assertIn("applied 0003_kind_rows", run("migrate"))
-        fill("0004_retire_todo", ["UPDATE notes SET kind_id = 1 WHERE kind_id = 2", "DELETE FROM kinds WHERE id = 2"],
-             pre="pre = [migrations.SQLCheck('SELECT COUNT(*) FROM kinds WHERE id = 1', 1)]\n\n")
-        self.assertIn("UPDATE notes SET kind_id = 1", run("migrate", "--sql"))
+        fill("0004_retire_todo", "assert db.query_value('SELECT COUNT(*) FROM kinds WHERE id = 1') == 1",
+             "db.execute('UPDATE notes SET kind_id = :to WHERE kind_id = :old', to=1, old=2)",
+             "db.execute('DELETE FROM kinds WHERE id = 2')")
         self.assertIn("applied 0004_retire_todo", run("migrate"))
         self.assertIn("no changes", run("makemigrations"))
         self.assertIn("up to date", run("migrate", "check"))

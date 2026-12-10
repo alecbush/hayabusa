@@ -18,12 +18,35 @@ class RawMigrationTests(unittest.TestCase):
 
     def fill(self, name, up, down):
         file = migrations.new(self.path, name)
-        with open(file) as f:
-            text = f.read()
-        text = text.replace("up = [\n]", "up = [migrations.RunSQL(%r)]" % up)
         with open(file, "w") as f:
-            f.write(text.replace("down = [\n]", "down = [migrations.RunSQL(%r)]" % down))
+            f.write("def up(db):\n    db.execute(%r)\n\n\ndef down(db):\n    db.execute(%r)\n" % (up, down))
         return os.path.basename(file)[:-3]
+
+    def test_new_file_must_be_filled_in(self):
+        migrations.new(self.path, "later")
+        with self.assertRaises(NotImplementedError):
+            migrations.upgrade(self.db)
+        self.assertEqual(migrations.status(self.db)["pending"], ["0001_later"])
+        with open(os.path.join(self.path, "0002_empty.py"), "w") as f:
+            f.write("x = 1\n")
+        with self.assertRaisesRegex(ValueError, "0002_empty defines no up"):
+            migrations.status(self.db)
+
+    def test_up_is_plain_python(self):
+        """a check is an if: this one adopts a table the database already has"""
+        self.db.execute("CREATE TABLE tickets (id INTEGER PRIMARY KEY)")
+        file = migrations.new(self.path, "tickets")
+        with open(file, "w") as f:
+            f.write("from hayabusa import migrations\n\n\ndef up(db):\n"
+                    "    if not migrations.table_columns(db, 'tickets'):\n"
+                    "        db.execute('CREATE TABLE tickets (id INTEGER PRIMARY KEY)')\n"
+                    "    for n in (1, 2):\n        db.execute('INSERT INTO tickets (id) VALUES (:n)', n=n)\n")
+        self.assertEqual(migrations.upgrade(self.db, dry_run=True), ["0001_tickets"])
+        self.assertEqual(self.db.query_value("SELECT COUNT(*) FROM tickets"), 0)
+        self.assertEqual(migrations.upgrade(self.db), ["0001_tickets"])
+        self.assertEqual(self.db.query_value("SELECT COUNT(*) FROM tickets"), 2)
+        with self.assertRaises(ValueError):                    # no down(db)
+            migrations.downgrade(self.db)
 
     def test_files_upgrade_downgrade_status(self):
         a = self.fill("tickets", "CREATE TABLE tickets (id INTEGER PRIMARY KEY)", "DROP TABLE tickets")
@@ -54,8 +77,8 @@ class RawMigrationTests(unittest.TestCase):
         self.fill("tickets", "CREATE TABLE tickets (id INTEGER PRIMARY KEY)", "DROP TABLE tickets")
         other = Database("sqlite:///" + os.path.join(self.dir, "other.db"), migrations=os.path.join(self.dir, "other"))
         file = migrations.new(other.migrations, "events")
-        with open(file, "a") as f:
-            f.write("up = [migrations.RunSQL('CREATE TABLE events (id INTEGER PRIMARY KEY)')]\n")
+        with open(file, "w") as f:
+            f.write("def up(db):\n    db.execute('CREATE TABLE events (id INTEGER PRIMARY KEY)')\n")
         self.assertEqual(migrations.upgrade(self.db), ["0001_tickets"])
         self.assertEqual(migrations.upgrade(other), ["0001_events"])
         self.assertEqual(migrations.table_columns(other, "tickets"), [])
@@ -64,7 +87,7 @@ class RawMigrationTests(unittest.TestCase):
     def test_does_not_load_the_orm(self):
         code = ("import sys, tempfile, os\nfrom hayabusa import migrations\nfrom hayabusa.db import Database\n"
                 "d = tempfile.mkdtemp()\ndb = Database('sqlite:///' + os.path.join(d, 'a.db'))\n"
-                "migrations.upgrade(db, [migrations.Migration('0001', migrations.RunSQL('CREATE TABLE t (x INT)'))])\n"
+                "migrations.upgrade(db, [migrations.Migration('0001', lambda db: db.execute('CREATE TABLE t (x INT)'))])\n"
                 "assert 'hayabusa.orm' not in sys.modules, 'orm loaded'\n")
         env = dict(os.environ, PYTHONPATH=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         subprocess.run([sys.executable, "-c", code], check=True, env=env)
@@ -91,13 +114,12 @@ class CommandLineTests(unittest.TestCase):
         self.assertIn("no models", run("makemigrations", code=1))
         for db, table in (("main", "tickets"), ("events", "log")):
             path = run("makemigrations", "--empty", table, "--db", db).split()[1].rstrip(":")
-            with open(os.path.join(root, path)) as f:
-                text = f.read()
             with open(os.path.join(root, path), "w") as f:
-                f.write(text.replace("up = [\n]", "up = [migrations.RunSQL('CREATE TABLE %s (id INT)')]" % table)
-                        .replace("down = [\n]", "down = [migrations.RunSQL('DROP TABLE %s')]" % table))
+                f.write("def up(db):\n    db.execute('CREATE TABLE %s (id INT)')\n\n\n"
+                        "def down(db):\n    db.execute('DROP TABLE %s')\n" % (table, table))
         self.assertIn("pending  0001_tickets", run("migrate", "status"))
         self.assertIn("not applied", run("migrate", "check", code=1))
+        self.assertIn("would apply 0001_log (events)", run("migrate", "--dry-run"))
         out = run("migrate")
         self.assertIn("applied 0001_tickets (main)", out)
         self.assertIn("applied 0001_log (events)", out)

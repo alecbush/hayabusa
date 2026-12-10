@@ -3,6 +3,7 @@ MySQL, SQL Server and Oracle.   python3 test_orm.py"""
 import datetime as dt
 import decimal
 import os
+import re
 import tempfile
 import time
 import unittest
@@ -79,26 +80,9 @@ class ChildV1(orm.Model):
     parent = orm.ForeignKey(ParentV1, related_name="+", on_delete="CASCADE")
 
 
-class ParentV2(orm.Model):
-    __table__ = "mig_parents"
-    label = orm.Text(max_length=20)
-    qty = orm.Int(null=True, index=True)
-
-
-class ParentV3(orm.Model):
-    __table__ = "mig_parents"
-    label = orm.Text(max_length=100, null=True)
-    qty = orm.Int(null=True, index=True)
-
-
-class ParentV4(orm.Model):
-    __table__ = "mig_parents"
-    label = orm.Text(max_length=100, null=True)
-
-
 def bind_all(db):
     """bind every model these tests define to db (each suite runs on its own database)"""
-    db.bind([m for name, m in list(orm.Model._registry.items()) if not name.startswith("table:")])
+    db.bind(list(orm.Model._registry.values()))
 
 
 MIG_TABLES = ["mig_kids", "mig_children", "mig_parents", "hayabusa_migrations"]
@@ -137,23 +121,6 @@ class TicketV3(orm.Model):
     note = orm.Text(max_length=50, null=True, index=True)
     status = orm.ForeignKey(StatusV2, related_name="+", on_delete="RESTRICT")
     rank = orm.Int()
-
-
-PRE = orm.table("mf_pre", {"id": orm.AutoField(), "n": orm.Int(null=True)})
-
-
-class IxV1(orm.Model):
-    __table__ = "mf_ix"
-    a = orm.Int(null=True)
-    b = orm.Text(max_length=10, null=True, index=True)
-    name = orm.Text(max_length=10, null=True)
-
-
-class IxV2(orm.Model):
-    __table__ = "mf_ix"
-    a = orm.BigInt(null=True, index=True)        # type changed, index added
-    b = orm.Text(max_length=10, null=True)       # index removed
-    title = orm.Text(max_length=10, null=True)   # "name" renamed
 
 
 class Suite:
@@ -446,42 +413,39 @@ class Suite:
             Author.objects.annotate(name=Count("books"))  # clashes with a field
 
     def test_migrations(self):
-        db = self.db
-        for tname in MIG_TABLES:
-            if migrations.table_columns(db, tname):
-                db.execute("DROP TABLE %s" % db.dialect.quote(tname))
-        steps = [migrations.Migration("0001_create", orm.CreateTables(ParentV1, ChildV1))]
-        self.assertEqual(migrations.upgrade(db, steps), ["0001_create"])
-        p = ParentV1.objects.create(title="first", qty=3)
-        ChildV1.objects.create(parent=p)
-        steps += [
-            migrations.Migration("0002_rename", orm.RenameColumn(ParentV1, "title", "label")),
-            migrations.Migration("0003_widen", orm.AlterColumn(ParentV3, "label")),   # SQLite: table rebuild
-            migrations.Migration("0004_drop_qty", orm.DropColumn(ParentV3, "qty")),   # indexed column
-            migrations.Migration("0005_rename_table", orm.RenameTable("mig_children", "mig_kids")),
-        ]
-        self.assertEqual(migrations.upgrade(db, steps), ["0002_rename", "0003_widen", "0004_drop_qty",
-                                                             "0005_rename_table"])
-        self.assertEqual(migrations.upgrade(db, steps), [])            # each runs once
-        self.assertEqual(migrations.upgrade(db, steps, dry_run=True), {})
-        got = ParentV4.objects.get(id=p.id)
-        self.assertEqual(got.label, "first")                              # data survived rename + rebuild
-        ParentV4.objects.create(label="x" * 100)                          # widened column
-        ParentV4.objects.create(label=None)                               # now nullable
-        q = db.dialect.quote
-        self.assertEqual(db.query_value("SELECT COUNT(*) FROM %s" % q("mig_kids")), 1)  # no cascade fired
-        self.assertEqual(orm.diff([ParentV4], db), {"missing_tables": [], "missing_columns": {}, "extra_columns": {}})
-        self.assertEqual(orm.diff([ParentV1], db)["missing_columns"], {"mig_parents": ["title", "qty"]})
-        self.assertEqual(orm.diff([ParentV1], db)["extra_columns"], {"mig_parents": ["label"]})
-        # a failing migration leaves nothing behind
-        bad = steps + [migrations.Migration("0006_bad", orm.RenameColumn(ParentV4, "label", "name"), migrations.RunSQL("SELECT nope"))]
-        with self.assertRaises(orm.DatabaseError):
-            migrations.upgrade(db, bad)
-        self.assertEqual(ParentV4.objects.get(id=p.id).label, "first")   # rename rolled back
-        self.assertNotIn("0006_bad", migrations._applied(db))
+        db, q = self.db, self.db.dialect.quote
         for tname in MIG_TABLES:
             if migrations.table_columns(db, tname):
                 db.execute("DROP TABLE %s" % q(tname))
+        v1 = [ParentV1, ChildV1]
+
+        def create(db):
+            for stmt in orm.migrate(v1, db, dry_run=True):
+                db.execute(stmt)
+
+        def bad(db):
+            db.execute("UPDATE %s SET %s = 'changed'" % (q("mig_parents"), q("title")))
+            db.execute("SELECT nope")
+
+        steps = [migrations.Migration("0001_create", create, down=lambda db: orm.drop_tables(v1, db))]
+        self.assertEqual(migrations.upgrade(db, steps, dry_run=True), ["0001_create"])   # runs nothing
+        self.assertEqual(migrations.table_columns(db, "mig_parents"), [])
+        self.assertEqual(migrations.upgrade(db, steps), ["0001_create"])
+        self.assertEqual(migrations.upgrade(db, steps), [])            # each runs once
+        p = ParentV1.objects.create(title="first", qty=3)
+        with self.assertRaises(orm.DatabaseError):
+            migrations.upgrade(db, steps + [migrations.Migration("0002_bad", bad)])
+        if db.dialect.name in migrations._TRANSACTIONAL_DDL:              # a failing migration leaves nothing behind
+            self.assertEqual(ParentV1.objects.get(id=p.id).title, "first")
+        self.assertEqual(migrations._applied(db), ["0001_create"])
+        with self.assertRaises(ValueError):                               # no down: nothing is reverted
+            migrations.downgrade(db, [migrations.Migration("0001_create", create)])
+        self.assertEqual(migrations.downgrade(db, steps, dry_run=True), ["0001_create"])
+        self.assertEqual(migrations.downgrade(db, steps), ["0001_create"])
+        self.assertEqual(migrations.table_columns(db, "mig_parents"), [])
+        with self.assertRaises(TypeError):
+            migrations.Migration("x", ["not a function"])
+        db.execute("DROP TABLE %s" % q("hayabusa_migrations"))
 
     def test_migration_files(self):
         db, q = self.db, self.db.dialect.quote
@@ -496,103 +460,75 @@ class Suite:
             return dict(StatusV1.objects.order_by("code").values_list("code", "name"))
         clear()
         d = os.path.join(tempfile.mkdtemp(), "migrations")
+        was, db.migrations = db.migrations, d                             # the files are written for this database
+        self.addCleanup(setattr, db, "migrations", was)
         v1, v2 = [StatusV1, TicketV1], [StatusV2, TicketV2]
         same = {"missing_tables": [], "missing_columns": {}, "extra_columns": {}}
 
-        def write(name, up):  # a data migration: an empty file, filled in by hand
-            path = orm.make_migration(v1, name, d, empty=True)
-            with open(path) as f:
-                text = f.read()
+        def write(name, *up):  # a data migration: an empty file, filled in by hand
+            path = migrations.new(d, name)
             with open(path, "w") as f:
-                f.write(text.replace("up = [\n]", "up = [\n%s]" % "".join("    migrations.RunSQL(%r),\n" % x for x in up)))
+                f.write("def up(db):\n%s\n\ndef down(db):\n    pass\n" % "".join("    db.execute(%s)\n" % x for x in up))
             return os.path.basename(path)
 
-        self.assertEqual(os.path.basename(orm.make_migration(v1, path=d)), "0001_initial.py")
-        self.assertIsNone(orm.make_migration(v1, path=d))                 # the models and the files agree
-        self.assertEqual(write("statuses", ["INSERT INTO mf_statuses (code, name) VALUES ('open', 'Open'), ('old', 'Old')"]),
+        self.assertEqual(os.path.basename(orm.make_migration(v1)), "0001_initial.py")
+        with self.assertRaisesRegex(ValueError, "0001_initial"):          # compared with the database: apply it first
+            orm.make_migration(v1)
+        self.assertEqual(migrations.upgrade(db), ["0001_initial"])
+        self.assertIsNone(orm.make_migration(v1))                         # the models and the database agree
+        self.assertEqual(write("statuses", repr("INSERT INTO mf_statuses (code, name) VALUES ('open', 'Open'), ('old', 'Old')")),
                          "0002_statuses.py")
-        self.assertIsNone(orm.make_migration(v1, path=d))                 # data files leave the schema alone
-        self.assertEqual(migrations.upgrade(db, d, to="0001"), ["0001_initial"])
-        self.assertEqual(migrations.upgrade(db, d), ["0002_statuses"])
+        self.assertEqual(migrations.upgrade(db), ["0002_statuses"])
         self.assertEqual(names(), {"old": "Old", "open": "Open"})
         t = TicketV1.objects.create(title="t1", legacy=7, status_id="old")
         # retire "old": without moving the tickets first, the foreign key refuses the delete and nothing changes
-        write("retire_old", ["DELETE FROM mf_statuses WHERE code = 'old'"])
+        write("retire_old", repr("DELETE FROM mf_statuses WHERE code = 'old'"))
         with self.assertRaises(orm.IntegrityError):
-            migrations.upgrade(db, d)
+            migrations.upgrade(db)
         self.assertEqual(names(), {"old": "Old", "open": "Open"})
         os.remove(os.path.join(d, "0003_retire_old.py"))
-        path = orm.make_migration(v1, "retire_old", d, empty=True)
-        with open(path) as f:
-            text = f.read()
-        with open(path, "w") as f:  # named parameters, as in db.execute()
-            f.write(text.replace("up = [\n]", "up = [\n"
-                    "    migrations.RunSQL('UPDATE mf_tickets SET status_id = :new WHERE status_id = :old', new='open', old='old'),\n"
-                    "    migrations.RunSQL('DELETE FROM mf_statuses WHERE code = :old', old='old'),\n]"))
-        self.assertEqual(migrations.upgrade(db, d), ["0003_retire_old"])
+        write("retire_old",                                               # named parameters, as in any db.execute()
+              "'UPDATE mf_tickets SET status_id = :new WHERE status_id = :old', new='open', old='old'",
+              "'DELETE FROM mf_statuses WHERE code = :old', old='old'")
+        self.assertEqual(migrations.upgrade(db), ["0003_retire_old"])
         self.assertEqual(TicketV1.objects.get(id=t.id).status_id, "open")
         self.assertEqual(names(), {"open": "Open"})
-        # a schema change, up and down
-        self.assertEqual(os.path.basename(orm.make_migration(v2, "Add note", d)), "0004_add_note.py")
-        self.assertIsNone(orm.make_migration(v2, path=d))
-        self.assertEqual(migrations.upgrade(db, d), ["0004_add_note"])
+        # a schema change: v2 adds note (indexed) and no longer has legacy
+        path = orm.make_migration(v2, "Add note")
+        self.assertEqual(os.path.basename(path), "0004_add_note.py")
+        with open(path) as f:
+            text = f.read()
+        self.assertIn("def up(db):\n    db.execute(", text)
+        self.assertNotIn("import", text)                                  # plain SQL: the file does not use the ORM
+        self.assertEqual(migrations.upgrade(db), ["0004_add_note"])
         self.assertEqual(orm.diff(v2, db), same)
-        TicketV2.objects.filter(id=t.id).update(note="n" * 50, title="x" * 100)   # new column, widened column
-        TicketV2.objects.create(title=None, status_id="open").delete()             # now nullable
-        TicketV2.objects.filter(id=t.id).update(title="t1")
-        self.assertEqual(migrations.downgrade(db, d), ["0004_add_note"])
-        self.assertEqual(orm.diff(v1, db), same)
-        self.assertEqual(TicketV1.objects.get(id=t.id).title, "t1")
-        with self.assertRaises(orm.ValidationError):
-            TicketV1.objects.create(title=None, status_id="open")
-        self.assertEqual(migrations.downgrade(db, d, to="base"), ["0003_retire_old", "0002_statuses", "0001_initial"])
-        self.assertEqual(migrations.upgrade(db, d), ["0001_initial", "0002_statuses", "0003_retire_old", "0004_add_note"])
-        self.assertEqual(names(), {"open": "Open"})
+        self.assertIsNone(orm.make_migration(v2))
+        TicketV2.objects.filter(id=t.id).update(note="n" * 50)
+        with self.assertRaisesRegex(NotImplementedError, "mf_tickets.legacy"):   # a dropped column's definition is gone
+            migrations.downgrade(db)
+        if db.dialect.name in migrations._TRANSACTIONAL_DDL:
+            self.assertEqual(orm.diff(v2, db), same)
+        legacy = "db.execute(%r)" % ("ALTER TABLE %s ADD %s INTEGER" % (q("mf_tickets"), q("legacy")))
+        with open(path, "w") as f:                                        # so write that line by hand
+            f.write(re.sub(r"raise NotImplementedError\(.*\)", lambda m: legacy, text))
+        if db.dialect.name in migrations._TRANSACTIONAL_DDL:
+            self.assertEqual(migrations.downgrade(db), ["0004_add_note"])
+            self.assertEqual(orm.diff(v1, db), same)
+            self.assertEqual(TicketV1.objects.get(id=t.id).title, "t1")
+            self.assertEqual(migrations.downgrade(db, to="base"), ["0003_retire_old", "0002_statuses", "0001_initial"])
+            self.assertEqual(migrations.table_columns(db, "mf_tickets"), [])
+            self.assertEqual(migrations.upgrade(db), ["0001_initial", "0002_statuses", "0003_retire_old", "0004_add_note"])
+            self.assertEqual(names(), {"open": "Open"})
         with self.assertRaises(ValueError):                               # NOT NULL without a default
-            orm.make_migration([StatusV2, TicketV3], path=d)
-        # a list of Migration objects takes down= too
-        steps = [migrations.Migration("9001_py", migrations.RunPython(lambda db: StatusV2.objects.using(db).create(code="x", name="X")),
-                               down=[migrations.RunSQL("DELETE FROM mf_statuses WHERE code = 'x'")])]
+            orm.make_migration([StatusV2, TicketV3])
+        # a migration is plain Python: it can use the models, through the database it is given
+        steps = [migrations.Migration("9001_py", lambda db: StatusV2.objects.using(db).create(code="x", name="X"),
+                                      down=lambda db: db.execute("DELETE FROM mf_statuses WHERE code = 'x'"))]
         self.assertEqual(migrations.upgrade(db, steps), ["9001_py"])
         self.assertEqual(names()["x"], "X")
         self.assertEqual(migrations.downgrade(db, steps), ["9001_py"])
         self.assertNotIn("x", names())
         clear()
-
-    def test_migration_file_edited_into_a_rename(self):
-        db = self.db
-        for tname in ("mf_ix", "hayabusa_migrations"):
-            if migrations.table_columns(db, tname):
-                db.execute("DROP TABLE %s" % db.dialect.quote(tname))
-        d = os.path.join(tempfile.mkdtemp(), "migrations")
-        orm.make_migration([IxV1], path=d)
-        migrations.upgrade(db, d)
-        IxV1.objects.create(a=1, b="x", name="keep")
-        path = orm.make_migration([IxV2], "two", d)
-        with open(path) as f:
-            up, down = f.read().split("down = [")
-        for want in ("orm.AddIndex(t_mf_ix, 'a'),", "orm.DropIndex('mf_ix', 'b'),", "orm.AlterColumn(t_mf_ix, 'a'),"):
-            self.assertIn(want, up)
-        # as generated, name -> title is a drop and an add: make it a rename in both directions
-        up = up.replace("    orm.CreateTables(t_mf_ix),\n", "").replace(
-            "orm.DropColumn('mf_ix', 'name')", "orm.RenameColumn('mf_ix', 'name', 'title')")
-        down = down.replace("    orm.CreateTables(t_mf_ix_old),\n", "").replace(
-            "orm.DropColumn('mf_ix', 'title')", "orm.RenameColumn('mf_ix', 'title', 'name')")
-        self.assertIn("RenameColumn", up)
-        self.assertIn("RenameColumn", down)
-        with open(path, "w") as f:
-            f.write(up + "down = [" + down)
-        self.assertIsNone(orm.make_migration([IxV2], path=d))            # the edited file still adds up to the models
-        self.assertEqual(migrations.upgrade(db, d), ["0002_two"])
-        self.assertEqual(IxV2.objects.get().title, "keep")
-        IxV2.objects.create(a=2 ** 40).delete()                           # the column is a BIGINT now
-        self.assertEqual(migrations.downgrade(db, d), ["0002_two"])
-        self.assertEqual(IxV1.objects.get().name, "keep")
-        self.assertEqual(migrations.downgrade(db, d, to="base"), ["0001_initial"])
-        self.assertEqual(migrations.table_columns(db, "mf_ix"), [])
-        self.assertEqual(migrations.upgrade(db, d), ["0001_initial", "0002_two"])
-        for tname in ("mf_ix", "hayabusa_migrations"):
-            db.execute("DROP TABLE %s" % db.dialect.quote(tname))
 
     def test_query_named_params(self):
         q = self.db.dialect.quote
@@ -643,39 +579,6 @@ class Suite:
         self.assertEqual(Loose.objects.using(self.db).sql()[0], 'SELECT t0.%s, t0.%s FROM %s t0' % (
             self.db.dialect.quote("id"), self.db.dialect.quote("name"), self.db.dialect.quote("loose_test")))
         other.close()
-
-    def test_preconditions(self):
-        db, q = self.db, self.db.dialect.quote
-        for tname in ("mf_pre", "hayabusa_migrations"):
-            if migrations.table_columns(db, tname):
-                db.execute("DROP TABLE %s" % q(tname))
-        orm.migrate([PRE], db)  # the database already has the table that 0001 creates
-        count = "SELECT COUNT(*) FROM %s" % q("mf_pre")
-        steps = [
-            migrations.Migration("0001_create", orm.CreateTables(PRE), down=[orm.DropTable("mf_pre")],
-                          pre=[migrations.Not(migrations.TableExists("mf_pre"))], on_fail="mark_ran"),
-            migrations.Migration("0002_later", migrations.RunSQL("SELECT nope"), pre=[lambda db: False], on_fail="skip"),
-            migrations.Migration("0003_fill", migrations.RunSQL("INSERT INTO %s (%s) VALUES (1)" % (q("mf_pre"), q("n"))),
-                          down=[migrations.RunSQL("DELETE FROM %s" % q("mf_pre"))],
-                          pre=[migrations.ColumnExists(PRE, "n"), migrations.SQLCheck(count, 0)]),
-            migrations.Migration("0004_halt", migrations.RunSQL("SELECT nope"), pre=[migrations.SQLCheck(count, 0)]),
-        ]
-        self.assertEqual(migrations.upgrade(db, steps[:3]), ["0001_create", "0003_fill"])
-        self.assertEqual(migrations.upgrade(db, steps[:3]), [])                      # 0002 stays pending
-        self.assertEqual(list(migrations.upgrade(db, steps[:3], dry_run=True)), ["0002_later"])
-        self.assertEqual(db.query_value(count), 1)
-        with self.assertRaises(migrations.PreconditionFailed):
-            migrations.upgrade(db, steps)
-        self.assertNotIn("0004_halt", migrations._applied(db))
-        self.assertEqual(migrations.downgrade(db, steps, dry_run=True, to="base"),
-                         {"0003_fill": ["DELETE FROM %s" % q("mf_pre")], "0001_create": []})
-        self.assertEqual(migrations.downgrade(db, steps, to="base"), ["0003_fill", "0001_create"])
-        self.assertEqual(db.query_value(count), 0)                     # the table 0001 never made is kept
-        self.assertEqual(migrations._applied(db), {})
-        with self.assertRaises(ValueError):
-            migrations.Migration("x", on_fail="warn")
-        for tname in ("mf_pre", "hayabusa_migrations"):
-            db.execute("DROP TABLE %s" % q(tname))
 
     def test_transactions(self):
         with self.assertRaises(RuntimeError):
@@ -921,19 +824,9 @@ class GeneratedSQL(unittest.TestCase):
 
     def test_migration_sql(self):
         my, ms, ora = (Database(u) for u in ("mysql://u:p@h/d", "mssql://u:p@h/d", "oracle://u:p@h/d"))
-        self.assertEqual(orm.RenameColumn(ParentV1, "title", "label").sql(ms),
-                         ["EXEC sp_rename N'mig_parents.title', N'label', N'COLUMN'"])
-        self.assertEqual(orm.RenameColumn(ParentV1, "title", "label").sql(my),
-                         ["ALTER TABLE `mig_parents` RENAME COLUMN `title` TO `label`"])
-        self.assertEqual(orm.AlterColumn(ParentV3, "label").sql(my),
-                         ["ALTER TABLE `mig_parents` MODIFY COLUMN `label` VARCHAR(100) NULL"])
-        self.assertEqual(orm.AlterColumn(ParentV3, "label").sql(ms),
-                         ["ALTER TABLE [mig_parents] ALTER COLUMN [label] NVARCHAR(100) NULL"])
-        self.assertEqual(orm.AlterColumn(ParentV3, "label").sql(ora),
-                         ['ALTER TABLE "mig_parents" MODIFY ("label" VARCHAR2(100 CHAR) NULL)'])
-        self.assertEqual(orm.RenameTable("a", "b").sql(my), ["RENAME TABLE `a` TO `b`"])
-        self.assertEqual(orm.DropColumn("t", "c").sql(ms), ["DROP INDEX IF EXISTS [ix_t_c] ON [t]",
-                                                            "ALTER TABLE [t] DROP COLUMN [c]"])
+        self.assertEqual(orm._drop_column_sql(orm._dialect(ms), "t", "c"),
+                         ["DROP INDEX IF EXISTS [ix_t_c] ON [t]", "ALTER TABLE [t] DROP COLUMN [c]"])
+        self.assertEqual(orm._drop_column_sql(orm._dialect(my), "t", "c"), ["ALTER TABLE `t` DROP COLUMN `c`"])
         sql, _ = Author.objects.using(ms).annotate(n=Count("books")).order_by("-n")[:5].sql()
         self.assertIn("GROUP BY t0.[id], t0.[name]", sql)
         self.assertIn("ORDER BY COUNT(t1.[id]) DESC OFFSET 0 ROWS FETCH NEXT 5 ROWS ONLY", sql)
