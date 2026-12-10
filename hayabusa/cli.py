@@ -355,7 +355,7 @@ def main(argv=None):
                 makemigrations(rest, _databases(module, only))
             else:
                 sys.exit(__doc__.strip())
-        except (ValueError, db.DatabaseError, migrations.PreconditionFailed) as e:  # a clear refusal, not a traceback
+        except (ValueError, NotImplementedError, db.DatabaseError) as e:  # a clear refusal, not a traceback
             sys.exit("hayabusa %s: %s" % (args[0], e))
     else:
         sys.exit(__doc__.strip())

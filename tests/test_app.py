@@ -815,7 +815,9 @@ class ScaffoldTests(unittest.TestCase):
             self.assertEqual(out.returncode, code, out.stdout + out.stderr)
             return out.stdout + out.stderr
 
-        self.assertIn("apply the pending migrations first", run("makemigrations", code=1))   # new ships 0001_initial.py
+        out = run("makemigrations", code=1)                                # new ships migrations/0001_initial.py
+        self.assertIn("apply the pending migrations first", out)
+        self.assertNotIn("Traceback", out)
         self.assertIn("not applied", run("migrate", "check", code=1))
         self.assertIn("would apply 0001_initial", run("migrate", "--dry-run"))
         self.assertIn("applied 0001_initial", run("migrate"))
