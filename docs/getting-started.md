@@ -52,7 +52,7 @@ hayabusa dev         # one worker, debug on, restarts when a .py file changes
 ```
 mysite/
   app.py              routes, middleware, and the `app.listen()` entry point
-  models.py           the database, the ORM models, and db.bind() for them
+  models.py           the database, the models, and db.bind() for them
   templates/
     base.html         the page frame, with {% block %} regions
     index.html        extends base.html
@@ -69,17 +69,19 @@ The generated `models.py` opens the database and binds the models to it:
 ```python
 import os
 
-from hayabusa.db import Database, DateTime, Model, Text
+from datetime import datetime
+
+from hayabusa.db import Database, Model, col
 
 db = Database(os.environ.get("DATABASE_URL", "sqlite:///app.db"))
 
 
 class Note(Model):
-    text = Text(max_length=500)
-    created = DateTime(auto_now_add=True)
+    text: str = col(max_length=500)
+    created: datetime = col(auto_now_add=True)
 
 
-db.bind([Note])
+db.bind(Note)
 ```
 
 The generated `app.py` is a complete small site: a page that lists notes from the database and a form that adds one.
@@ -102,7 +104,7 @@ app.static("/static", "static")
 @app.get("/")
 @threaded
 def index(c):
-    return c.render("index.html", notes=Note.order_by("-id")[:50])
+    return c.render("index.html", notes=Note.where().order(-Note.id).limit(50).all())
 
 
 @app.post("/notes")

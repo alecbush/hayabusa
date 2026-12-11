@@ -505,7 +505,7 @@ def _annotation(a, cls):
         a = a.__forward_arg__
     if isinstance(a, str):
         try:
-            a = eval(a, dict(vars(sys.modules[cls.__module__])), dict(vars(cls)))
+            a = eval(a, dict(vars(sys.modules.get(cls.__module__, typing))), dict(vars(cls)))  # no module: exec'd code
         except NameError:
             m = _FWD.fullmatch(a.replace(" ", ""))
             if m is None:

@@ -346,6 +346,8 @@ class Suite:
         self.assertEqual(T(B.where(B.title.iexact("zig"))), ["Zig"])
         self.assertEqual(T(B.where(B.title.in_(["Zig", "nope"]))), ["Zig"])
         self.assertEqual(T(B.where(B.title.in_([]))), [])
+        bobs = Author.where(name="Bob").select(Author.id)                            # a subquery; params stay in order
+        self.assertEqual(T(B.where(B.price < 100, B.author_id.in_(bobs), B.title != "x")), ["Zig"])
         self.assertEqual(T(B.where(B.published != None)), ["Go 100%"])  # noqa: E711
         self.assertEqual(T(B.where(B.published.is_null(False))), ["Go 100%"])
         self.assertEqual(T(B.where(B.pages.between(50, 150))), ["Go 100%"])

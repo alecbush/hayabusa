@@ -875,7 +875,7 @@ Installed as the `hayabusa` console script; also `python -m hayabusa`. Invalid u
 | `hayabusa migrate down [REV] [--sql]` | Revert the last migration, or back to `REV` (`REV` stays applied; `base` reverts all). |
 | `hayabusa migrate check` | Exit 1 if `models.py`, `migrations/` and the database disagree; prints `up to date` otherwise. |
 
-The migration commands run in the project folder and need `models.py` defining `db = Database(url)` with `db.bind([...])` (see the ORM section). Production needs no CLI: run `python app.py`.
+The migration commands run in the project folder and need `models.py` defining `db = Database(url)` with `db.bind(...)` (see [api-db.md](api-db.md)). Production needs no CLI: run `python app.py`.
 
 ## Pitfalls
 

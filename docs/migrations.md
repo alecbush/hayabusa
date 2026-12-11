@@ -17,7 +17,7 @@ hayabusa migrate --sql               # prints the statements, runs nothing
 hayabusa migrate check               # exit 1 if models, files and database disagree: for CI
 ```
 
-The commands expect the layout `hayabusa new` creates: `models.py` defines `db = Database(url)` and binds the models with `db.bind([...])`. A generated file looks like this:
+The commands expect the layout `hayabusa new` creates: `models.py` defines `db = Database(url)` and binds the models with `db.bind(...)`. A generated file looks like this:
 
 ```python
 """add_slug"""
@@ -83,7 +83,7 @@ down = None  # one-way: nothing records which tickets moved
 
 If a reference is not moved, the database's foreign keys decide: `RESTRICT` and `NO ACTION` refuse the delete and the migration rolls back. With `CASCADE`, PostgreSQL, MySQL, SQL Server and Oracle delete the referencing rows. SQLite refuses, because migrations there check foreign keys at the end.
 
-The same in Python, with the ORM. `RunPython(fn)` calls `fn(db)` inside the migration's transaction:
+The same in Python, with the models. `RunPython(fn)` calls `fn(db)` inside the migration's transaction:
 
 ```python
 from hayabusa import db
@@ -91,8 +91,8 @@ from models import Status, Ticket
 
 
 def retire_legacy(db):
-    Ticket.using(db).filter(status_id="legacy").update(status_id="closed")
-    Status.using(db).filter(code="legacy").delete()
+    Ticket.using(db).where(status_id="legacy").update(status_id="closed")
+    Status.using(db).where(code="legacy").delete()
 
 
 up = [db.RunPython(retire_legacy)]
@@ -101,7 +101,7 @@ down = None
 
 Query through the `db` you are given. The models are imported as they are when the migration runs, so a migration that uses a column a later model drops stops working. Use `RunSQL` for a migration that has to keep running on new databases for years.
 
-`RunSQL` takes named parameters as `db.execute()` does (see [Raw SQL](database.md#raw-sql)). Give a per-database statement where the SQL differs: `RunSQL({"postgresql": "...", "*": "..."})`. A row with an explicit value in an auto-increment column works on SQLite and MySQL; PostgreSQL does not advance its sequence past it, and SQL Server refuses it. Give lookup tables a primary key you assign (a code, or `Int(primary_key=True)`).
+`RunSQL` takes named parameters as `db.sql()` does (see [Native SQL](database.md#native-sql)). Give a per-database statement where the SQL differs: `RunSQL({"postgresql": "...", "*": "..."})`. A row with an explicit value in an auto-increment column works on SQLite and MySQL; PostgreSQL does not advance its sequence past it, and SQL Server refuses it. Give lookup tables a primary key you assign (a code, or `code: str = col(max_length=20, primary_key=True)`).
 
 ## Preconditions
 

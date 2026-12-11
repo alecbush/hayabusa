@@ -8,7 +8,7 @@ Run `hayabusa skill` in a project to install the agent skill below into `.claude
 
 - [SKILL.md](hayabusa/skill/SKILL.md): rules, app shape, pitfalls; read first
 - [Core API](hayabusa/skill/api-core.md): Hayabusa, routing, context, requests, responses, static files, threading, WebSockets, server, testing, CLI
-- [ORM API](hayabusa/skill/api-db.md): Database, query builder, models, queries, upserts, transactions, migrations
+- [Database API](hayabusa/skill/api-db.md): Database, models by annotation, queries with column objects, native SQL, upserts, transactions, migrations
 - [Schemas, templates, middleware API](hayabusa/skill/api-schema-templates-middleware.md)
 
 ## Guides

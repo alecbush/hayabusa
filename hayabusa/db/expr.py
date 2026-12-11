@@ -79,8 +79,8 @@ class Node:
         return Order(self, False)
 
     def in_(self, values):
-        """Book.id.in_([1, 2, 3]); an empty list matches nothing"""
-        return In(self, list(values))
+        """Book.id.in_([1, 2, 3]); an empty list matches nothing. A query that selects one column is a subquery."""
+        return In(self, values if hasattr(values, "_compile") else list(values))
 
     def between(self, low, high):
         return Between(self, low, high)
@@ -228,6 +228,10 @@ class In(Node):
 
     def _sql(self, c):
         left, f = c.side(self.lhs)
+        if hasattr(self.values, "_compile"):
+            sub = self.values._comp()
+            sub.params = c.params  # one list: the subquery's placeholders number on from the outer query's
+            return "%s IN (%s)" % (left, self.values._compile(sub)[0])
         if not self.values:
             return c.dia.empty_false()
         return "%s IN (%s)" % (left, ", ".join(c.value(v, f) for v in self.values))

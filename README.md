@@ -184,22 +184,24 @@ def order(c):
 ### ORM
 
 ```python
-from hayabusa.db import Database, Decimal, ForeignKey, migrate, Model, Text
+from decimal import Decimal
+from hayabusa.db import Database, Model, col, migrate, ref
 
 db = Database("postgresql://app:secret@db/app")  # or sqlite:///app.db, mysql://, mssql://, oracle://
 
 class Author(Model):
-    name = Text(max_length=100)
+    name: str = col(max_length=100)
 
 class Book(Model):
-    title = Text(max_length=200, index=True)
-    price = Decimal(10, 2)
-    author = ForeignKey(Author, related_name="books")
+    title: str = col(max_length=200, index=True)
+    price: Decimal = col(digits=10, places=2)
+    author: Author = ref(backref="books")
 
-db.bind([Author, Book])                              # these models use db
+db.bind(Author, Book)                                # these models use db
 migrate(db.models)
 
-Book.filter(price__lt=20, author__name__icontains="ann").select_related("author").order_by("-price")[:10]
+Book.where(Book.price < 20, Book.author.name.icontains("ann")).include(Book.author).order(-Book.price).limit(10).all()
+db.sql("SELECT title FROM books WHERE price < :max", max=20).all()      # native SQL, rows as dicts
 ```
 
 ### Schemas
