@@ -17,7 +17,9 @@
 Templates are trusted code (expressions run as Python): never build one from user input. Values are
 escaped on output, so user *data* is safe to pass in.
 """
+import builtins
 import json
+import keyword
 import os
 import re
 
@@ -34,12 +36,17 @@ class TemplateError(Exception):
     pass
 
 
+_SPECIAL = re.compile("[&<>\"']").search
+
+
 def _e(v):
     if type(v) is int:
         return str(v)
-    # html.escape(str(v)) written out: one call less on the hottest path of a render
-    return (str(v).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-            .replace('"', "&quot;").replace("'", "&#x27;"))
+    s = str(v)
+    if _SPECIAL(s) is None:  # most values need no escaping: one scan instead of five replaces
+        return s
+    # html.escape(s) written out: one call less on the hottest path of a render
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;").replace("'", "&#x27;")
 
 
 def _json(v):
@@ -93,8 +100,20 @@ def template(src, name="template"):
         code = compile("\n".join(lines), "<%s>" % name, "exec")
     except SyntaxError as e:
         raise TemplateError("%s: %s in %r" % (name, e.msg, (e.text or "").strip())) from None
+    body = "".join("\n    " + ln for ln in lines) + "\n    return ''.join(_o)"
+    fns = {}  # value names, in the order given -> the template as a function taking them, compiled on first use
 
     def render(**ctx):
+        # the same code as a function body: its names are locals, which Python reads faster than the globals
+        # of exec(); values with names a parameter cannot have fall back to exec()
+        names = tuple(ctx)
+        fn = fns.get(names)
+        if fn is None and len(fns) < 64 and all(n.isidentifier() and not keyword.iskeyword(n) and n != "_e" for n in names):
+            g = {"_e": _e, "__builtins__": builtins}
+            exec(compile("def _t(%s):%s" % (", ".join(names), body), "<%s>" % name, "exec"), g)
+            fn = fns[names] = g["_t"]
+        if fn is not None:
+            return fn(**ctx)
         ctx["_e"] = _e
         exec(code, ctx)
         return "".join(ctx["_o"])

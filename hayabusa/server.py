@@ -70,9 +70,22 @@ try:
         return _orjson.dumps(o, default=_json_default)
 except ImportError:
     _enc = _jsonlib.JSONEncoder(separators=(",", ":"), ensure_ascii=False, default=_json_default).encode
+    from json.encoder import c_make_encoder as _c_enc, encode_basestring as _enc_str
 
-    def _dumps(o):
-        return _enc(o).encode()
+    if _c_enc is None:
+        def _dumps(o):
+            return _enc(o).encode()
+    else:
+        # JSONEncoder.encode() builds this C encoder anew on every call; built once it is 3x faster. It has no
+        # circular-reference check (that needs a fresh dict per call), so on RecursionError the stdlib encoder
+        # runs again to raise what it would have: ValueError for a cycle, RecursionError for deep nesting.
+        _cenc = _c_enc(None, _json_default, _enc_str, None, ":", ",", False, False, True)
+
+        def _dumps(o):
+            try:
+                return "".join(_cenc(o, 0)).encode()
+            except RecursionError:
+                return _enc(o).encode()
 
 try:  # optional Rust fast path (pip install hayabusa-core); HAYABUSA_CORE=0 turns it off
     if os.environ.get("HAYABUSA_CORE") == "0":
@@ -209,6 +222,9 @@ def _date_hdr():
         _date[0] = now
         _date[1] = b"\r\nDate: " + time.strftime("%a, %d %b %Y %H:%M:%S GMT", time.gmtime(now)).encode() + b"\r\n\r\n"
     return _date[1]
+
+
+_date_hdr()  # never empty: _fast reads _date[1] without calling this
 
 
 def _error(status, close=True):
@@ -796,10 +812,12 @@ class Hayabusa:
             for mm in ([m] if m != "ALL" else ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "QUERY"]):
                 mb = mm.encode()
                 if rx is None:
-                    static.setdefault((mb, p.encode()), (fn, self._mws_for(p)))
+                    static.setdefault((mb, p.encode()), (fn, self._mws_for(p), p))
                 else:
                     dynamic.setdefault(mb, []).append((rx, fn))
-        self._frozen = (static, dynamic, bool(self._mws))
+        # targets that are exactly a static path: no query, no %-escape to decode first
+        exact = {k: v for k, v in static.items() if b"%" not in k[1] and b"?" not in k[1]}
+        self._frozen = (static, dynamic, bool(self._mws), exact)
         self._pooled = {fn for _, _, fn in self._routes if getattr(fn, "_threaded", self.threaded)}
         return self._frozen
 
@@ -824,7 +842,10 @@ class Hayabusa:
 
     def _dispatch(self, method, target):
         """-> (handler, middleware tuple, path str, raw query str, params dict)"""
-        static, dynamic, has_mw = self._frozen or self._freeze()
+        static, dynamic, has_mw, exact = self._frozen or self._freeze()
+        hit = exact.get((method, target))
+        if hit is not None:
+            return hit[0], hit[1], hit[2], "", {}
         q = target.find(b"?")
         if q >= 0:
             raw, query = target[:q], target[q + 1:].decode("latin-1")
@@ -847,7 +868,9 @@ class Hayabusa:
         fn, mws, path, query, params = route
         c = Context(Req(method.decode(), path, query, head, body, params), self)
         try:
-            res = self._chain(c, mws, 0, fn) if mws else _norm(fn(c))
+            res = self._chain(c, mws, 0, fn) if mws else fn(c)
+            if type(res) is not tuple:
+                res = _norm(res)
         except HTTPException as e:
             msg = e.message if e.message is not None else _REASON.get(e.status, b"Error").decode()
             res = (e.status, msg.encode(), e.ctype)
@@ -896,6 +919,10 @@ class Hayabusa:
             status, rbody, ctype, extra = self._run(route, method, head, body)
             if self.access_log:
                 self._logbuf.append(b"%s %s %d %d\n" % (method, target, status, len(rbody) if type(rbody) is bytes else 0))
+            if type(rbody) is bytes and status >= 200 and status != 204 and status != 304 and not self._stop_flag[0]:
+                # _respond() for the common case, written out (Fast never passes HEAD); the loop keeps _date current
+                return b"%s\r\nContent-Length: %d%s%s%s" % (
+                    _PREFIX.get((status, ctype)) or _prefix(status, ctype), len(rbody), extra, _date[1], rbody)
             res = self._respond(method, b"HTTP/1.1", self._stop_flag[0], status, rbody, ctype, extra)
             return res[0] if res[1] is None and not res[3] else res
         except Exception:  # e.g. a handler returned a malformed response: lose this connection, not the worker
@@ -1298,6 +1325,7 @@ class Hayabusa:
                 hub.drain()
             events = sel.select(0.25 if stopping else 1.0)
             now = time.monotonic()
+            _date_hdr()  # once per wakeup: the fast path reads _date[1] as it is
             for key, ev in events:
                 st = key.data
                 if type(st) is _Peer:

@@ -51,6 +51,22 @@ For scale, Node.js 22 with its built-in `http` module and two `cluster` workers 
 
 The `@threaded` row beats the inline pure-Python row on the template route. Rendering then runs on a pool thread while the event loop reads and writes sockets, and those system calls do not hold the interpreter lock.
 
+### How close to the limit
+
+`bench/python/limit.py` measures the most requests per second this harness can count, and how close Hayabusa with the Rust core comes to it. It serves the exact bytes Hayabusa sends from `bench/python/ceiling.c`, a C server that does no HTTP or framework work at all, under the same pinning and `wrk` settings. One run, on a later virtual machine of the same kind as the table above:
+
+| Route | hayabusa + Rust core | ceiling | hayabusa / ceiling | CPU busy at the ceiling, server / `wrk` | Python per request | C server busy for as long as that Python | 5 × hayabusa |
+|---|---:|---:|---:|---|---:|---:|---:|
+| `/text` | 224,796 | 298,353 | 75% | 97% 98% / 97% 97% | 1.2 µs | 298,353 | 1,123,980 |
+| `/json` | 197,943 | 296,768 | 66% | 94% 94% / 98% 98% | 1.6 µs | 281,789 | 989,715 |
+| `/html` | 65,646 | 283,736 | 23% | 90% 92% / 99% 97% | 9.6 µs | 104,794 | 328,230 |
+
+- **The ceiling is the load generator.** At about 290,000 requests per second the two CPUs that run `wrk` are fully busy, whatever the server does. No server can show more than that here, so on `/text` and `/json` Hayabusa can still gain at most 33% and 50%.
+- **On `/html` the limit is Python.** Rendering the 20-row template takes 9.6 µs of Python per request. A C server that only waits that long per request does 104,794, so no server that runs this template in Python can do more on two cores. Below that, the gap is the event loop and the cold caches of a busy server.
+- **Five times the throughput is out of reach on every route.** It is above the ceiling on all three.
+
+The same session measured the Rust-core rows before and after the changes that made the request path shorter (fewer calls per request, a JSON encoder built once, templates compiled to functions): 163,377 → 223,543 on `/text`, 127,816 → 194,838 on `/json`, and 54,793 → 64,224 on `/html`. Without the core: 96,498 → 105,664, 78,817 → 94,501, and 45,498 → 49,059. The table above predates them.
+
 ### What was measured
 
 Every app serves the same three routes (`bench/python/common.py`):
