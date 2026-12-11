@@ -58,7 +58,8 @@ def _json(v):
 try:  # the Rust core's escape() gives the same text faster; HAYABUSA_CORE=0 turns it off, as in the server
     if os.environ.get("HAYABUSA_CORE") == "0":
         raise ImportError
-    from hayabusa_core import escape as _e_native
+    import hayabusa_core
+    _e_native = getattr(hayabusa_core, "escape", None)
 except ImportError:
     _e_native = None
 _escape = _e_native or _e  # the one compiled templates call as _e

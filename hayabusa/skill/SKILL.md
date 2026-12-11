@@ -82,4 +82,4 @@ Do not pass `Host` or `Content-Length` headers to it. Use it in unit tests and t
 
 ## Debugging a hang
 
-`worker N is not responding` means an inline handler blocked for 30 s. Since 0.1.1 the worker prints every thread's stack to stderr just before it is killed: the frame at the top of the handler's thread is the blocking line. Move that work behind `@threaded`. Tune with `app.listen(worker_timeout=...)` (0 disables the watchdog).
+`worker N is not responding` means an inline handler blocked for 30 s. Since 0.2.0 the worker prints every thread's stack to stderr just before it is killed: the frame at the top of the handler's thread is the blocking line. Move that work behind `@threaded`. Tune with `app.listen(worker_timeout=...)` (0 disables the watchdog).

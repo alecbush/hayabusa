@@ -90,8 +90,9 @@ except ImportError:
 try:  # optional Rust fast path (pip install hayabusa-core); HAYABUSA_CORE=0 turns it off
     if os.environ.get("HAYABUSA_CORE") == "0":
         raise ImportError
-    from hayabusa_core import Fast as _Fast
-    from hayabusa_core import unmask as _unmask_native
+    import hayabusa_core as _core
+    _Fast = _core.Fast
+    _unmask_native = getattr(_core, "unmask", None)  # an older core lacks the newer functions: use Python for them
 except ImportError:
     _Fast = _unmask_native = None
 
