@@ -654,7 +654,8 @@ class ServerTests(unittest.TestCase):
         self.assertLess(time.time() - t1, 0.5)
         for t in ts:
             t.join()
-        self.assertEqual(results, [(200, b"slow")] * 8)
+        with open(self.err, errors="replace") as f:
+            self.assertEqual(results, [(200, b"slow")] * 8, "the server printed:\n" + f.read()[-3000:])
         self.assertLess(time.time() - t0, 3)                         # 8 x 1 s of sleep, overlapped
 
     def test_threaded_pipelining_keeps_order(self):
