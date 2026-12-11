@@ -610,16 +610,19 @@ class ServerTests(unittest.TestCase):
         self.port = free_port()
         self.mark = os.path.join(self.dir, "blocked.pid")
         script = write(self.dir, "srv.py", SERVER)
-        self.proc = subprocess.Popen([sys.executable, script, str(self.port), str(self.workers), self.mark],
-                                     env=dict(os.environ, **self.env), stderr=subprocess.DEVNULL,
-                                     creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if WIN else 0)
+        self.err = os.path.join(self.dir, "stderr.log")
+        with open(self.err, "wb") as err:
+            self.proc = subprocess.Popen([sys.executable, script, str(self.port), str(self.workers), self.mark],
+                                         env=dict(os.environ, **self.env), stderr=err,
+                                         creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if WIN else 0)
         for _ in range(100):
             try:
                 if self.get("/ping")[1] == b"pong":
                     return
             except OSError:
                 time.sleep(0.1)
-        self.fail("server did not start")
+        with open(self.err, errors="replace") as f:
+            self.fail("server did not start; it printed:\n" + f.read()[-3000:])
 
     def tearDown(self):
         if self.proc.poll() is None:
