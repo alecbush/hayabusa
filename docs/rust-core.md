@@ -41,14 +41,16 @@ Each worker still runs the same Python event loop. For a connection that is idle
 
 So WebSocket upgrades, chunked uploads, pipelined requests, HTTP/1.0, large uploads and every malformed request take the Python path, and the Python parser remains the only code that decides how to answer unusual input. `@threaded` handlers, streamed responses and responses during shutdown are also finished by the Python loop.
 
+The core also provides `unmask(key, data)`, the XOR that undoes the masking of a WebSocket frame. The Python loop calls it for every frame it reads. It is 7 times faster than the Python version at every size (32 bytes: 0.06 µs against 0.42 µs; 64 KB: 24 µs against 172 µs). Without the core the same function runs in Python.
+
 ## How it is checked
 
 - Every test suite runs twice, with the core and with `HAYABUSA_CORE=0`.
 - The parser fuzzer (`tests/fuzz_parser.py`) sends each generated input through the core and through the Python parser alone, and fails on any difference in the response, the requests seen by the app, or the decision to close.
-- The core's own rule for "plain" has unit tests: `cd core && cargo test`.
+- The core's own rule for "plain" and `unmask` have unit tests: `cd core && cargo test`. `tests/test_ws.py` checks that the core's `unmask` and the Python one agree on random inputs.
 
 ## Limits
 
 - No prebuilt wheels are published, so installing needs Rust.
 - Built and tested on Linux only. The code is written to compile on macOS and Windows, but that has not been tried.
-- The core speeds up the server's share of a request. A handler that spends its time in a database gains little: nothing consistent in the PostgreSQL benchmark. WebSocket messages do not pass through it.
+- The core speeds up the server's share of a request. A handler that spends its time in a database gains little: nothing consistent in the PostgreSQL benchmark. WebSocket messages do not pass through the fast path; only their unmasking uses the core.

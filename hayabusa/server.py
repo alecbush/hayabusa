@@ -91,8 +91,9 @@ try:  # optional Rust fast path (pip install hayabusa-core); HAYABUSA_CORE=0 tur
     if os.environ.get("HAYABUSA_CORE") == "0":
         raise ImportError
     from hayabusa_core import Fast as _Fast
+    from hayabusa_core import unmask as _unmask_native
 except ImportError:
-    _Fast = None
+    _Fast = _unmask_native = None
 
 log = logging.getLogger("hayabusa")
 if not log.handlers:
@@ -1681,6 +1682,12 @@ def _ws_frame(op, payload):
 
 
 def _unmask(mask, data):
+    if _unmask_native is not None:
+        return _unmask_native(mask, data)
+    return _unmask_py(mask, data)
+
+
+def _unmask_py(mask, data):  # what the Rust core's unmask() does; tests keep the two equal
     if not data:
         return data
     n = len(data)  # XOR as one big integer: ~100x faster than a Python byte loop

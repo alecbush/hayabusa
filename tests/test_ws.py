@@ -87,6 +87,21 @@ def room(c):
 
 
 # ---------------------------------------------------------------- minimal client
+class UnmaskTests(unittest.TestCase):
+    """the Rust core's unmask() must equal the Python one for every input"""
+
+    def test_core_equals_python(self):
+        from hayabusa import server
+        if server._unmask_native is None:
+            self.skipTest("hayabusa-core is not installed or HAYABUSA_CORE=0")
+        rnd = __import__("random").Random(1)
+        for n in [0, 1, 2, 3, 4, 5, 7, 8, 9, 125, 126, 127, 65535, 65536, 65537] + [rnd.randrange(300) for _ in range(300)]:
+            mask, data = rnd.randbytes(4), rnd.randbytes(n)
+            self.assertEqual(server._unmask_native(mask, data), server._unmask_py(mask, data), n)
+        with self.assertRaises(ValueError):
+            server._unmask_native(b"abc", b"x")
+
+
 class Client:
     def __init__(self, path, headers=None, port=PORT, key=None, raw_response=False):
         self.s = socket.create_connection(("127.0.0.1", port), timeout=5)

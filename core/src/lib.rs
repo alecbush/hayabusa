@@ -5,13 +5,15 @@
 //! sends the bytes the handler returns. Everything else is handed back to the Python loop untouched,
 //! so Python's parser stays the only place that decides how to answer unusual or malformed input.
 //!
+//! `unmask(key, data)` is the WebSocket masking XOR, for the frames the Python loop reads.
+//!
 //! Returns:
 //!   None    the request was answered in full
 //!   bytes   what was read (b"" = the peer closed); the caller continues as if it had called recv()
 //!   other   whatever the handler returned that was neither bytes nor None, or
 //!           (unsent bytes, None, False, False) when the socket took only part of the response
 //! Raises what recv()/send() would: BlockingIOError, InterruptedError, OSError.
-use pyo3::exceptions::PyOSError;
+use pyo3::exceptions::{PyOSError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use std::io::{ErrorKind, Read, Write};
@@ -164,14 +166,39 @@ impl Fast {
     }
 }
 
+/// out = data XOR key, the key repeated (RFC 6455 5.3).
+fn xor_key(key: [u8; 4], data: &[u8], out: &mut [u8]) {
+    for (i, (o, b)) in out.iter_mut().zip(data).enumerate() {
+        *o = b ^ key[i & 3];
+    }
+}
+
+/// XOR `data` with the 4-byte WebSocket masking key, repeated.
+#[pyfunction]
+fn unmask<'py>(py: Python<'py>, mask: &[u8], data: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
+    let key: [u8; 4] = mask.try_into().map_err(|_| PyValueError::new_err("the masking key is 4 bytes"))?;
+    PyBytes::new_with(py, data.len(), |out| {
+        xor_key(key, data, out);
+        Ok(())
+    })
+}
+
 #[pymodule]
 fn hayabusa_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<Fast>()
+    m.add_class::<Fast>()?;
+    m.add_function(wrap_pyfunction!(unmask, m)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::parse;
+
+    #[test]
+    fn xor_key_repeats_the_key() {
+        let mut out = [0u8; 6];
+        super::xor_key([1, 2, 3, 4], b"abcdef", &mut out);
+        assert_eq!(out, [b'a' ^ 1, b'b' ^ 2, b'c' ^ 3, b'd' ^ 4, b'e' ^ 1, b'f' ^ 2]);
+    }
 
     fn ok(b: &[u8]) -> bool {
         parse(b, 16384, 100, 1 << 20).is_some()
