@@ -1,6 +1,6 @@
 # Benchmarks
 
-Three benchmarks compare Hayabusa with other Python web frameworks: small HTTP routes, routes that query PostgreSQL, and WebSockets. The numbers come from one run of each on a shared virtual machine whose speed changes from hour to hour (between two runs of the HTTP benchmark most rows moved by less than 15%, and a few by far more: Flask on granian went from 17,478 to 27,980 requests per second on plain text). The three tables were measured on different virtual machines of the same kind, and their speeds differ: BlackSheep on asyncpg did 15,179 single-row reads per second on the machine of the PostgreSQL table and 21,303 in the run before it, and on plain text most other frameworks were 20 to 35% slower in the latest HTTP run than in the run before it, a few far more or not at all. Compare rows within a table, not across tables and not with numbers from elsewhere. Treat them as a ranking for these workloads, not as a promise for yours, and rerun them on your own hardware.
+Three benchmarks compare Hayabusa with other Python web frameworks: small HTTP routes, routes that query PostgreSQL, and WebSockets. The numbers come from one run of each, all three on the same shared virtual machine within a few hours. Its speed changes from hour to hour, and machines of the same kind differ: between two runs of the HTTP benchmark most rows moved by less than 15% and a few by far more (Flask on granian went from 17,478 to 27,980 requests per second on plain text), and on another machine of this kind most other frameworks were 20 to 35% faster on plain text than in the table below. Compare rows within a table, not across tables and not with numbers from elsewhere. Treat them as a ranking for these workloads, not as a promise for yours, and rerun them on your own hardware.
 
 ## Summary
 
@@ -9,7 +9,7 @@ Three benchmarks compare Hayabusa with other Python web frameworks: small HTTP r
 - **Against Django** (which ran without any middleware): about 7 times faster on text and JSON and 14 times faster on templates in pure Python; about 14 to 16 times and 18 times with the Rust core.
 - **`@threaded` handlers**, the kind that talk to a database, do 51,000 to 73,000 requests per second before the database's own time.
 - **PostgreSQL:** Hayabusa running raw SQL on psycopg is first on all three query routes (18,785 single-row reads per second against 15,249 for the fastest other framework). Its ORM does 4 to 5 times the work of Django's ORM and is ahead of the stacks that use asyncpg or psycopg directly, with no ORM.
-- **WebSockets:** Hayabusa echoes the most messages (262,385 per second against 216,818 for aiohttp). Broadcasting to rooms of 16 it delivers 1,408,635 messages per second with one worker, second to socketify (1,494,028), and 2,022,428 with two workers.
+- **WebSockets:** Hayabusa echoes the most messages (200,977 per second against 187,893 for aiohttp). Broadcasting to rooms of 16 it delivers 1,166,888 messages per second with one worker, second to socketify (1,342,832), and 1,491,556 with two workers.
 - **The Rust core matters for small HTTP responses only.** It doubles the text and JSON routes and adds 30% on the template route, no consistent gain on the PostgreSQL routes and nothing on WebSockets.
 
 ## HTTP routes
@@ -161,22 +161,22 @@ Messages per second (median of three runs) and 99th-percentile latency in millis
 
 | Framework | Server | echo, 2 workers | p99 ms | room of 16, 1 worker | p99 ms |
 |---|---|---:|---:|---:|---:|
-| **hayabusa** | built in | 262,385 | 0.5 | 1,408,635 | 1.3 |
-| aiohttp | gunicorn uvloop worker | 216,818 | 0.8 | 844,934 | 2.3 |
-| socketify | built in (C++) | 148,965 | 0.8 | 1,494,028 | 1.3 |
-| blacksheep | uvicorn | 140,880 | 1.0 | 380,218 | 5.1 |
-| fastapi | uvicorn | 132,337 | 1.3 | 348,880 | 5.1 |
-| starlette | uvicorn | 107,041 | 1.6 | 374,420 | 4.8 |
-| litestar | uvicorn | 88,078 | 1.2 | 363,750 | 5.5 |
-| sanic | built in | 65,520 | 2.1 | 202,944 | 8.2 |
-| tornado | built in | 47,311 | 37.0 | 29,044 (293 late) | 2.3 |
-| django channels | uvicorn | 14,432 | 6.5 | 9,318 | 133.2 |
+| **hayabusa** | built in | 200,977 | 0.7 | 1,166,888 | 1.8 |
+| aiohttp | gunicorn uvloop worker | 187,893 | 1.0 | 742,099 | 2.7 |
+| socketify | built in (C++) | 120,512 | 1.0 | 1,342,832 | 1.6 |
+| blacksheep | uvicorn | 110,538 | 1.5 | 321,068 | 6.0 |
+| starlette | uvicorn | 107,476 | 1.5 | 289,107 | 6.8 |
+| fastapi | uvicorn | 96,724 | 1.7 | 297,720 | 6.5 |
+| litestar | uvicorn | 88,326 | 2.0 | 285,744 | 7.0 |
+| sanic | built in | 50,236 | 2.5 | 162,154 | 9.7 |
+| tornado | built in | 35,953 | 32.7 | 24,592 (276 late) | 3.2 |
+| django channels | uvicorn | 25,212 | 5.4 | 5,966 | 243.5 |
 
-Hayabusa with the room spread over **2 workers** delivered 2,022,428 messages per second (p99 1.0 ms). The other frameworks keep rooms in the memory of one process, so two workers would need a broker such as Redis between them; Hayabusa relays between its own workers.
+Hayabusa with the room spread over **2 workers** delivered 1,491,556 messages per second (p99 1.5 ms). The other frameworks keep rooms in the memory of one process, so two workers would need a broker such as Redis between them; Hayabusa relays between its own workers.
 
 - **Echo:** Hayabusa is first, ahead of aiohttp and socketify.
 - **Room:** with one worker Hayabusa is second to socketify, whose publish/subscribe runs in C++, and ahead of the rest by a factor of 1.6 or more.
-- **Tornado** delivered every message, but unevenly: under this load it served a few connections again and again while others waited. "(293 late)" counts the messages that took longer than 2 seconds to come back, over the three runs.
+- **Tornado** delivered every message, but unevenly: under this load it served a few connections again and again while others waited. "(276 late)" counts the messages that took longer than 2 seconds to come back, over the three runs.
 - **Django Channels** used its in-memory channel layer. With the Redis layer that a multi-process deployment needs, it would be slower.
 
 ### What was measured
@@ -196,7 +196,7 @@ Latency is the time from sending a message to receiving one's own copy.
 - A run fails if an echo differs from what was sent, or if a room message reaches fewer than all 16 members. No framework failed.
 - uvicorn serves WebSockets with the `websockets` library (17.4). Django Channels is 4.3.2. No framework had per-message compression in use: the load generator does not offer it.
 - The Rust core plays no part: it handles plain HTTP requests only.
-- Echo numbers vary more between runs than the HTTP numbers do. FastAPI and Starlette run the same WebSocket code and differ by more than 20% here. Treat differences below a quarter as noise.
+- Echo numbers vary more between runs than the HTTP numbers do. FastAPI and Starlette run the same WebSocket code and differed by more than 20% in an earlier run. Treat differences below a quarter as noise.
 
 ## Caveats
 
