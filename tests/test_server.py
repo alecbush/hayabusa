@@ -612,7 +612,7 @@ class DatabaseTests(unittest.TestCase):
         orig = server._cgroup_cpu_limit
         try:
             server._cgroup_cpu_limit = lambda: 0.5
-            cpus = len(os.sched_getaffinity(0))
+            cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()  # as default_workers() counts
             self.assertEqual(server.default_workers(), min(2, cpus))
             server._cgroup_cpu_limit = lambda: 64.0
             self.assertEqual(server.default_workers(), cpus)  # quota above cores: cores win
@@ -740,6 +740,7 @@ class Recovery(unittest.TestCase):
                 x.close()
             _kill(pid)
 
+    @unittest.skipUnless(os.path.exists("/proc/self/stat"), "reads the worker's CPU time from /proc")
     def test_out_of_file_descriptors_does_not_spin(self):
         port = PORT + 4
         pid = os.fork()
