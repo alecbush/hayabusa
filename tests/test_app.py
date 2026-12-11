@@ -788,6 +788,24 @@ class SpawnSelectServerTests(ServerTests):
     env = {"HAYABUSA_SPAWN": "1", "HAYABUSA_SELECTOR": "select"}
 
 
+def _seqpacket_refused():
+    """a directory whose sitecustomize makes socketpair(SOCK_SEQPACKET) fail as it does on macOS"""
+    d = tempfile.mkdtemp()
+    write(d, "sitecustomize.py", "import socket\n_sp = socket.socketpair\n"
+          "def socketpair(family=socket.AF_UNIX, type=socket.SOCK_STREAM, proto=0):\n"
+          "    if type == getattr(socket, 'SOCK_SEQPACKET', None):\n"
+          "        raise OSError(43, 'Protocol not supported')\n"
+          "    return _sp(family, type, proto)\n"
+          "socket.socketpair = socketpair\n")
+    return d
+
+
+@unittest.skipIf(WIN, "Windows never uses SOCK_SEQPACKET")
+class NoSeqPacketServerTests(ServerTests):
+    """macOS defines SOCK_SEQPACKET but refuses it on Unix sockets: workers must still start and relay"""
+    env = {"PYTHONPATH": _seqpacket_refused()}
+
+
 class DatabaseForkTests(unittest.TestCase):
     @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
     def test_child_does_not_reuse_the_parents_connection(self):

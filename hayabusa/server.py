@@ -2193,6 +2193,12 @@ def serve(app, port=3000, host="0.0.0.0", workers=None, backlog=2048, worker_tim
     relay = None
     if workers > 1:  # a private channel between every pair of workers relays pub/sub messages
         seq = hasattr(socket, "SOCK_SEQPACKET") and os.name != "nt"  # reliable + keeps message boundaries
+        if seq:
+            try:  # macOS defines SOCK_SEQPACKET but refuses it on Unix sockets (EPROTONOSUPPORT)
+                for x in socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET):
+                    x.close()
+            except OSError:
+                seq = False
         mesh = [[None] * workers for _ in range(workers)]
         for i in range(workers):
             for j in range(i + 1, workers):
