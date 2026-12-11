@@ -31,6 +31,10 @@
 - **`workers=2` or more crashed at startup on macOS** (`Protocol not supported`): macOS defines `SOCK_SEQPACKET` but refuses it on Unix sockets. The relay between workers now falls back to the stream version that Windows uses.
 - A worker whose handler blocks prints every thread's stack before the watchdog kills it, and workers exit when the master has died.
 
+### Known issues
+
+- **Windows: a worker can stall in `accept()`.** With spawned workers sharing one listening socket, a worker's `accept()` sometimes blocks instead of raising `BlockingIOError`. Its loop then stops until the watchdog kills it, and the connections it held are reset. It shows up as an intermittent failure of `test_threaded_handlers_do_not_block_the_worker` in CI (about one run in three) and is not new in this release. Linux and macOS fork their workers and are not affected.
+
 ## 0.1.0
 
 First release.
