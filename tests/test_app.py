@@ -14,7 +14,7 @@ import time
 import unittest
 
 from hayabusa import Hayabusa, HTTPException, cli, threaded
-from hayabusa.db import Database, DbError
+from hayabusa.db import Database, DbError, Unavailable
 from hayabusa import middleware as mw
 from hayabusa.templates import TemplateError, Templates, template
 
@@ -810,8 +810,9 @@ class DatabaseForkTests(unittest.TestCase):
         except ImportError:
             self.skipTest("psycopg not installed (pip install -r requirements-dev.txt)")
         db = Database("postgresql://u@127.0.0.1:1/x")  # nothing listens on port 1
-        with self.assertRaises(psycopg.OperationalError):
+        with self.assertRaises(Unavailable) as cm:
             db.sql("select 1").run()
+        self.assertIsInstance(cm.exception.__cause__, psycopg.OperationalError)
         t0 = time.time()
         with self.assertRaises(DbError):
             db.sql("select 1").run()

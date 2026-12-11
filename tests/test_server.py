@@ -596,7 +596,7 @@ class Server(unittest.TestCase):
         self.assertGreaterEqual(oks, 4)  # every worker reconnects on its next request
 
 
-class Database(unittest.TestCase):
+class DatabaseTests(unittest.TestCase):
     @needs_pg
     def test_query_timeout_cancels_the_statement(self):
         db = Database("postgresql://postgres@127.0.0.1:5433/postgres?query_timeout=0.5")
