@@ -1407,8 +1407,6 @@ class Hayabusa:
                         st.s, st.fd, st.last = s, s.fileno(), now
                         conns.add(st)
                         sel.register(s, R, st)
-                        if os.name == "nt":
-                            break  # the shared listening socket of spawned workers can block in accept() once its queue is empty: one per wakeup, select() says it is ready
                     continue
                 s = st.s
                 if ev & W:
