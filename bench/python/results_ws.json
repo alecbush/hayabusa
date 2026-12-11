@@ -6,19 +6,19 @@
    "framework": "hayabusa",
    "server": "built in",
    "echo": {
-    "rate": 262385,
-    "p99": 0.505,
+    "rate": 201999,
+    "p99": 0.679,
     "late": 0
    },
    "room": {
     "1": {
-     "rate": 1408635,
-     "p99": 1.345,
+     "rate": 1151409,
+     "p99": 1.731,
      "late": 0
     },
     "2": {
-     "rate": 2022428,
-     "p99": 1.046,
+     "rate": 1416819,
+     "p99": 1.718,
      "late": 0
     }
    }
@@ -27,14 +27,14 @@
    "framework": "django channels",
    "server": "uvicorn",
    "echo": {
-    "rate": 14432,
-    "p99": 6.548,
+    "rate": 12641,
+    "p99": 12.809,
     "late": 0
    },
    "room": {
     "1": {
-     "rate": 9318,
-     "p99": 133.165,
+     "rate": 5502,
+     "p99": 255.937,
      "late": 0
     }
    }
@@ -43,14 +43,14 @@
    "framework": "fastapi",
    "server": "uvicorn",
    "echo": {
-    "rate": 132337,
-    "p99": 1.325,
+    "rate": 98918,
+    "p99": 1.656,
     "late": 0
    },
    "room": {
     "1": {
-     "rate": 348880,
-     "p99": 5.129,
+     "rate": 290296,
+     "p99": 6.705,
      "late": 0
     }
    }
@@ -59,14 +59,14 @@
    "framework": "starlette",
    "server": "uvicorn",
    "echo": {
-    "rate": 107041,
-    "p99": 1.58,
+    "rate": 81620,
+    "p99": 2.079,
     "late": 0
    },
    "room": {
     "1": {
-     "rate": 374420,
-     "p99": 4.834,
+     "rate": 289492,
+     "p99": 7.111,
      "late": 0
     }
    }
@@ -75,14 +75,14 @@
    "framework": "litestar",
    "server": "uvicorn",
    "echo": {
-    "rate": 88078,
-    "p99": 1.232,
+    "rate": 75184,
+    "p99": 2.074,
     "late": 0
    },
    "room": {
     "1": {
-     "rate": 363750,
-     "p99": 5.516,
+     "rate": 295124,
+     "p99": 6.466,
      "late": 0
     }
    }
@@ -91,14 +91,14 @@
    "framework": "blacksheep",
    "server": "uvicorn",
    "echo": {
-    "rate": 140880,
-    "p99": 1.023,
+    "rate": 95912,
+    "p99": 1.635,
     "late": 0
    },
    "room": {
     "1": {
-     "rate": 380218,
-     "p99": 5.068,
+     "rate": 318264,
+     "p99": 6.213,
      "late": 0
     }
    }
@@ -107,14 +107,14 @@
    "framework": "sanic",
    "server": "built in",
    "echo": {
-    "rate": 65520,
-    "p99": 2.1,
+    "rate": 50480,
+    "p99": 2.665,
     "late": 0
    },
    "room": {
     "1": {
-     "rate": 202944,
-     "p99": 8.171,
+     "rate": 166548,
+     "p99": 9.211,
      "late": 0
     }
    }
@@ -123,14 +123,14 @@
    "framework": "aiohttp",
    "server": "gunicorn uvloop worker",
    "echo": {
-    "rate": 216818,
-    "p99": 0.788,
+    "rate": 176208,
+    "p99": 1.018,
     "late": 0
    },
    "room": {
     "1": {
-     "rate": 844934,
-     "p99": 2.307,
+     "rate": 724004,
+     "p99": 2.734,
      "late": 0
     }
    }
@@ -139,15 +139,15 @@
    "framework": "tornado",
    "server": "built in",
    "echo": {
-    "rate": 47311,
-    "p99": 36.956,
+    "rate": 35942,
+    "p99": 42.644,
     "late": 0
    },
    "room": {
     "1": {
-     "rate": 29044,
-     "p99": 2.291,
-     "late": 293
+     "rate": 24831,
+     "p99": 3.374,
+     "late": 250
     }
    }
   },
@@ -155,15 +155,11 @@
    "framework": "socketify",
    "server": "built in (C++)",
    "echo": {
-    "rate": 148965,
-    "p99": 0.769,
-    "late": 0
+    "error": "called `Result::unwrap()` on an `Err` value: Os { code: 32, kind: BrokenPipe, message: \"Broken pipe\" }"
    },
    "room": {
     "1": {
-     "rate": 1494028,
-     "p99": 1.287,
-     "late": 0
+     "error": "no upgrade: HTTP/1.1 505 HTTP Version Not Supported"
     }
    }
   }
