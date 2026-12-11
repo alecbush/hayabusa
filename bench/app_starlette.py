@@ -1,13 +1,13 @@
 import jinja2
-from hayabusa import orm
+from hayabusa.db import Database, Int, Model, Text
 from common import TEMPLATE, ROWS
 from starlette.applications import Starlette
 from starlette.responses import PlainTextResponse, JSONResponse, HTMLResponse
 from starlette.routing import Route
-db = orm.Database("postgresql://postgres@127.0.0.1:5433/postgres")
-class Item(orm.Model):
+db = Database("postgresql://postgres@127.0.0.1:5433/postgres")
+class Item(Model):
     __table__ = "items"
-    name = orm.Text(); price = orm.Int()
+    name = Text(); price = Int()
 db.bind([Item])
 def items(n): return list(Item.objects.order_by("id")[:n].values())
 page = jinja2.Environment(autoescape=True).from_string(TEMPLATE)

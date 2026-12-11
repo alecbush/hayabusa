@@ -96,7 +96,7 @@ def not_found(c):
 
 @app.onError
 def on_error(err, c):
-    if isinstance(err, orm.DoesNotExist):
+    if isinstance(err, DoesNotExist):
         return c.json({"error": "not found"}, 404)
     raise err                         # anything else: the default 500
 ```

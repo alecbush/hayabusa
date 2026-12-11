@@ -55,9 +55,9 @@ os.environ["DATABASE_URL"] = "sqlite:///" + os.path.join(tempfile.mkdtemp(), "te
 
 from app import app          # noqa: E402
 from models import db        # noqa: E402
-from hayabusa import orm     # noqa: E402
+from hayabusa.db import migrate     # noqa: E402
 
-orm.migrate(db.models)
+migrate(db.models)
 ```
 
 ## The framework's own tests

@@ -1,21 +1,21 @@
-"""orm: a full ORM for hayabusa that targets PostgreSQL, MySQL/MariaDB, SQLite, SQL Server and Oracle.
+"""hayabusa.db: databases and models for hayabusa, on PostgreSQL, MySQL/MariaDB, SQLite, SQL Server and Oracle.
 
-    from hayabusa import orm
-    db = orm.Database("postgresql://user:pass@localhost/app")    # or sqlite:///app.db, mysql://..., mssql://..., oracle://...
+    from hayabusa.db import Avg, Count, Database, DateTime, Decimal, F, ForeignKey, JSON, migrate, Model, Q, Text
+    db = Database("postgresql://user:pass@localhost/app")    # or sqlite:///app.db, mysql://..., mssql://..., oracle://...
 
-    class Author(orm.Model):
-        name = orm.Text(max_length=100)
-        email = orm.Text(max_length=200, unique=True)
-        joined = orm.DateTime(auto_now_add=True)
+    class Author(Model):
+        name = Text(max_length=100)
+        email = Text(max_length=200, unique=True)
+        joined = DateTime(auto_now_add=True)
 
-    class Book(orm.Model):
-        title = orm.Text(max_length=200, index=True)
-        price = orm.Decimal(10, 2, default=0)
-        author = orm.ForeignKey(Author, related_name="books", on_delete="CASCADE")
-        tags = orm.JSON(default=list)
+    class Book(Model):
+        title = Text(max_length=200, index=True)
+        price = Decimal(10, 2, default=0)
+        author = ForeignKey(Author, related_name="books", on_delete="CASCADE")
+        tags = JSON(default=list)
 
     db.bind([Author, Book])                                       # these models use db
-    orm.migrate([Author, Book])                                   # create/add only; never drops
+    migrate([Author, Book])                                   # create/add only; never drops
 
     a = Author.create(name="Ann", email="ann@example.com")
     Book.create(title="Go", price=12, author=a)
@@ -23,10 +23,10 @@
     cheap = Book.filter(price__lt=20, author__name__icontains="an").order_by("-price")[:10]
     for b in cheap.select_related("author"):
         print(b.title, b.author.name)
-    Book.filter(author=a).update(price=orm.F("price") * 2)
-    orm.Q(price__gt=10) | ~orm.Q(title__startswith="G")
-    Book.aggregate(n=orm.Count("id"), avg=orm.Avg("price"))
-    db.select("a.name", n=orm.Count("*")).from_("books b").join("authors a", "a.id", "b.author_id") \
+    Book.filter(author=a).update(price=F("price") * 2)
+    Q(price__gt=10) | ~Q(title__startswith="G")
+    Book.aggregate(n=Count("id"), avg=Avg("price"))
+    db.select("a.name", n=Count("*")).from_("books b").join("authors a", "a.id", "b.author_id") \
         .group_by("a.name").having(n__gt=1).order_by("-n").all()     # query builder -> [{"name": ..., "n": 2}]
     db.update("books").set(price=0).where(id=7).execute()
     db.query("SELECT title FROM books WHERE price < :max", max=20)   # raw SQL -> [{"title": "Go"}]
@@ -3207,7 +3207,7 @@ def _field_src(f, full=True):
     a = []
     if isinstance(f, ForeignKey):
         t = f.target._meta
-        a.append("orm.table(%r, {%r: %s})" % (t.table, t.pk.column, _field_src(t.pk, False)))
+        a.append("db.table(%r, {%r: %s})" % (t.table, t.pk.column, _field_src(t.pk, False)))
         if f.on_delete != "CASCADE":
             a.append("on_delete=%r" % f.on_delete)
     elif isinstance(f, AutoField):
@@ -3224,13 +3224,13 @@ def _field_src(f, full=True):
     d = f.default
     if full and isinstance(d, (int, float, str, _decimal.Decimal)):  # the constant defaults ADD COLUMN can carry
         a.append("default=%r" % (float(d) if isinstance(d, _decimal.Decimal) else d))
-    cls = next(c for c in type(f).__mro__ if c.__module__ == __name__)  # a custom field freezes as its orm base
-    return "orm.%s(%s)" % (cls.__name__, ", ".join(a))
+    cls = next(c for c in type(f).__mro__ if c.__module__ == __name__)  # a custom field freezes as its base class here
+    return "db.%s(%s)" % (cls.__name__, ", ".join(a))
 
 
 def _table_src(name, t):
     cols = "".join("    %r: %s,\n" % (c, _field_src(f)) for c, f in t["cols"].items())
-    return "orm.table(%r, {\n%s}%s)" % (name, cols, ", unique=%r" % (list(t["unique"]),) if t["unique"] else "")
+    return "db.table(%r, {\n%s}%s)" % (name, cols, ", unique=%r" % (list(t["unique"]),) if t["unique"] else "")
 
 
 def _ops(a, b, defs, suffix="", strict=True):
@@ -3252,24 +3252,24 @@ def _ops(a, b, defs, suffix="", strict=True):
                 raise ValueError("%s.%s: a new NOT NULL column on an existing table needs a constant default "
                                  "(or null=True)" % (name, c))
         if new or not was["cols"]:
-            schema.append("orm.CreateTables(%s)," % var(name))
-        schema += ["orm.DropColumn(%r, %r)," % (name, c) for c in had if c not in cols]
+            schema.append("db.CreateTables(%s)," % var(name))
+        schema += ["db.DropColumn(%r, %r)," % (name, c) for c in had if c not in cols]
         both = [(c, f, had[c]) for c, f in cols.items() if c in had]
         for c, f, old in both:  # before the type changes: on SQLite those rebuild the table with b's indexes
             if _indexed(f) != _indexed(old):
-                schema.append("orm.AddIndex(%s, %r)," % (var(name), c) if _indexed(f) else
-                              "orm.DropIndex(%r, %r)," % (name, c))
+                schema.append("db.AddIndex(%s, %r)," % (var(name), c) if _indexed(f) else
+                              "db.DropIndex(%r, %r)," % (name, c))
         for c, f, old in both:
             if _field_src(f, False) != _field_src(old, False):
                 note = "  # unique changed: only SQLite applies that here" if f.unique != old.unique else ""
-                schema.append("orm.AlterColumn(%s, %r),%s" % (var(name), c, note))
-    return schema + ["orm.DropTable(%r)," % n for n in reversed(list(a)) if n not in b]
+                schema.append("db.AlterColumn(%s, %r),%s" % (var(name), c, note))
+    return schema + ["db.DropTable(%r)," % n for n in reversed(list(a)) if n not in b]
 
 
 def _write(path, name, defs, up, down, dry_run=False):
     body = "".join("%s = %s\n\n" % kv for kv in defs.items()) + "up = [\n%s]\n\n" % "".join("    %s\n" % x for x in up)
     body += "down = [\n%s]\n" % "".join("    %s\n" % x for x in down)
-    text = '"""%s"""\nfrom hayabusa import orm\n\n' % name.replace('"', "'") + body
+    text = '"""%s"""\nfrom hayabusa import db\n\n' % name.replace('"', "'") + body
     if dry_run:
         return text
     os.makedirs(path, exist_ok=True)

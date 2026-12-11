@@ -13,7 +13,8 @@ import threading
 import time
 import unittest
 
-from hayabusa import Hayabusa, HTTPException, cli, orm, threaded
+from hayabusa import Hayabusa, HTTPException, cli, threaded
+from hayabusa.db import Database, DatabaseError
 from hayabusa import middleware as mw
 from hayabusa.templates import TemplateError, Templates, template
 
@@ -756,7 +757,7 @@ class DatabaseForkTests(unittest.TestCase):
     @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
     def test_child_does_not_reuse_the_parents_connection(self):
         path = os.path.join(tempfile.mkdtemp(), "t.db")
-        db = orm.Database("sqlite:///" + path)
+        db = Database("sqlite:///" + path)
         db.execute("create table t (x integer)")
         mine = db._conn()
         r, w = os.pipe()
@@ -776,11 +777,11 @@ class DatabaseForkTests(unittest.TestCase):
             import psycopg
         except ImportError:
             self.skipTest("psycopg not installed (pip install -r requirements-dev.txt)")
-        db = orm.Database("postgresql://u@127.0.0.1:1/x")  # nothing listens on port 1
+        db = Database("postgresql://u@127.0.0.1:1/x")  # nothing listens on port 1
         with self.assertRaises(psycopg.OperationalError):
             db.execute("select 1")
         t0 = time.time()
-        with self.assertRaises(orm.DatabaseError):
+        with self.assertRaises(DatabaseError):
             db.execute("select 1")
         self.assertLess(time.time() - t0, 0.05)
 
@@ -789,9 +790,9 @@ class ScaffoldTests(unittest.TestCase):
     def test_new_project_runs(self):
         root = os.path.join(tempfile.mkdtemp(), "mysite")
         cli.new(root)
-        for f in ("SKILL.md", "api-core.md", "api-orm.md", "api-schema-templates-middleware.md"):  # the agent skill ships in the package and lands in every new project
+        for f in ("SKILL.md", "api-core.md", "api-db.md", "api-schema-templates-middleware.md"):  # the agent skill ships in the package and lands in every new project
             self.assertTrue(os.path.getsize(os.path.join(root, ".claude", "skills", "hayabusa", f)) > 1000, f)
-        code = ("import app, models; from hayabusa import orm; orm.migrate(models.db.models)\n"
+        code = ("import app, models; from hayabusa.db import migrate; migrate(models.db.models)\n"
                 "st, h, b = app.app.request('/notes', method='POST', body='text=hi+%3Cb%3E',"
                 " headers={'Content-Type': 'application/x-www-form-urlencoded'})\n"
                 "assert (st, h['location']) == (303, '/'), st\n"
@@ -822,10 +823,11 @@ class ScaffoldTests(unittest.TestCase):
         self.assertIn("applied 0001_initial", run("migrate"))
         self.assertIn("up to date", run("migrate", "check"))
         with open(os.path.join(root, "models.py"), "w") as f:   # a lookup table, and notes that point at it
-            f.write("from hayabusa import orm\n\ndb = orm.Database('sqlite:///app.db')\n\n\n"
-                    "class Kind(orm.Model):\n    name = orm.Text(max_length=20)\n\n\n"
-                    "class Note(orm.Model):\n    text = orm.Text(max_length=500)\n"
-                    "    created = orm.DateTime(auto_now_add=True)\n    kind = orm.ForeignKey(Kind, null=True)\n\n\n"
+            f.write("from hayabusa.db import Database, DateTime, ForeignKey, Model, Text\n\n"
+                    "db = Database('sqlite:///app.db')\n\n\n"
+                    "class Kind(Model):\n    name = Text(max_length=20)\n\n\n"
+                    "class Note(Model):\n    text = Text(max_length=500)\n"
+                    "    created = DateTime(auto_now_add=True)\n    kind = ForeignKey(Kind, null=True)\n\n\n"
                     "db.bind([Kind, Note])\n")
         self.assertIn("0002_kinds.py", run("makemigrations", "kinds"))
 
@@ -835,13 +837,13 @@ class ScaffoldTests(unittest.TestCase):
             with open(path) as f:
                 text = f.read()
             with open(path, "w") as f:
-                f.write(text.replace("up = [\n]", pre + "up = [\n%s]" % "".join("    orm.RunSQL(%r),\n" % x for x in up)))
+                f.write(text.replace("up = [\n]", pre + "up = [\n%s]" % "".join("    db.RunSQL(%r),\n" % x for x in up)))
 
         fill("0003_kind_rows", ["INSERT INTO kinds (id, name) VALUES (1, 'memo'), (2, 'todo')",
                                 "INSERT INTO notes (text, created, kind_id) VALUES ('n', '2026-01-01', 2)"])
         self.assertIn("applied 0003_kind_rows", run("migrate"))
         fill("0004_retire_todo", ["UPDATE notes SET kind_id = 1 WHERE kind_id = 2", "DELETE FROM kinds WHERE id = 2"],
-             pre="pre = [orm.SQLCheck('SELECT COUNT(*) FROM kinds WHERE id = 1', 1)]\n\n")
+             pre="pre = [db.SQLCheck('SELECT COUNT(*) FROM kinds WHERE id = 1', 1)]\n\n")
         self.assertIn("UPDATE notes SET kind_id = 1", run("migrate", "--sql"))
         self.assertIn("applied 0004_retire_todo", run("migrate"))
         self.assertIn("no changes", run("makemigrations"))

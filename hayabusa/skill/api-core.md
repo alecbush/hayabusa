@@ -20,7 +20,7 @@ Public names in `hayabusa` (from `hayabusa/__init__.py`):
 | `serve` | function | [Running the server](#running-the-server-listen-and-serve) |
 | `__version__` | str (e.g. `"0.1.1"`) | |
 
-Submodules load only when imported: `hayabusa.orm`, `hayabusa.schema`, `hayabusa.templates`, `hayabusa.middleware` (documented in other sections). `from hayabusa import orm` works.
+Submodules load only when imported: `hayabusa.db`, `hayabusa.schema`, `hayabusa.templates`, `hayabusa.middleware` (documented in other sections). `from hayabusa import db` works.
 
 Minimal app:
 
@@ -563,7 +563,7 @@ Hayabusa(threaded=True)     # every route handler threaded
 
 Must NEVER run inline (mark `@threaded`, or use `Hayabusa(threaded=True)`):
 
-- database queries (`hayabusa.orm` or any driver), HTTP calls to other services, file reads/writes (other than `app.static`), `time.sleep`, waiting on locks/queues/events, subprocesses, CPU work longer than a few milliseconds.
+- database queries (`hayabusa.db` or any driver), HTTP calls to other services, file reads/writes (other than `app.static`), `time.sleep`, waiting on locks/queues/events, subprocesses, CPU work longer than a few milliseconds.
 - The same applies to WebSocket callbacks (`onOpen`, `onMessage`, `onClose`), which always run on the loop: hand slow work to a thread and call `ws.send()` from it.
 
 Safe inline: reading the request, computing, building responses, rendering templates from data in memory, reading module-level caches.
@@ -875,7 +875,7 @@ Installed as the `hayabusa` console script; also `python -m hayabusa`. Invalid u
 | `hayabusa migrate down [REV] [--sql]` | Revert the last migration, or back to `REV` (`REV` stays applied; `base` reverts all). |
 | `hayabusa migrate check` | Exit 1 if `models.py`, `migrations/` and the database disagree; prints `up to date` otherwise. |
 
-The migration commands run in the project folder and need `models.py` defining `db = orm.Database(url)` with `db.bind([...])` (see the ORM section). Production needs no CLI: run `python app.py`.
+The migration commands run in the project folder and need `models.py` defining `db = Database(url)` with `db.bind([...])` (see the ORM section). Production needs no CLI: run `python app.py`.
 
 ## Pitfalls
 

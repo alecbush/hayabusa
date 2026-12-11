@@ -5,25 +5,29 @@
 """
 import os
 from datetime import date
-from decimal import Decimal
+import decimal
 
-from hayabusa import Hayabusa, HTTPException, orm, schema
+from hayabusa import Hayabusa, HTTPException, schema
+from hayabusa.db import (
+    Avg, Count, Database, Date, DateTime, Decimal, DoesNotExist, ForeignKey, IntegrityError, JSON, migrate, Min,
+    Model, Text, ValidationError,
+)
 
-db = orm.Database(os.environ.get("DATABASE_URL", "sqlite:///app.db"))
-
-
-class Author(orm.Model):
-    name = orm.Text(max_length=100)
-    email = orm.Text(max_length=200, unique=True)
-    joined = orm.DateTime(auto_now_add=True)
+db = Database(os.environ.get("DATABASE_URL", "sqlite:///app.db"))
 
 
-class Book(orm.Model):
-    title = orm.Text(max_length=200, index=True)
-    price = orm.Decimal(10, 2)
-    author = orm.ForeignKey(Author, related_name="books", on_delete="CASCADE")
-    tags = orm.JSON(default=list)
-    published = orm.Date(null=True)
+class Author(Model):
+    name = Text(max_length=100)
+    email = Text(max_length=200, unique=True)
+    joined = DateTime(auto_now_add=True)
+
+
+class Book(Model):
+    title = Text(max_length=200, index=True)
+    price = Decimal(10, 2)
+    author = ForeignKey(Author, related_name="books", on_delete="CASCADE")
+    tags = JSON(default=list)
+    published = Date(null=True)
 
 
 db.bind([Author, Book])
@@ -36,7 +40,7 @@ class AuthorIn(schema.Schema):       # what a client may send: anything else is 
 
 class BookIn(schema.Schema):
     title: str = schema.field(min_length=1, max_length=200)
-    price: Decimal = schema.field(min=0)
+    price: decimal.Decimal = schema.field(min=0)
     author_id: int
     tags: list[str] = []
     published: date | None = None
@@ -45,7 +49,7 @@ class BookIn(schema.Schema):
 class BookOut(schema.Schema):        # what a client gets back
     id: int
     title: str
-    price: Decimal
+    price: decimal.Decimal
     author_id: int
     tags: list[str]
     published: date | None
@@ -56,11 +60,11 @@ app = Hayabusa(threaded=True)   # every handler queries the database: run them o
 
 @app.onError
 def errors(err, c):
-    if isinstance(err, orm.ValidationError):
+    if isinstance(err, ValidationError):
         return c.json({"errors": err.errors}, 422)
-    if isinstance(err, orm.DoesNotExist):
+    if isinstance(err, DoesNotExist):
         return c.json({"error": "not found"}, 404)
-    if isinstance(err, orm.IntegrityError):
+    if isinstance(err, IntegrityError):
         return c.json({"error": "conflicts with existing data"}, 409)
     raise err
 
@@ -120,10 +124,10 @@ def delete_book(c):
 
 @app.get("/stats")
 def stats(c):
-    return c.json(Book.aggregate(books=orm.Count("id"), avg_price=orm.Avg("price"),
-                                 cheapest=orm.Min("price"), authors=orm.Count("author", distinct=True)))
+    return c.json(Book.aggregate(books=Count("id"), avg_price=Avg("price"),
+                                 cheapest=Min("price"), authors=Count("author", distinct=True)))
 
 
 if __name__ == "__main__":
-    orm.migrate(db.models)        # creates tables / adds new columns; never drops anything
+    migrate(db.models)        # creates tables / adds new columns; never drops anything
     app.listen(port=int(os.environ.get("PORT", 3000)))

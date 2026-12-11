@@ -5,7 +5,7 @@ import socket
 import time
 import unittest
 
-from hayabusa import orm
+from hayabusa.db import Database, DatabaseError
 from hayabusa import Hayabusa, HTTPException, serve, threaded
 
 PORT = 8020
@@ -130,7 +130,7 @@ def crash(c):
     os._exit(3)
 
 
-DB = orm.Database("postgresql://bench_scram:s3cret-scram@127.0.0.1:5433/postgres?sslmode=require")
+DB = Database("postgresql://bench_scram:s3cret-scram@127.0.0.1:5433/postgres?sslmode=require")
 
 
 @app.get("/db")
@@ -588,7 +588,7 @@ class Server(unittest.TestCase):
     def test_db_scram_tls_and_reconnect(self):
         r = raw_request(b"GET /db HTTP/1.1\r\nHost: x\r\n\r\n")
         self.assertEqual(status_of(r), 200, r)
-        admin = orm.Database("postgresql://postgres@127.0.0.1:5433/postgres")
+        admin = Database("postgresql://postgres@127.0.0.1:5433/postgres")
         admin.execute("select pg_terminate_backend(pid) from pg_stat_activity where usename = 'bench_scram'")
         admin.close()
         r = raw_request(b"GET /db HTTP/1.1\r\nHost: x\r\n\r\n")  # may fail once per worker: never retried
@@ -599,9 +599,9 @@ class Server(unittest.TestCase):
 class Database(unittest.TestCase):
     @needs_pg
     def test_query_timeout_cancels_the_statement(self):
-        db = orm.Database("postgresql://postgres@127.0.0.1:5433/postgres?query_timeout=0.5")
+        db = Database("postgresql://postgres@127.0.0.1:5433/postgres?query_timeout=0.5")
         t0 = time.time()
-        with self.assertRaises(orm.DatabaseError):
+        with self.assertRaises(DatabaseError):
             db.execute("select pg_sleep(3)")
         self.assertLess(time.time() - t0, 1.5)
         self.assertEqual(db.query_value("select 1"), 1)  # the connection survives the cancel

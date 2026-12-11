@@ -69,14 +69,14 @@ The generated `models.py` opens the database and binds the models to it:
 ```python
 import os
 
-from hayabusa import orm
+from hayabusa.db import Database, DateTime, Model, Text
 
-db = orm.Database(os.environ.get("DATABASE_URL", "sqlite:///app.db"))
+db = Database(os.environ.get("DATABASE_URL", "sqlite:///app.db"))
 
 
-class Note(orm.Model):
-    text = orm.Text(max_length=500)
-    created = orm.DateTime(auto_now_add=True)
+class Note(Model):
+    text = Text(max_length=500)
+    created = DateTime(auto_now_add=True)
 
 
 db.bind([Note])
@@ -87,8 +87,9 @@ The generated `app.py` is a complete small site: a page that lists notes from th
 ```python
 import os
 
-from hayabusa import Hayabusa, HTTPException, orm, threaded
+from hayabusa import Hayabusa, HTTPException, threaded
 from hayabusa import middleware as mw
+from hayabusa.db import migrate
 
 from models import Note, db
 
@@ -117,7 +118,7 @@ def add_note(c):
 app.get("/healthz", lambda c: c.text("ok"))
 
 if __name__ == "__main__":
-    orm.migrate(db.models)
+    migrate(db.models)
     app.listen()
 ```
 
@@ -137,7 +138,7 @@ Mark every handler that talks to a database or another service as `@threaded`. F
 | Define routes, parameters, sub-apps and middleware | [Routing](routing.md) |
 | Read requests and build responses | [Requests and responses](requests-and-responses.md) |
 | Render HTML | [Templates](templates.md) |
-| Store data | [ORM](orm.md) |
+| Store data | [ORM](db.md) |
 | Add sessions, CSRF protection, CORS and security headers | [Middleware](middleware.md) |
 | Push live updates | [WebSockets](websockets.md) |
 | Test without a socket | [Testing](testing.md) |

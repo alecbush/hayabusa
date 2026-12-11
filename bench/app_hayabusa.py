@@ -1,16 +1,17 @@
 """Benchmark app for the cross-language comparison (bench_final.sh) and the soak test: plain routes, Postgres routes, an authenticated API."""
 import os
 import real
-from hayabusa import orm, templates as tpl
+from hayabusa import templates as tpl
+from hayabusa.db import Database, Int, Model, Text
 from common import TEMPLATE, ROWS
 from hayabusa import Hayabusa, HTTPException
 
-db = orm.Database("postgresql://postgres@%s:5433/postgres" % os.environ.get("PGHOST", "127.0.0.1"))
+db = Database("postgresql://postgres@%s:5433/postgres" % os.environ.get("PGHOST", "127.0.0.1"))
 
 
-class Item(orm.Model):
+class Item(Model):
     __table__ = "items"
-    name = orm.Text(); price = orm.Int()
+    name = Text(); price = Int()
 
 
 db.bind([Item])

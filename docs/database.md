@@ -1,13 +1,13 @@
 # Database
 
-`orm.Database` is one database: its URL, its connections and a query builder. Models read and write through the database they are bound to (see [Models](models.md)). The query builder, raw SQL and transactions are on the database itself.
+`Database` is one database: its URL, its connections and a query builder. Models read and write through the database they are bound to (see [Models](models.md)). The query builder, raw SQL and transactions are on the database itself.
 
 ```python
-from hayabusa import orm
+from hayabusa.db import Count, Database, F
 
-db = orm.Database("postgresql://app:secret@db.internal/app?sslmode=verify-full")
+db = Database("postgresql://app:secret@db.internal/app?sslmode=verify-full")
 
-rows = (db.select("a.name", books=orm.Count("*"))
+rows = (db.select("a.name", books=Count("*"))
         .from_("books b")
         .join("authors a", "a.id", "b.author_id")
         .group_by("a.name")
@@ -15,7 +15,7 @@ rows = (db.select("a.name", books=orm.Count("*"))
         .all())                                      # [{"name": "Ann", "books": 3}, ...]
 
 with db.transaction():
-    db.update("stock").set(qty=orm.F("qty") - 1).where(sku="A1", qty__gt=0).execute()
+    db.update("stock").set(qty=F("qty") - 1).where(sku="A1", qty__gt=0).execute()
     db.insert("orders").values(sku="A1", qty=1).execute()
 ```
 
@@ -24,7 +24,7 @@ Contents: [Connecting](#connecting) · [Binding models](#binding-models) · [Que
 ## Connecting
 
 ```python
-db = orm.Database(url, **options)
+db = Database(url, **options)
 ```
 
 Creating a `Database` does not connect. Each thread opens its own connection on its first query. Create `Database` objects once, at import time.
@@ -161,7 +161,7 @@ db.select().from_("books").where(price__lt=10).count()    # 12
 Aggregates are keyword arguments of `select()`. The keyword is the column's name in the result, and `having()` and `order_by()` use it:
 
 ```python
-from hayabusa.orm import Count, Sum, Avg, Min, Max
+from hayabusa.db import Avg, Count, Max, Min, Sum
 
 db.select("a.name", books=Count("*"), total=Sum("b.price"), authors=Count("b.author_id", distinct=True)) \
     .from_("books b").join("authors a", "a.id", "b.author_id") \
@@ -191,7 +191,7 @@ db.select("a.name", books=Count("*"), total=Sum("b.price"), authors=Count("b.aut
 A keyword cannot contain a dot, so pass qualified names in a dict: `where({"b.price__lt": 10, "a.name": "Ann"})`. Combine conditions with `Q`, and compare with another column with `F`:
 
 ```python
-from hayabusa.orm import Q, F
+from hayabusa.db import F, Q
 
 db.select().from_("books").where(Q(price__lt=10) | Q(title__startswith="Go"), ~Q(author_id=3)).all()
 db.select().from_("products").where(stock__lt=F("reorder_level")).all()
@@ -291,7 +291,7 @@ db.execute_raw("VACUUM")                                       # no parameters, 
 | Method | Returns |
 |---|---|
 | `db.query(sql, **params)` | Every row, as a list of dicts. |
-| `db.query_one(sql, **params)` | The only row as a dict, or `None`. More than one row raises `orm.MultipleObjectsReturned`. |
+| `db.query_one(sql, **params)` | The only row as a dict, or `None`. More than one row raises `MultipleObjectsReturned`. |
 | `db.query_value(sql, **params)` | The first column of the only row, or `None`. More than one row raises `MultipleObjectsReturned`; a result without exactly one column raises `ValueError`. |
 | `db.execute(sql, **params)` | The driver's row count: rows changed, or `-1` for DDL on SQLite. |
 | `db.execute_raw(sql)` | Nothing. Runs the SQL as written, with no parameters, no error translation and no commit of its own. |
@@ -327,10 +327,10 @@ with db.transaction():
 ## Connections, threads and processes
 
 - **Threads.** Each thread has its own connection, opened on first use. `@threaded` handlers need no locking around queries.
-- **Worker processes.** Each worker opens its own connections. A connection opened in the master before the workers start (by `orm.migrate()` under `if __name__ == "__main__":`, for instance) is dropped in every worker and never shared.
+- **Worker processes.** Each worker opens its own connections. A connection opened in the master before the workers start (by `migrate()` under `if __name__ == "__main__":`, for instance) is dropped in every worker and never shared.
 - **How many.** By default one connection per thread that queries: up to `threads + 1` per worker (65 with the default `threads=64`), so servers × workers × 65 in all. `?max_connections=N` caps one process at N: a thread then holds a connection only while a statement or a transaction runs, and threads take turns. When all N are busy, a query waits up to `pool_timeout` seconds and then raises `DatabaseError`.
 - **Broken connections** are closed and replaced on the next query. The statement that hit the break raises `DatabaseError`. Statements are never retried, because repeating a write is not always safe.
-- **Fail fast.** After a failed connect, further connects fail at once for two seconds (`orm.FAIL_FAST_SECONDS`) with `DatabaseError("database unavailable (recent connect failure)")`, so requests do not each wait for the timeout while the database is down. The failed attempt itself raises the driver's own exception.
+- **Fail fast.** After a failed connect, further connects fail at once for two seconds (`FAIL_FAST_SECONDS`) with `DatabaseError("database unavailable (recent connect failure)")`, so requests do not each wait for the timeout while the database is down. The failed attempt itself raises the driver's own exception.
 - **`db.close()`** closes the calling thread's connection. Its next query opens a new one.
 - **SQLite and several workers.** SQLite allows one writer at a time. WAL mode (the default) lets reads go on during a write; other writers wait up to `timeout` seconds and then fail with `database is locked`. Keep transactions short, or use PostgreSQL or MySQL for write-heavy apps.
 
@@ -338,7 +338,7 @@ Database calls block. In a Hayabusa app, mark every handler that queries with `@
 
 ## Errors
 
-All of these are in `hayabusa.orm`:
+All of these are in `hayabusa.db`:
 
 | Exception | Raised when |
 |---|---|
@@ -348,4 +348,4 @@ All of these are in `hayabusa.orm`:
 | `ValueError` | A name the builder does not accept, a builder with nothing to run, or a raw-SQL parameter that does not match. |
 | `TypeError` | A builder aggregate that is not `Count`/`Sum`/`Avg`/`Min`/`Max`, or `execute()` on a select. |
 
-The first failed connect raises the driver's own exception (for example `psycopg.OperationalError`), not an `orm` one.
+The first failed connect raises the driver's own exception (for example `psycopg.OperationalError`), not a `hayabusa.db` one.

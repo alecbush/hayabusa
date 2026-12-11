@@ -1,11 +1,11 @@
-# hayabusa API reference: ORM
+# hayabusa API reference: hayabusa.db (database and models)
 
 Part of the hayabusa agent skill (see SKILL.md). Generated from the source and checked by running every example.
 
-## ORM (hayabusa.orm)
+## Database and models (hayabusa.db)
 
 ```python
-from hayabusa import orm          # or: from hayabusa.orm import Database, Model, Q, F, ...
+from hayabusa.db import Database, Model, Text, Q, F    # and the rest: every name below is in hayabusa.db
 ```
 
 The ORM supports SQLite (stdlib `sqlite3`), PostgreSQL (`psycopg` 3), MySQL/MariaDB (`pymysql`, or `mysqlclient` as a fallback), SQL Server (`pyodbc`) and Oracle (`oracledb`). Only the driver for the URL scheme you use is imported, and only when the first connection opens. Every value goes to the database as a bound parameter. Identifiers come only from model definitions and are always quoted.
@@ -16,28 +16,28 @@ The examples below run in order in one Python session. Each one uses the names t
 
 ```python
 import datetime, decimal
-from hayabusa import orm
+from hayabusa.db import Database, Date, DateTime, Decimal, ForeignKey, JSON, ManyToMany, migrate, Model, Text
 
-db = orm.Database("sqlite:///app.db")           # file app.db in the current directory
+db = Database("sqlite:///app.db")           # file app.db in the current directory
 
-class Author(orm.Model):
-    name = orm.Text(max_length=100)
-    email = orm.Text(max_length=200, unique=True)
-    joined = orm.DateTime(auto_now_add=True)
+class Author(Model):
+    name = Text(max_length=100)
+    email = Text(max_length=200, unique=True)
+    joined = DateTime(auto_now_add=True)
 
-class Tag(orm.Model):
-    name = orm.Text(max_length=30, unique=True)
+class Tag(Model):
+    name = Text(max_length=30, unique=True)
 
-class Book(orm.Model):
-    title = orm.Text(max_length=200, index=True)
-    price = orm.Decimal(10, 2, default=0)
-    published = orm.Date(null=True)
-    author = orm.ForeignKey(Author, related_name="books", on_delete="CASCADE")
-    tags = orm.ManyToMany(Tag, related_name="books")
-    meta = orm.JSON(default=dict)
+class Book(Model):
+    title = Text(max_length=200, index=True)
+    price = Decimal(10, 2, default=0)
+    published = Date(null=True)
+    author = ForeignKey(Author, related_name="books", on_delete="CASCADE")
+    tags = ManyToMany(Tag, related_name="books")
+    meta = JSON(default=dict)
 
 db.bind([Author, Tag, Book])     # these models (and the Book.tags link table) now use db
-orm.migrate([Author, Tag, Book]) # CREATE TABLE / ADD COLUMN for whatever is missing; never drops
+migrate([Author, Tag, Book]) # CREATE TABLE / ADD COLUMN for whatever is missing; never drops
 
 ann = Author.create(name="Ann", email="ann@example.com")
 go = Book.create(title="Go", price="12.50", author=ann)
@@ -49,7 +49,7 @@ assert db.query("SELECT title FROM books WHERE price < :max", max=20) == [{"titl
 ### Database
 
 ```python
-orm.Database(url, **options)
+Database(url, **options)
 ```
 
 The `Database` object holds a URL, a dialect and one connection per thread. Creating it does not connect: each thread opens its connection on its first query.
@@ -100,10 +100,10 @@ You can give options as URL query parameters (`?max_connections=10`) or as keywo
 There are no options for isolation level, statement caching or retries.
 
 ```python
-db_mem = orm.Database("sqlite://", timeout=1, journal_mode="")
+db_mem = Database("sqlite://", timeout=1, journal_mode="")
 assert db_mem.scheme == "sqlite" and db_mem.dialect.name == "sqlite"
 assert db_mem.options == {"timeout": 1, "journal_mode": ""}
-pg = orm.Database("postgresql+psycopg://app:s3cret@db.internal/app?sslmode=verify-full&max_connections=10")
+pg = Database("postgresql+psycopg://app:s3cret@db.internal/app?sslmode=verify-full&max_connections=10")
 assert pg.scheme == "postgresql" and pg.options["max_connections"] == "10"   # nothing connects yet
 ```
 
@@ -128,8 +128,8 @@ All four methods take SQL with `:name` placeholders and keyword arguments for th
 | Method | Returns |
 |---|---|
 | `db.query(sql, **params)` | A list of dicts, one per row. Keys are the column names the driver reports. Returns `[]` when there are no rows. |
-| `db.query_one(sql, **params)` | The only row as a dict, or `None` when there are no rows. More than one row raises `orm.MultipleObjectsReturned`. |
-| `db.query_value(sql, **params)` | The first column of the only row, or `None` when there are no rows. More than one row raises `orm.MultipleObjectsReturned`. A result that does not have exactly one column raises `ValueError`. |
+| `db.query_one(sql, **params)` | The only row as a dict, or `None` when there are no rows. More than one row raises `MultipleObjectsReturned`. |
+| `db.query_value(sql, **params)` | The first column of the only row, or `None` when there are no rows. More than one row raises `MultipleObjectsReturned`. A result that does not have exactly one column raises `ValueError`. |
 | `db.execute(sql, **params)` | The driver's `rowcount`: rows changed, or `-1` for DDL on SQLite. |
 | `db.execute_raw(sql)` | `None`. It runs the SQL verbatim, with no parameters, no error translation and no commit of its own. |
 
@@ -142,7 +142,7 @@ Rules for `query`, `query_one`, `query_value` and `execute`:
 - `query` raises `ValueError` when two result columns have the same name. Alias them with `AS`.
 - Values go to the driver unconverted. On SQLite, `decimal.Decimal` is rejected (`DatabaseError: ... type 'decimal.Decimal' is not supported`), so pass `str(d)`. Results are also unconverted: SQLite returns dates, datetimes, UUIDs and decimals stored by the ORM as text or numbers.
 - Oracle reports unquoted column names in upper case. `query` keeps them as Oracle reports them. Only `QuerySet.raw` and ORM queries lower-case them.
-- Driver errors are raised as `orm.IntegrityError` or `orm.DatabaseError` (see [Exceptions](#exceptions)). `execute_raw` is the exception: it raises the driver's own exception.
+- Driver errors are raised as `IntegrityError` or `DatabaseError` (see [Exceptions](#exceptions)). `execute_raw` is the exception: it raises the driver's own exception.
 
 ```python
 rows = db.query("SELECT id, title FROM books WHERE author_id = :a AND price < :max ORDER BY id", a=ann, max=20)
@@ -203,25 +203,26 @@ rename(ann.id, "Ann")
 #### Connections, threads and processes
 
 - **Threads:** each thread has its own connection, opened on its first query. You need no lock around queries. With `max_connections=N`, threads share at most N connections per process (see [Options](#options)).
-- **Worker processes:** after `os.fork()`, the child drops the connection it inherited, without closing it, and opens a new one on its first query. This uses `os.register_at_fork`. A connection opened in the master process, for example by `orm.migrate()` under `if __name__ == "__main__":` before `app.listen()`, therefore never serves a worker. Spawned workers (Windows, or `HAYABUSA_SPAWN=1`) import the modules again and get their own `Database` objects.
+- **Worker processes:** after `os.fork()`, the child drops the connection it inherited, without closing it, and opens a new one on its first query. This uses `os.register_at_fork`. A connection opened in the master process, for example by `migrate()` under `if __name__ == "__main__":` before `app.listen()`, therefore never serves a worker. Spawned workers (Windows, or `HAYABUSA_SPAWN=1`) import the modules again and get their own `Database` objects.
 - **Total connections:** by default, one connection per thread that queries. Each worker can open `threads + 1` (65 with the default `threads=64`). Across a deployment that is servers × workers × (threads + 1). Cap it with `max_connections`.
 - **Broken connections:** a connection that has dropped is closed and replaced on the next query. The failing statement raises `DatabaseError`. The ORM never retries a statement.
-- **Fail fast:** after a connect attempt fails, every connect attempt for the next `orm.FAIL_FAST_SECONDS` seconds (`2.0`) raises `DatabaseError("database unavailable (recent connect failure)")` at once. The failed attempt itself raises the driver's own exception, for example `sqlite3.OperationalError` or `psycopg.OperationalError`, not an `orm` exception.
+- **Fail fast:** after a connect attempt fails, every connect attempt for the next `FAIL_FAST_SECONDS` seconds (`2.0`) raises `DatabaseError("database unavailable (recent connect failure)")` at once. The failed attempt itself raises the driver's own exception, for example `sqlite3.OperationalError` or `psycopg.OperationalError`, not a `hayabusa.db` exception.
 - **`db.close()`** closes the calling thread's connection only. The next query in that thread opens a new connection.
 
 ### Models
 
 ```python
-class Name(orm.Model):
+from hayabusa.db import Int
+class Name(Model):
     __table__ = "custom_table"                 # optional
     __unique_together__ = [("a", "b")]         # optional: a list of field-name tuples, each a UNIQUE constraint
-    a = orm.Int()
-    b = orm.Text(max_length=10)
+    a = Int()
+    b = Text(max_length=10)
 ```
 
 - There is no inner `class Meta`. The only class options are `__table__` and `__unique_together__`.
 - **Table name:** the class name in snake case, plural. A `s`, `x`, `z`, `ch` or `sh` ending gets `es`, and any other ending gets `s`: `Book` → `books`, `BookTag` → `book_tags`, `Status` → `statuses`, `Category` → `categorys`. Set `__table__` to choose another name.
-- **Primary key:** if no field has `primary_key=True`, the model gets `id = orm.AutoField()`, an auto-increment integer. Otherwise the field with `primary_key=True` is the key. A `ForeignKey` cannot be the primary key (`TypeError`). Composite primary keys are not supported.
+- **Primary key:** if no field has `primary_key=True`, the model gets `id = AutoField()`, an auto-increment integer. Otherwise the field with `primary_key=True` is the key. A `ForeignKey` cannot be the primary key (`TypeError`). Composite primary keys are not supported.
 - **Inheritance:** a subclass of a model does **not** inherit its parent's fields. Only fields written in the class body count. There are no abstract models.
 - **Registry:** models are registered by class name. String references such as `ForeignKey("Author")` resolve by that name. If two models share a class name, the one defined last replaces the other.
 - Fields keep their declaration order. The primary key comes first.
@@ -261,7 +262,7 @@ There are **no** `choices`, `blank`, `validators`, `max_length` (except on `Text
 | `ForeignKey(to, related_name=None, on_delete="CASCADE")` | see [Relations](#relations) | the attribute gives the related instance; `<name>_id` gives the key | a saved instance, or the key's value | the type of the target's primary key, plus `REFERENCES` |
 | `ManyToMany(to, related_name=None, table=None)` | see [Relations](#relations) | an `M2MQuerySet` | not a column | a link table |
 
-- `AutoField` is not listed in `orm.__all__`, but it is public as `orm.AutoField`. Use `id = orm.AutoField(big=True)` for a 64-bit key.
+- `AutoField` is not listed in `__all__`, but it is public as `AutoField`. Use `id = AutoField(big=True)` for a 64-bit key.
 - **`DateTime` arguments:**
   - `tz=True`: values must be timezone-aware. They are stored in UTC and read back as UTC-aware datetimes.
   - `tz=False`: naive datetimes are stored as given.
@@ -273,19 +274,20 @@ There are **no** `choices`, `blank`, `validators`, `max_length` (except on `Text
 
 ```python
 import uuid
+from hayabusa.db import BigInt, Bool, Bytes, Float, Time, UUID
 
-class Device(orm.Model):
-    id = orm.UUID(primary_key=True, default=uuid.uuid4)        # custom primary key
-    label = orm.Text(column="device_label", max_length=50)
-    seen = orm.DateTime(null=True)
-    active = orm.Bool(default=True)
-    readings = orm.JSON(default=list)
-    blob = orm.Bytes(null=True)
-    at = orm.Time(null=True)
-    ratio = orm.Float(default=0.0)
-    count = orm.BigInt(default=0)
+class Device(Model):
+    id = UUID(primary_key=True, default=uuid.uuid4)        # custom primary key
+    label = Text(column="device_label", max_length=50)
+    seen = DateTime(null=True)
+    active = Bool(default=True)
+    readings = JSON(default=list)
+    blob = Bytes(null=True)
+    at = Time(null=True)
+    ratio = Float(default=0.0)
+    count = BigInt(default=0)
 
-db.bind([Device]); orm.migrate([Device])
+db.bind([Device]); migrate([Device])
 d = Device.create(label="probe", seen=datetime.datetime.now(datetime.timezone.utc), at=datetime.time(8, 30))
 d2 = Device.get(id=d.id)
 assert isinstance(d2.id, uuid.UUID) and d2.seen.tzinfo is datetime.timezone.utc and d2.readings == []
@@ -306,10 +308,11 @@ assert Book.get(title="Go").price == decimal.Decimal("12.50")
 | `obj.full_clean() -> None` | Validates every field (see the table above). The cleaned values are written back to the instance, for example a quantized `Decimal`. Raises `ValidationError` with every failing field at once. |
 | `==` / `hash` | Two instances are equal when they have the same class and the same non-`None` primary key. The hash is computed from the class and the primary key. |
 | `repr(obj)` | `<Book id=1>` |
-| `Model.DoesNotExist`, `Model.MultipleObjectsReturned` | Per-model subclasses of `orm.DoesNotExist` and `orm.MultipleObjectsReturned`. |
+| `Model.DoesNotExist`, `Model.MultipleObjectsReturned` | Per-model subclasses of `DoesNotExist` and `MultipleObjectsReturned`. |
 | `Model.<query method>` | `Model.all()`, `Model.filter(...)`, `Model.get(...)`, `Model.create(...)`, `Model.upsert(...)` and every other `QuerySet` method except `update` and `delete` start a new `QuerySet` of all rows. Called on an instance they raise `AttributeError("filter() is called on the class: Book.filter(...)")`. A field named like one of them (`count`, `values`, ...) hides that method on its model; `Model.all().count()` still works. There is no `Model.objects`. |
 
 ```python
+from hayabusa.db import IntegrityError, ValidationError
 b = Book(title="Rust", price="9.999", author=ann)    # nothing saved yet
 b.save()
 assert b.pk is not None and b.price == decimal.Decimal("10.00")     # rounded half-even to 2 places
@@ -319,11 +322,11 @@ assert b.to_dict() == {"id": b.id, "title": "Rust", "price": decimal.Decimal("11
                        "author_id": ann.id, "meta": {}}
 try:
     Book(title=None, price="x", author=ann).save()
-except orm.ValidationError as e:
+except ValidationError as e:
     assert e.errors == {"title": "is required", "price": "must be a decimal number"}
 try:
     Author.create(name="Dup", email="ann@example.com")
-except orm.IntegrityError as e:
+except IntegrityError as e:
     print("unique violated:", e)          # UNIQUE constraint failed: authors.email
 b.delete()
 assert not Book.filter(title="Rust").exists()
@@ -333,20 +336,21 @@ assert not Book.filter(title="Rust").exists()
 
 | Function | Behavior |
 |---|---|
-| `orm.migrate(models, db=None, dry_run=False) -> list[str]` | Creates missing tables, adds missing columns and adds their indexes. Link tables of `ManyToMany` fields are included. Tables are created in foreign-key order (a cycle raises `ValueError`). It never drops, renames or alters anything. Adding a `NOT NULL` column to an existing table needs a constant default, or it raises `ValueError`. It returns the SQL statements, and runs them unless `dry_run`. They run in one transaction on PostgreSQL, SQLite and SQL Server. `db` defaults to the database the first model is bound to. Calling it with no models and no `db` raises `RuntimeError`. It is safe to run on every start. |
-| `orm.diff(models, db=None) -> dict` | Returns `{"missing_tables": [table, ...], "missing_columns": {table: [col, ...]}, "extra_columns": {table: [col, ...]}}`. It reports only and changes nothing. |
-| `orm.drop_tables(models, db=None) -> None` | Drops the tables that exist, dependents first. It destroys data and is meant for tests. |
-| `orm.create_table_sql(model, dialect, table=None) -> list[str]` | Returns the `CREATE TABLE` and `CREATE INDEX` statements for a model. Pass `db.dialect`. |
+| `migrate(models, db=None, dry_run=False) -> list[str]` | Creates missing tables, adds missing columns and adds their indexes. Link tables of `ManyToMany` fields are included. Tables are created in foreign-key order (a cycle raises `ValueError`). It never drops, renames or alters anything. Adding a `NOT NULL` column to an existing table needs a constant default, or it raises `ValueError`. It returns the SQL statements, and runs them unless `dry_run`. They run in one transaction on PostgreSQL, SQLite and SQL Server. `db` defaults to the database the first model is bound to. Calling it with no models and no `db` raises `RuntimeError`. It is safe to run on every start. |
+| `diff(models, db=None) -> dict` | Returns `{"missing_tables": [table, ...], "missing_columns": {table: [col, ...]}, "extra_columns": {table: [col, ...]}}`. It reports only and changes nothing. |
+| `drop_tables(models, db=None) -> None` | Drops the tables that exist, dependents first. It destroys data and is meant for tests. |
+| `create_table_sql(model, dialect, table=None) -> list[str]` | Returns the `CREATE TABLE` and `CREATE INDEX` statements for a model. Pass `db.dialect`. |
 
 ```python
-class Note(orm.Model):
-    text = orm.Text()
+from hayabusa.db import diff, drop_tables
+class Note(Model):
+    text = Text()
 db.bind([Note])
-assert orm.migrate([Note], dry_run=True) == ['CREATE TABLE "notes" ("id" INTEGER PRIMARY KEY AUTOINCREMENT, "text" TEXT NOT NULL)']
-orm.migrate([Note])
-assert orm.diff([Note]) == {"missing_tables": [], "missing_columns": {}, "extra_columns": {}}
-orm.drop_tables([Note])
-assert orm.diff([Note])["missing_tables"] == ["notes"]
+assert migrate([Note], dry_run=True) == ['CREATE TABLE "notes" ("id" INTEGER PRIMARY KEY AUTOINCREMENT, "text" TEXT NOT NULL)']
+migrate([Note])
+assert diff([Note]) == {"missing_tables": [], "missing_columns": {}, "extra_columns": {}}
+drop_tables([Note])
+assert diff([Note])["missing_tables"] == ["notes"]
 ```
 
 ### Relations
@@ -368,7 +372,7 @@ assert orm.diff([Note])["missing_tables"] == ["notes"]
 #### `ManyToMany(to, related_name=None, table=None)`
 
 - This is not a `Field`: it takes no `null`, `default` or similar options.
-- **Link table:** the default name is `<owner table>_<attribute>`, for example `books_tags`. Pass `table=` to choose another. The table has an `id` column, `<owner class lowercased>_id` and `<target class lowercased>_id`. A self relation uses `from_<x>_id` and `to_<x>_id`. Both foreign keys are `ON DELETE CASCADE`, and the pair is unique. `db.bind()` and `orm.migrate()` include the link table whenever the owner model is in the list.
+- **Link table:** the default name is `<owner table>_<attribute>`, for example `books_tags`. Pass `table=` to choose another. The table has an `id` column, `<owner class lowercased>_id` and `<target class lowercased>_id`. A self relation uses `from_<x>_id` and `to_<x>_id`. Both foreign keys are `ON DELETE CASCADE`, and the pair is unique. `db.bind()` and `migrate()` include the link table whenever the owner model is in the list.
 - **Accessors:** `obj.tags` on the owner, and `tag.<related_name>` on the target (default `<owner lowercased>_set`). Each returns an `M2MQuerySet`: all the `QuerySet` methods, plus the methods below. Assigning to the attribute raises `AttributeError`.
 
 | Method | Behavior |
@@ -397,11 +401,11 @@ assert [b.title for b in ann.books.order_by("title")] == ["Go", "Zig"]       # r
 assert ann.books.create(title="C", price=1).author_id == ann.id
 assert go.author.name == "Ann" and go.author_id == ann.id
 
-class Person(orm.Model):
-    name = orm.Text()
-    boss = orm.ForeignKey("Person", null=True, on_delete="SET NULL", related_name="reports")
-    friends = orm.ManyToMany("Person", related_name="friend_of")
-db.bind([Person]); orm.migrate([Person])
+class Person(Model):
+    name = Text()
+    boss = ForeignKey("Person", null=True, on_delete="SET NULL", related_name="reports")
+    friends = ManyToMany("Person", related_name="friend_of")
+db.bind([Person]); migrate([Person])
 boss = Person.create(name="B")
 emp = Person.create(name="E", boss=boss)
 emp.friends.add(boss)
@@ -439,7 +443,7 @@ assert emp.refresh().boss_id is None                                          # 
 - Results are unconverted driver values (SQLite returns decimals as numbers and dates as text).
 
 ```python
-from hayabusa.orm import Count, F, Q
+from hayabusa.db import Count, F, Q
 q = (db.select("a.name", n=Count("*")).from_("books b").join("authors a", "a.id", "b.author_id")
      .group_by("a.name").having(n__gte=1).order_by("-n"))
 assert q.first()["name"] == "Ann" and q.count() == 1
@@ -514,13 +518,13 @@ On an annotation (`HAVING`), only `exact`, `ne`, `gt`, `gte`, `lt`, `lte`, `in`,
 
 #### `Q`, `F` and expressions
 
-- `orm.Q(**lookups)` ANDs the lookups. `Q(q1, q2)` ANDs the `Q` objects. Combine them with `q1 | q2`, `q1 & q2` and `~q`.
-- `orm.F("path")` refers to a column. The path can cross foreign keys in `filter`, but not in `update`.
+- `Q(**lookups)` ANDs the lookups. `Q(q1, q2)` ANDs the `Q` objects. Combine them with `q1 | q2`, `q1 & q2` and `~q`.
+- `F("path")` refers to a column. The path can cross foreign keys in `filter`, but not in `update`.
 - Expressions use `+`, `-`, `*` and `/` between `F` objects and plain values, in either order: `F("price") * 2`, `100 - F("stock")`.
 - You can use expressions as `update()` values and as the right-hand side of the comparison lookups `exact`, `ne`, `gt`, `gte`, `lt` and `lte`.
 
 ```python
-from hayabusa.orm import Q, F
+from hayabusa.db import F, Q
 
 qs = Book.filter(Q(price__lt=20) | Q(title__icontains="zig"), ~Q(title="C")).order_by("-price", "title")
 assert [b.title for b in qs] == ["Zig", "Go"]
@@ -545,7 +549,7 @@ assert [b.title for b in Book.raw("SELECT * FROM books WHERE price > ? ORDER BY 
 
 #### Aggregates
 
-`orm.Count(path, distinct=False)`, `orm.Sum`, `orm.Avg`, `orm.Min` and `orm.Max` all take the same arguments. `path` is a field path, which may cross relations: `Count("books")` counts related rows. `"*"` is allowed, as in `Count("*")`.
+`Count(path, distinct=False)`, `Sum`, `Avg`, `Min` and `Max` all take the same arguments. `path` is a field path, which may cross relations: `Count("books")` counts related rows. `"*"` is allowed, as in `Count("*")`.
 
 Result types are the same on every database:
 
@@ -557,7 +561,7 @@ Result types are the same on every database:
 | any except `Count`, with no rows | `None` |
 
 ```python
-from hayabusa.orm import Count, Sum, Avg, Min, Max
+from hayabusa.db import Avg, Count, Max, Min, Sum
 
 r = Book.aggregate(n=Count("id"), total=Sum("price"), avg=Avg("price"), lo=Min("price"), hi=Max("price"))
 assert r == {"n": 3, "total": decimal.Decimal("87.00"), "avg": decimal.Decimal("29"),
@@ -583,7 +587,7 @@ for b in Book.prefetch_related("tags", "author"):
 
 ### Exceptions
 
-All of these are importable from `hayabusa.orm`.
+All of these are importable from `hayabusa.db`.
 
 | Exception | Base | Raised when |
 |---|---|---|
@@ -604,13 +608,14 @@ The ORM also raises standard exceptions:
 - **The driver's own exceptions** (not translated): the first failed connect attempt, and errors in `execute_raw`. That includes `BEGIN`, `COMMIT` and `ROLLBACK` inside `transaction()`.
 
 ```python
+from hayabusa.db import DatabaseError
 try:
     db.query("SELECT * FROM no_such_table")
-except orm.DatabaseError as e:
-    assert not isinstance(e, orm.IntegrityError) and "no such table" in str(e)
+except DatabaseError as e:
+    assert not isinstance(e, IntegrityError) and "no such table" in str(e)
 try:
     Book.create(title="X", author_id=999999)               # foreign keys are on in SQLite
-except orm.IntegrityError:
+except IntegrityError:
     pass
 ```
 
@@ -618,12 +623,12 @@ except orm.IntegrityError:
 
 There are two ways to manage the schema:
 
-1. `orm.migrate(models)` creates missing tables and columns, and that is all it does. See [Schema helpers](#schema-helpers-no-migration-files).
+1. `migrate(models)` creates missing tables and columns, and that is all it does. See [Schema helpers](#schema-helpers-no-migration-files).
 2. **Migration files** cover renames, drops, type changes and data changes. Applied migrations are recorded by name in the table `orm_migrations`, with columns `name` (primary key, at most 200 characters), `applied` (a datetime) and `ran` (a bool; false means `mark_ran` recorded it without running it). Each migration runs once per database.
 
 #### CLI
 
-The CLI runs as `hayabusa ...`, or as `python -m hayabusa ...`. Run it in the project folder. It needs a `models.py` that defines `db = orm.Database(url)` and calls `db.bind([...])`. The models are `db.models`, and files go in `./migrations/`.
+The CLI runs as `hayabusa ...`, or as `python -m hayabusa ...`. Run it in the project folder. It needs a `models.py` that defines `db = Database(url)` and calls `db.bind([...])`. The models are `db.models`, and files go in `./migrations/`.
 
 | Command | Behavior |
 |---|---|
@@ -632,30 +637,30 @@ The CLI runs as `hayabusa ...`, or as `python -m hayabusa ...`. Run it in the pr
 | `hayabusa migrate` / `hayabusa migrate up [rev]` | Applies every pending file in file-name order, stopping after `rev` when given. `rev` is a full name or a unique prefix such as `0003`. It prints `applied <name>`, or `nothing to do`. |
 | `hayabusa migrate down [rev]` | Without `rev`, reverts the last applied file. With `rev`, reverts every file after `rev`, and `rev` stays applied. `base` reverts all files. It prints `reverted <name>`. |
 | `... --sql` | Added to `migrate`, `migrate up` or `migrate down`: prints `-- <name>` and the SQL for each migration, and runs nothing. Preconditions are not checked. |
-| `hayabusa migrate check` | Exits with status 1 and prints the reason if any of these is true: the models have changes that no file holds, a file is not applied, or every file is applied but `orm.diff()` still finds missing tables, missing columns or extra columns. Otherwise it prints `up to date` and exits with status 0. |
+| `hayabusa migrate check` | Exits with status 1 and prints the reason if any of these is true: the models have changes that no file holds, a file is not applied, or every file is applied but `diff()` still finds missing tables, missing columns or extra columns. Otherwise it prints `up to date` and exits with status 0. |
 
-Errors (`ValueError`, `orm.DatabaseError`, `orm.PreconditionFailed`) exit with status 1 and the message `hayabusa <command>: <message>`.
+Errors (`ValueError`, `DatabaseError`, `PreconditionFailed`) exit with status 1 and the message `hayabusa <command>: <message>`.
 
 #### Migration file format
 
 ```python
 # migrations/0002_add_slug.py   (as written by makemigrations)
 """add_slug"""
-from hayabusa import orm
+from hayabusa import db
 
-t_books = orm.table('books', {
-    'id': orm.AutoField(),
-    'title': orm.Text(max_length=200, index=True),
-    'slug': orm.Text(max_length=200, null=True),
-    'author_id': orm.ForeignKey(orm.table('authors', {'id': orm.AutoField()})),
+t_books = db.table('books', {
+    'id': db.AutoField(),
+    'title': db.Text(max_length=200, index=True),
+    'slug': db.Text(max_length=200, null=True),
+    'author_id': db.ForeignKey(db.table('authors', {'id': db.AutoField()})),
 })
 
 up = [
-    orm.CreateTables(t_books),
+    db.CreateTables(t_books),
 ]
 
 down = [
-    orm.DropColumn('books', 'slug'),
+    db.DropColumn('books', 'slug'),
 ]
 ```
 
@@ -669,7 +674,7 @@ A migration file is a module. Its stem, the file name without `.py`, is the migr
 | `on_fail` | `"halt"` | `"halt"`, `"skip"` or `"mark_ran"`. |
 
 - Files are sorted by name. Files starting with `_` or `.` are ignored. New files are numbered one past the highest 4-digit prefix.
-- `orm.table(name, columns, unique=())` freezes a table definition so that the file keeps its meaning after the model changes. `columns` maps column names to fields. A `ForeignKey` key must end in `_id`, or `ValueError` is raised. `unique` lists the column groups of `__unique_together__`. The result can stand in for a model in every operation.
+- `table(name, columns, unique=())` freezes a table definition so that the file keeps its meaning after the model changes. `columns` maps column names to fields. A `ForeignKey` key must end in `_id`, or `ValueError` is raised. `unique` lists the column groups of `__unique_together__`. The result can stand in for a model in every operation.
 - **What `makemigrations` detects:** new and dropped tables, new and dropped columns, `index` added or removed, and changes to type, `max_length`, `max_digits`/`places`, `tz`, `null` or `unique` (emitted as `AlterColumn`). A `unique` change is applied only on SQLite.
 - **What it does not detect:**
   - Renames. They appear as a drop plus an add, which loses data. Replace the pair with `RenameColumn` or `RenameTable`.
@@ -681,7 +686,7 @@ A migration file is a module. Its stem, the file name without `.py`, is the migr
 
 #### Operations
 
-Every operation takes a model class or an `orm.table(...)`. Where noted, it also takes a table name as a string.
+Every operation takes a model class or an `table(...)`. Where noted, it also takes a table name as a string.
 
 | Operation | Effect |
 |---|---|
@@ -697,7 +702,7 @@ Every operation takes a model class or an `orm.table(...)`. Where noted, it also
 | `RunPython(fn)` | Calls `fn(db)`. Query with `Model.using(db)`. `--sql` shows it as `-- python: fn`. |
 | `RebuildTable(model, renames=None)` | Creates `_new_<table>` from the model, copies the shared columns (`renames={new_col: old_col}`), fills new columns with their constant defaults, drops the old table, renames the new one and adds the indexes again. A new `NOT NULL` column without a constant default raises `ValueError`. |
 
-Every operation implements `op.sql(db) -> list[str]` and `op.run(db)`. To write a custom operation, subclass `orm.Operation` (not exported in `__all__`) and implement `sql`. To make `makemigrations` account for the change, also implement `state`.
+Every operation implements `op.sql(db) -> list[str]` and `op.run(db)`. To write a custom operation, subclass `Operation` (not exported in `__all__`) and implement `sql`. To make `makemigrations` account for the change, also implement `state`.
 
 #### Preconditions
 
@@ -722,12 +727,12 @@ When a precondition is false, `on_fail` decides what happens:
 
 | Function | Behavior |
 |---|---|
-| `orm.Migration(name, *operations, down=None, pre=(), on_fail="halt")` | A migration defined in code. `name` must be 1 to 200 characters. A bad `on_fail` raises `ValueError`. |
-| `orm.upgrade(migrations, db, dry_run=False, to=None)` | Takes a list of `Migration` objects, or a folder path. Applies the pending migrations in order and returns the list of names applied, including `mark_ran` ones. With `dry_run` it returns `{name: [sql, ...]}` and runs nothing. `to` stops after that migration (a name or a unique prefix). `db` is required: `None` raises `RuntimeError`. Duplicate names raise `ValueError`. |
-| `orm.apply_migrations` | An alias of `upgrade`. |
-| `orm.downgrade(migrations, db, dry_run=False, to=None)` | Reverts migrations newest first by running their `down` operations, and returns the names reverted (with `dry_run`, `{name: [sql]}`). With `to=None` it reverts only the last applied migration. `to=name` reverts the migrations after `name`. `to="base"` reverts all. If any target has `down=None`, it raises `ValueError` before running anything. |
-| `orm.make_migration(models, name=None, path="migrations", dry_run=False, empty=False)` | Writes the next file and returns its path. Returns `None` when nothing changed. With `dry_run` it returns the file text and writes nothing. `empty=True` writes empty lists. |
-| `orm.MIGRATION_LOCK_WAIT` | `600.0`. The seconds `upgrade` and `downgrade` wait for another process's migration lock. |
+| `Migration(name, *operations, down=None, pre=(), on_fail="halt")` | A migration defined in code. `name` must be 1 to 200 characters. A bad `on_fail` raises `ValueError`. |
+| `upgrade(migrations, db, dry_run=False, to=None)` | Takes a list of `Migration` objects, or a folder path. Applies the pending migrations in order and returns the list of names applied, including `mark_ran` ones. With `dry_run` it returns `{name: [sql, ...]}` and runs nothing. `to` stops after that migration (a name or a unique prefix). `db` is required: `None` raises `RuntimeError`. Duplicate names raise `ValueError`. |
+| `apply_migrations` | An alias of `upgrade`. |
+| `downgrade(migrations, db, dry_run=False, to=None)` | Reverts migrations newest first by running their `down` operations, and returns the names reverted (with `dry_run`, `{name: [sql]}`). With `to=None` it reverts only the last applied migration. `to=name` reverts the migrations after `name`. `to="base"` reverts all. If any target has `down=None`, it raises `ValueError` before running anything. |
+| `make_migration(models, name=None, path="migrations", dry_run=False, empty=False)` | Writes the next file and returns its path. Returns `None` when nothing changed. With `dry_run` it returns the file text and writes nothing. `empty=True` writes empty lists. |
+| `MIGRATION_LOCK_WAIT` | `600.0`. The seconds `upgrade` and `downgrade` wait for another process's migration lock. |
 
 How migrations run:
 
@@ -737,33 +742,37 @@ How migrations run:
 
 ```python
 import os
-db2 = orm.Database("sqlite:///mig.db")
-path = orm.make_migration([Author, Tag, Book], path="mig")      # writes mig/0001_initial.py
+from hayabusa.db import (
+    ColumnExists, downgrade, DropTable, make_migration, Migration, Not, RenameColumn, RunPython, RunSQL, SQLCheck,
+    TableExists, upgrade,
+)
+db2 = Database("sqlite:///mig.db")
+path = make_migration([Author, Tag, Book], path="mig")      # writes mig/0001_initial.py
 assert os.path.basename(path) == "0001_initial.py"
-assert orm.make_migration([Author, Tag, Book], path="mig") is None
-assert orm.upgrade("mig", db2, dry_run=True)["0001_initial"][0].startswith('CREATE TABLE "authors"')
-assert orm.upgrade("mig", db2) == ["0001_initial"]
-assert orm.upgrade("mig", db2) == []
+assert make_migration([Author, Tag, Book], path="mig") is None
+assert upgrade("mig", db2, dry_run=True)["0001_initial"][0].startswith('CREATE TABLE "authors"')
+assert upgrade("mig", db2) == ["0001_initial"]
+assert upgrade("mig", db2) == []
 
 code = [
-    orm.Migration("0001_scratch", orm.RunSQL("CREATE TABLE scratch (code TEXT PRIMARY KEY, n INTEGER)"),
-                  down=[orm.DropTable("scratch")]),
-    orm.Migration("0002_seed", orm.RunSQL("INSERT INTO scratch (code, n) VALUES (:c, :n)", c="a", n=1),
-                  down=[orm.RunSQL("DELETE FROM scratch WHERE code = :c", c="a")],
-                  pre=[orm.TableExists("scratch"), orm.Not(orm.SQLCheck("SELECT COUNT(*) FROM scratch", 1))]),
-    orm.Migration("0003_rename", orm.RenameColumn("scratch", "n", "qty"),
-                  down=[orm.RenameColumn("scratch", "qty", "n")],
-                  pre=[orm.ColumnExists("scratch", "n")], on_fail="mark_ran"),
-    orm.Migration("0004_py", orm.RunPython(lambda db: db.execute("UPDATE scratch SET qty = qty + 1"))),
+    Migration("0001_scratch", RunSQL("CREATE TABLE scratch (code TEXT PRIMARY KEY, n INTEGER)"),
+                  down=[DropTable("scratch")]),
+    Migration("0002_seed", RunSQL("INSERT INTO scratch (code, n) VALUES (:c, :n)", c="a", n=1),
+                  down=[RunSQL("DELETE FROM scratch WHERE code = :c", c="a")],
+                  pre=[TableExists("scratch"), Not(SQLCheck("SELECT COUNT(*) FROM scratch", 1))]),
+    Migration("0003_rename", RenameColumn("scratch", "n", "qty"),
+                  down=[RenameColumn("scratch", "qty", "n")],
+                  pre=[ColumnExists("scratch", "n")], on_fail="mark_ran"),
+    Migration("0004_py", RunPython(lambda db: db.execute("UPDATE scratch SET qty = qty + 1"))),
 ]
-assert orm.upgrade(code, db2, to="0003") == ["0001_scratch", "0002_seed", "0003_rename"]
-assert orm.upgrade(code, db2) == ["0004_py"]
+assert upgrade(code, db2, to="0003") == ["0001_scratch", "0002_seed", "0003_rename"]
+assert upgrade(code, db2) == ["0004_py"]
 assert db2.query_value("SELECT qty FROM scratch") == 2
 try:
-    orm.downgrade(code, db2)                       # 0004 has no down
+    downgrade(code, db2)                       # 0004 has no down
 except ValueError as e:
     print(e)                                       # migration 0004_py has no down operations: it cannot be reverted
-assert orm.downgrade(code[:3], db2, to="0001") == ["0003_rename", "0002_seed"]
+assert downgrade(code[:3], db2, to="0001") == ["0003_rename", "0002_seed"]
 ```
 
 ### Pitfalls
@@ -775,7 +784,7 @@ assert orm.downgrade(code[:3], db2, to="0001") == ["0003_rename", "0002_seed"]
 - **Do not open connections before forking yourself:** forked children drop the inherited connection, but each `Database()` registers an at-fork hook for as long as the process lives. Create `Database` objects once, at import time.
 - **Connection count:** the default of one connection per thread can exceed the database's `max_connections` (servers × workers × 65). Set `?max_connections=N` or use a pooler.
 - **A dropped connection is not retried.** The statement that hit it raises `DatabaseError`, and the next query reconnects. Retry idempotent work yourself.
-- **The first connect error is not an `orm` exception.** Catch `Exception`, or the driver's error, as well as `orm.DatabaseError`, around code that may make the first connection.
+- **The first connect error is not a `hayabusa.db` exception.** Catch `Exception`, or the driver's error, as well as `DatabaseError`, around code that may make the first connection.
 - **`ne` and `exclude` drop NULL rows:** `filter(x__ne=3)` and `exclude(x=3)` do not return rows where `x IS NULL`. Add `| Q(x=None)` to include them.
 - **`exclude()` with no arguments matches nothing.**
 - **Joins through to-many relations repeat rows:** `Author.filter(books__price__gt=1)` returns an author once per matching book. Add `.distinct()`. `count()` already counts each row once. Annotating two to-many aggregates in one query, such as `Count("books")` and `Count("tags")`, multiplies the counts.
@@ -798,4 +807,4 @@ assert orm.downgrade(code[:3], db2, to="0001") == ["0003_rename", "0002_seed"]
 - **`to_dict()` and `c.json(obj)` send every column**, including secrets such as password hashes. Build the dict yourself for public output.
 - **`order_by()` replaces the ordering, and without it row order is undefined.** Pagination with slices needs an explicit `order_by`.
 - **Migrations on MySQL and Oracle are not atomic.** Back up the database before running migrations that drop or alter anything. Run them from one place (a release step) on SQLite and Oracle, which have no migration lock.
-- **`orm.migrate()` never changes existing columns.** A changed type, `null` or `unique` needs an `AlterColumn` migration. A new `NOT NULL` column needs a constant `default`.
+- **`migrate()` never changes existing columns.** A changed type, `null` or `unique` needs an `AlterColumn` migration. A new `NOT NULL` column needs a constant `default`.

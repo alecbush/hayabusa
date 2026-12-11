@@ -3,25 +3,25 @@
 A model is a class that maps to a table. The class carries the usual ORM functions (`Book.create()`, `Book.filter()`, `Book.get()`, `Book.upsert()`), and each instance is one row (`book.save()`, `book.delete()`). Models read and write through the [`Database`](database.md) they are bound to.
 
 ```python
-from hayabusa import orm
+from hayabusa.db import Database, DateTime, Decimal, ForeignKey, migrate, Model, Text
 
-db = orm.Database("sqlite:///app.db")
-
-
-class Author(orm.Model):
-    name = orm.Text(max_length=100)
-    email = orm.Text(max_length=200, unique=True)
-    joined = orm.DateTime(auto_now_add=True)
+db = Database("sqlite:///app.db")
 
 
-class Book(orm.Model):
-    title = orm.Text(max_length=200, index=True)
-    price = orm.Decimal(10, 2, default=0)
-    author = orm.ForeignKey(Author, related_name="books")
+class Author(Model):
+    name = Text(max_length=100)
+    email = Text(max_length=200, unique=True)
+    joined = DateTime(auto_now_add=True)
+
+
+class Book(Model):
+    title = Text(max_length=200, index=True)
+    price = Decimal(10, 2, default=0)
+    author = ForeignKey(Author, related_name="books")
 
 
 db.bind([Author, Book])
-orm.migrate(db.models)                     # create the tables
+migrate(db.models)                     # create the tables
 
 ann = Author.create(name="Ann", email="ann@example.com")
 Book.create(title="Go", price="12.50", author=ann)
@@ -34,15 +34,15 @@ Contents: [Defining models](#defining-models) · [Fields](#fields) · [Creating 
 ## Defining models
 
 ```python
-class Book(orm.Model):
+class Book(Model):
     __table__ = "library_books"                 # optional: the table name
     __unique_together__ = [("author", "title")] # optional: UNIQUE over several columns
-    title = orm.Text(max_length=200)
-    author = orm.ForeignKey("Author", related_name="books")
+    title = Text(max_length=200)
+    author = ForeignKey("Author", related_name="books")
 ```
 
 - **Table name.** The class name in snake case, plural: `Book` → `books`, `BookTag` → `book_tags`, `Status` → `statuses`. Endings `s`, `x`, `z`, `ch` and `sh` get `es`, others `s` (`Category` → `categorys`). Set `__table__` to choose.
-- **Primary key.** Every model gets `id = orm.AutoField()`, an auto-increment integer, unless a field has `primary_key=True`. Use `id = orm.AutoField(big=True)` for a 64-bit key. There are no composite keys, and a `ForeignKey` cannot be the key.
+- **Primary key.** Every model gets `id = AutoField()`, an auto-increment integer, unless a field has `primary_key=True`. Use `id = AutoField(big=True)` for a 64-bit key. There are no composite keys, and a `ForeignKey` cannot be the key.
 - **References by name.** `ForeignKey("Author")` refers to a model defined later, or to the model itself.
 - **No inheritance.** A subclass of a model does not inherit its fields, and there are no abstract models.
 - **No `class Meta`.** `__table__` and `__unique_together__` are the only class options.
@@ -51,20 +51,20 @@ class Book(orm.Model):
 ## Fields
 
 ```python
-class Product(orm.Model):
-    sku = orm.Text(max_length=20, unique=True)
-    name = orm.Text(max_length=200, index=True)
-    price = orm.Decimal(10, 2)
-    stock = orm.Int(default=0)
-    weight = orm.Float(null=True)
-    active = orm.Bool(default=True)
-    tags = orm.JSON(default=list)
-    photo = orm.Bytes(null=True)
-    ref = orm.UUID(default=uuid.uuid4)
-    released = orm.Date(null=True)
-    opens = orm.Time(null=True)
-    created = orm.DateTime(auto_now_add=True)
-    updated = orm.DateTime(auto_now=True)
+class Product(Model):
+    sku = Text(max_length=20, unique=True)
+    name = Text(max_length=200, index=True)
+    price = Decimal(10, 2)
+    stock = Int(default=0)
+    weight = Float(null=True)
+    active = Bool(default=True)
+    tags = JSON(default=list)
+    photo = Bytes(null=True)
+    ref = UUID(default=uuid.uuid4)
+    released = Date(null=True)
+    opens = Time(null=True)
+    created = DateTime(auto_now_add=True)
+    updated = DateTime(auto_now=True)
 ```
 
 | Field | Python value | Accepts on save |
@@ -123,17 +123,17 @@ A `Text` without `max_length` that is unique or indexed gets a length where the 
 ## Creating tables
 
 ```python
-orm.migrate(db.models)
+migrate(db.models)
 ```
 
 `migrate()` creates missing tables (with the link tables of many-to-many fields) and adds missing columns and indexes. It never drops, renames or changes anything, so it is safe to run on every start. Adding a `NOT NULL` column to a table that has rows needs a constant `default`.
 
 | Function | Effect |
 |---|---|
-| `orm.migrate(models, db=None, dry_run=False)` | As above; returns the SQL. `dry_run=True` only returns it. |
-| `orm.diff(models, db=None)` | `{"missing_tables": [...], "missing_columns": {...}, "extra_columns": {...}}`; changes nothing. |
-| `orm.drop_tables(models, db=None)` | Drops the tables. Destroys data; meant for tests. |
-| `orm.create_table_sql(model, db.dialect)` | The `CREATE TABLE` and `CREATE INDEX` statements. |
+| `migrate(models, db=None, dry_run=False)` | As above; returns the SQL. `dry_run=True` only returns it. |
+| `diff(models, db=None)` | `{"missing_tables": [...], "missing_columns": {...}, "extra_columns": {...}}`; changes nothing. |
+| `drop_tables(models, db=None)` | Drops the tables. Destroys data; meant for tests. |
+| `create_table_sql(model, db.dialect)` | The `CREATE TABLE` and `CREATE INDEX` statements. |
 
 `db` defaults to the database the models are bound to. For renames, drops and type changes, use [migrations](migrations.md).
 
@@ -292,7 +292,7 @@ A foreign key can be compared with an instance or a key: `filter(author=ann)`, `
 `Q` combines conditions with `|` (or), `&` (and) and `~` (not). `F` refers to a column, in comparisons and updates:
 
 ```python
-from hayabusa.orm import Q, F
+from hayabusa.db import F, Q
 
 Book.filter(Q(price__lt=10) | Q(title__icontains="free"), ~Q(author=ann))
 Product.filter(stock__lt=F("reorder_level"))
@@ -305,7 +305,7 @@ Expressions use `+`, `-`, `*` and `/` between `F` objects and values, either way
 ## Aggregates
 
 ```python
-from hayabusa.orm import Avg, Count, Max, Min, Sum
+from hayabusa.db import Avg, Count, Max, Min, Sum
 
 Book.aggregate(n=Count("id"), average=Avg("price"), top=Max("price"))
 # {"n": 3, "average": Decimal(...), "top": Decimal(...)}
@@ -329,8 +329,8 @@ For grouping that the models do not describe, use the [query builder](database.m
 ### Foreign keys
 
 ```python
-class Book(orm.Model):
-    author = orm.ForeignKey(Author, related_name="books", on_delete="CASCADE")
+class Book(Model):
+    author = ForeignKey(Author, related_name="books", on_delete="CASCADE")
 ```
 
 | Argument | Meaning |
@@ -352,8 +352,8 @@ The column is `<name>_id` and gets an index. A one-to-one relation is `ForeignKe
 ### Many-to-many
 
 ```python
-class Book(orm.Model):
-    tags = orm.ManyToMany(Tag, related_name="books")
+class Book(Model):
+    tags = ManyToMany(Tag, related_name="books")
 ```
 
 A link table, `books_tags` (or `table=`), holds one row per link; `migrate()` creates it. Both accessors return query sets with these extra methods:
@@ -383,16 +383,16 @@ for a in Author.prefetch_related("books"):       # one extra query for all autho
 
 ## Validation and errors
 
-Saving validates every field first. A bad or missing value raises `orm.ValidationError`, whose `errors` is a dict of field name to message, with every failing field. `create`, `bulk_create`, `upsert` and `update` validate too. A broken unique, foreign-key or not-null rule in the database raises `orm.IntegrityError`.
+Saving validates every field first. A bad or missing value raises `ValidationError`, whose `errors` is a dict of field name to message, with every failing field. `create`, `bulk_create`, `upsert` and `update` validate too. A broken unique, foreign-key or not-null rule in the database raises `IntegrityError`.
 
 ```python
 @app.onError
 def on_error(err, c):
-    if isinstance(err, orm.ValidationError):
+    if isinstance(err, ValidationError):
         return c.json({"errors": err.errors}, 422)
-    if isinstance(err, orm.DoesNotExist):
+    if isinstance(err, DoesNotExist):
         return c.json({"error": "not found"}, 404)
-    if isinstance(err, orm.IntegrityError):
+    if isinstance(err, IntegrityError):
         return c.json({"error": "conflicts with existing data"}, 409)
     raise err
 ```

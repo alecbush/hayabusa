@@ -1,6 +1,6 @@
 ---
 name: hayabusa
-description: Build, change, test, debug or deploy a web app that uses the hayabusa Python framework (`from hayabusa import Hayabusa`, `hayabusa.orm`, `hayabusa.schema`, `hayabusa.templates`, `hayabusa.middleware`, `app.listen()`). Use for routes, handlers, request/response handling, ORM models and queries, migrations, schemas, templates, middleware (sessions, CSRF, CORS), WebSockets, static files, workers, and "worker is not responding" hangs.
+description: Build, change, test, debug or deploy a web app that uses the hayabusa Python framework (`from hayabusa import Hayabusa`, `hayabusa.db`, `hayabusa.schema`, `hayabusa.templates`, `hayabusa.middleware`, `app.listen()`). Use for routes, handlers, request/response handling, ORM models and queries, migrations, schemas, templates, middleware (sessions, CSRF, CORS), WebSockets, static files, workers, and "worker is not responding" hangs.
 ---
 
 # hayabusa
@@ -14,7 +14,7 @@ The API is not Flask, FastAPI or Django; names differ. Look up every call you ar
 | File | Covers |
 |---|---|
 | `api-core.md` | `Hayabusa`, routing, middleware registration, sub-apps, errors, `c.req`, `c` responses, streaming/SSE, static files, `@threaded`, WebSockets and pub/sub, `listen()`/`serve()`, env vars, `app.request()` testing, CLI, pitfalls |
-| `api-orm.md` | `hayabusa.orm`: `Database`, query builder, models, fields, relations, QuerySet, upsert, transactions, raw SQL, exceptions, migrations |
+| `api-db.md` | `hayabusa.db`: `Database`, query builder, models, fields, relations, QuerySet, upsert, transactions, raw SQL, exceptions, migrations |
 | `api-schema-templates-middleware.md` | `hayabusa.schema` validation, `hayabusa.templates` syntax and `c.render`, `hayabusa.middleware` (`session`, `csrf`, `cors`, `secure_headers`, `sign`/`unsign`) |
 
 Search them with grep (e.g. `grep -n "def \|^### " api-core.md`) instead of guessing.
@@ -61,7 +61,7 @@ Response builders return a value the handler must `return`: `c.text`, `c.json`, 
 5. **Middleware patterns** are only `"*"`, exact paths and `"/prefix/*"`; `"/users/:id"` never matches.
 6. **`c.header()` appends**, never replaces. Set the content type through the builder (`c.body(..., content_type=...)`).
 7. **Routing:** no 405, no automatic OPTIONS, trailing slash matters, static routes beat patterns, patterns match in registration order. Register `app.static("/", ...)` last.
-8. **ORM:** `db = orm.Database(url)`, then `db.bind([Model, ...])`; create tables with `orm.migrate(models)` in development or migration files (`hayabusa makemigrations`, `hayabusa migrate`) in production. Queries are called on the model class: `Book.filter(...)`, `Book.get(id=1)`, `Book.create(...)`, `Book.upsert(on="email", ...)`; there is no `Model.objects`. SQL over tables, without models: `db.select(...).from_("books b").join(...).where(...).all()`, `db.insert/update/delete(table)...execute()`. Transactions: `with db.transaction():`. There is no `class Meta`, no `atomic`, no field `choices`. Every DB call belongs in a `@threaded` handler.
+8. **ORM (`hayabusa.db`; there is no `hayabusa.orm`):** `from hayabusa.db import Database, Model, Text, ...`, `db = Database(url)`, then `db.bind([Model, ...])`; create tables with `migrate(models)` in development or migration files (`hayabusa makemigrations`, `hayabusa migrate`) in production. Queries are called on the model class: `Book.filter(...)`, `Book.get(id=1)`, `Book.create(...)`, `Book.upsert(on="email", ...)`; there is no `Model.objects`. SQL over tables, without models: `db.select(...).from_("books b").join(...).where(...).all()`, `db.insert/update/delete(table)...execute()`. Transactions: `with db.transaction():`. There is no `class Meta`, no `atomic`, no field `choices`. Every DB call belongs in a `@threaded` handler.
 9. **Templates** live in `<app folder>/templates`; `{{ x }}` escapes, `{{! x }}` is raw, control blocks close with `{% end %}` (`{% block %}` closes with `{% endblock %}`; check `api-schema-templates-middleware.md` for the exact tags), no `{# #}` comments, an empty block body is an error. Nothing is injected: pass every value to `c.render` explicitly.
 10. **Never enable `debug=True` / `HAYABUSA_DEBUG=1` in production**: it sends tracebacks to clients.
 

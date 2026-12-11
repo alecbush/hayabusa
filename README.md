@@ -184,20 +184,20 @@ def order(c):
 ### ORM
 
 ```python
-from hayabusa import orm
+from hayabusa.db import Database, Decimal, ForeignKey, migrate, Model, Text
 
-db = orm.Database("postgresql://app:secret@db/app")  # or sqlite:///app.db, mysql://, mssql://, oracle://
+db = Database("postgresql://app:secret@db/app")  # or sqlite:///app.db, mysql://, mssql://, oracle://
 
-class Author(orm.Model):
-    name = orm.Text(max_length=100)
+class Author(Model):
+    name = Text(max_length=100)
 
-class Book(orm.Model):
-    title = orm.Text(max_length=200, index=True)
-    price = orm.Decimal(10, 2)
-    author = orm.ForeignKey(Author, related_name="books")
+class Book(Model):
+    title = Text(max_length=200, index=True)
+    price = Decimal(10, 2)
+    author = ForeignKey(Author, related_name="books")
 
 db.bind([Author, Book])                              # these models use db
-orm.migrate(db.models)
+migrate(db.models)
 
 Book.filter(price__lt=20, author__name__icontains="ann").select_related("author").order_by("-price")[:10]
 ```
@@ -293,7 +293,7 @@ mysite/
 | [Requests and responses](docs/requests-and-responses.md) | the context, forms, uploads, cookies, streaming, static files and their caching, ranges and compression |
 | [Schemas](docs/schemas.md) | typed validation of request data and responses |
 | [Templates](docs/templates.md) | syntax, layouts, escaping |
-| [ORM](docs/orm.md) | models, queries, relations, transactions, migrations |
+| [Database and models](docs/db.md) | models, queries, relations, transactions, migrations |
 | [Middleware](docs/middleware.md) | security headers, CSRF, sessions, CORS |
 | [WebSockets](docs/websockets.md) | callbacks, publish/subscribe, authentication |
 | [Testing](docs/testing.md) | in-process requests |
@@ -320,7 +320,7 @@ python examples/chat/app.py           # WebSocket chat rooms
 ## Repository layout
 
 ```
-hayabusa/     the framework: server.py, orm.py, schema.py, templates.py, middleware.py, cli.py
+hayabusa/     the framework: server.py, db.py, schema.py, templates.py, middleware.py, cli.py
 core/         the optional Rust core (hayabusa-core)
 docs/         documentation
 examples/     runnable apps
@@ -335,7 +335,7 @@ deploy/       Dockerfile and Compose file for the examples
 pip install -e . -r requirements-dev.txt
 bash tests/pg_setup.sh                # optional: the PostgreSQL the Postgres cases use
 python tests/test_app.py && python tests/test_server.py && python tests/test_ws.py
-python tests/test_orm.py && python tests/test_schema.py
+python tests/test_db.py && python tests/test_schema.py
 ```
 
 ## License

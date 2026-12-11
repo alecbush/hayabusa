@@ -6,12 +6,13 @@ import logging
 import os
 from random import randint
 
-from hayabusa import Hayabusa, orm
+from hayabusa import Hayabusa
+from hayabusa.db import Database, Int, Model, Text
 
 from common import HOST, N_ITEMS, PG_URL, PORT, WORKERS
 
 app = Hayabusa(threaded=True)
-db = orm.Database(PG_URL + "?sslmode=disable")
+db = Database(PG_URL + "?sslmode=disable")
 
 if os.environ.get("RAW") == "1":
     app.get("/db/one", lambda c: c.json(db.query_one("SELECT id, name, price FROM bench_items WHERE id = :id",
@@ -24,10 +25,10 @@ if os.environ.get("RAW") == "1":
         db.execute("UPDATE bench_items SET price = :p WHERE id = :id", p=randint(1, 1000), id=randint(1, N_ITEMS))
         return c.json({"updated": 1})
 else:
-    class Item(orm.Model):
+    class Item(Model):
         __table__ = "bench_items"
-        name = orm.Text()
-        price = orm.Int()
+        name = Text()
+        price = Int()
     db.bind([Item])
 
     app.get("/db/one", lambda c: c.json(Item.get(id=randint(1, N_ITEMS))))

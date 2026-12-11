@@ -1,32 +1,33 @@
-# ORM
+# Database and models: `hayabusa.db`
 
-`hayabusa.orm` works with PostgreSQL, SQLite, MySQL/MariaDB, SQL Server and Oracle. It has two parts:
+`hayabusa.db` is Hayabusa's ORM. It works with PostgreSQL, SQLite, MySQL/MariaDB, SQL Server and Oracle. It has two parts:
 
 - **[Database](database.md)**: one database. It holds the connections and runs transactions, and it is a query builder over table names (`db.select(...).from_("books").join(...)`) that returns plain dicts. Raw SQL goes here too.
 - **[Models](models.md)**: classes mapped to tables. The class carries the ORM functions (`Book.create()`, `Book.filter()`, `Book.get()`, `Book.upsert()`) and each instance is a row (`book.save()`, `book.delete()`).
 
 Schema changes after the first release are [Migrations](migrations.md).
 
+Import what you use from it, and keep the name `db` for your database:
+
 ```python
-from hayabusa import orm
-from hayabusa.orm import Count, F
+from hayabusa.db import Count, Database, Decimal, F, ForeignKey, migrate, Model, Text
 
-db = orm.Database("sqlite:///app.db")
-
-
-class Author(orm.Model):
-    name = orm.Text(max_length=100)
-    email = orm.Text(max_length=200, unique=True)
+db = Database("sqlite:///app.db")
 
 
-class Book(orm.Model):
-    title = orm.Text(max_length=200)
-    price = orm.Decimal(10, 2, default=0)
-    author = orm.ForeignKey(Author, related_name="books")
+class Author(Model):
+    name = Text(max_length=100)
+    email = Text(max_length=200, unique=True)
+
+
+class Book(Model):
+    title = Text(max_length=200)
+    price = Decimal(10, 2, default=0)
+    author = ForeignKey(Author, related_name="books")
 
 
 db.bind([Author, Book])                      # these models read and write through db
-orm.migrate(db.models)                       # create missing tables; never drops anything
+migrate(db.models)                       # create missing tables; never drops anything
 
 # models: rows as objects
 ann = Author.create(name="Ann", email="ann@example.com")
@@ -63,4 +64,4 @@ with db.transaction():                       # all of the above can share a tran
 
 Every value is sent as a bound parameter, and table and column names come from model definitions or are checked and quoted by the builder, so queries built through the ORM are not open to SQL injection.
 
-The complete reference, with every argument and edge case, is [api-orm.md](../hayabusa/skill/api-orm.md).
+The complete reference, with every argument and edge case, is [api-db.md](../hayabusa/skill/api-db.md).

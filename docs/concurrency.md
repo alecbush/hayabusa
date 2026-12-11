@@ -56,7 +56,7 @@ The cost is a thread hand-off per request. In the [benchmarks](benchmarks.md) a 
 
 Threaded handlers in one worker run at the same time, so code they share must be thread-safe.
 
-- The [ORM](orm.md) gives each thread its own database connection. You do not need a lock around queries.
+- The [ORM](db.md) gives each thread its own database connection. You do not need a lock around queries.
 - Module-level dicts and lists that handlers change need a `threading.Lock`.
 - Each worker is a separate process with its own memory. A cache held in a Python variable exists once per worker.
 - [WebSocket](websockets.md) methods and `app.publish()` may be called from any thread.

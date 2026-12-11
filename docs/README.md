@@ -13,7 +13,7 @@ Hayabusa (隼, the peregrine falcon) is a fast, fully synchronous Python web fra
 - [Requests and responses](requests-and-responses.md): the context `c`, forms, uploads, cookies, streaming, static files
 - [Schemas](schemas.md): typed validation of request data and of responses
 - [Templates](templates.md): HTML templates with layouts
-- [ORM](orm.md): overview of the two parts
+- [Database and models](db.md) (`hayabusa.db`, the ORM): overview
   - [Database](database.md): connections, query builder (joins, group by, upsert), raw SQL, transactions
   - [Models](models.md): fields, create/read/update/delete, upsert, queries, relations, aggregates
   - [Migrations](migrations.md): migration files, data migrations, preconditions
@@ -25,5 +25,5 @@ Hayabusa (隼, the peregrine falcon) is a fast, fully synchronous Python web fra
 
 - [Deployment](deployment.md): configuration, health checks, shutdown, Docker, systemd, reverse proxies, platforms
 - [The Rust core](rust-core.md): an optional extension that makes the server faster
-- [API reference](../hayabusa/skill/api-core.md) ([ORM](../hayabusa/skill/api-orm.md), [schemas, templates, middleware](../hayabusa/skill/api-schema-templates-middleware.md)): every public name, written for people and coding agents. `hayabusa skill` installs it with [SKILL.md](../hayabusa/skill/SKILL.md) in `.claude/skills/hayabusa` of a project.
+- [API reference](../hayabusa/skill/api-core.md) ([hayabusa.db](../hayabusa/skill/api-db.md), [schemas, templates, middleware](../hayabusa/skill/api-schema-templates-middleware.md)): every public name, written for people and coding agents. `hayabusa skill` installs it with [SKILL.md](../hayabusa/skill/SKILL.md) in `.claude/skills/hayabusa` of a project.
 - [Benchmarks](benchmarks.md): HTTP, PostgreSQL and WebSocket numbers against other Python frameworks, and how to reproduce them

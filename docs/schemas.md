@@ -182,6 +182,6 @@ class Post(schema.Schema):
 
 `c.json()` accepts an instance directly.
 
-Schemas and ORM models are separate on purpose: a model describes a table, and a schema describes one request or response. The ORM still validates on save, and its `orm.ValidationError` is a different exception that you map to a response in `app.onError` (see [ORM](orm.md)).
+Schemas and ORM models are separate on purpose: a model describes a table, and a schema describes one request or response. The ORM still validates on save, and its `ValidationError` is a different exception that you map to a response in `app.onError` (see [ORM](db.md)).
 
 Names used by `Schema` itself (`parse`, `partial`, `dump`, `to_dict`) cannot be field names.
