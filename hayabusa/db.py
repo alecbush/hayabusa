@@ -1,41 +1,43 @@
 """hayabusa.db: databases and models for hayabusa, on PostgreSQL, MySQL/MariaDB, SQLite, SQL Server and Oracle.
 
-    from hayabusa.db import Avg, Count, Database, DateTime, Decimal, F, ForeignKey, JSON, migrate, Model, Q, Text, sql
+    from datetime import date, datetime
+    from decimal import Decimal
+    from hayabusa.db import Database, Model, col, ref, many, fn, sql, migrate
     db = Database("postgresql://user:pass@localhost/app")    # or sqlite:///app.db, mysql://..., mssql://..., oracle://...
 
     class Author(Model):
-        name = Text(max_length=100)
-        email = Text(max_length=200, unique=True)
-        joined = DateTime(auto_now_add=True)
+        name: str = col(max_length=100)
+        email: str = col(max_length=200, unique=True)
+        joined: datetime = col(auto_now_add=True)
 
     class Book(Model):
-        title = Text(max_length=200, index=True)
-        price = Decimal(10, 2, default=0)
-        author = ForeignKey(Author, related_name="books", on_delete="CASCADE")
-        tags = JSON(default=list)
+        title: str = col(max_length=200, index=True)
+        price: Decimal = col(digits=10, places=2, default=0)
+        published: date | None                                    # nullable
+        author: Author = ref(backref="books", on_delete="cascade")
+        tags: list[str] = []                                      # JSON
 
-    db.bind([Author, Book])                                       # these models use db
-    migrate([Author, Book])                                   # create/add only; never drops
+    db.bind(Author, Book)                                         # these models use db
+    migrate([Author, Book])                                       # create/add only; never drops
 
-    a = Author.create(name="Ann", email="ann@example.com")
-    Book.create(title="Go", price=12, author=a)
-    Author.upsert(on="email", email="ann@example.com", name="Ann B.")  # insert, or update the matching row
-    cheap = Book.filter(price__lt=20, author__name__icontains="an").order_by("-price")[:10]
-    for b in cheap.select_related("author"):
+    ann = Author.create(name="Ann", email="ann@example.com")
+    Book.create(title="Go", price=12, author=ann)
+    Author.upsert({"email": "ann@example.com", "name": "Ann B."}, conflict=[Author.email])   # insert, or update
+    cheap = Book.where(Book.price < 20, Book.author.name.icontains("an")).order(-Book.price).limit(10)
+    for b in cheap.include(Book.author):                          # nothing runs before the loop (or .all())
         print(b.title, b.author.name)
-    Book.filter(author=a).update(price=F("price") * 2)
-    Q(price__gt=10) | ~Q(title__startswith="G")
-    Book.aggregate(n=Count("id"), avg=Avg("price"))
-    db.select("a.name", n=Count("*")).from_("books b").join("authors a", "a.id", "b.author_id") \
-        .group_by("a.name").having(n__gt=1).order_by("-n").all()     # query builder -> [{"name": ..., "n": 2}]
-    db.update("books").set(price=0).where(id=7).execute()
+    Book.where(author=ann).update(price=Book.price * 2)           # name=value is an equality
+    Book.where((Book.price > 10) | ~Book.title.startswith("G")).count()
+    Book.where().select(Book.author.name, n=fn.count(), avg=fn.avg(Book.price)).all()   # grouped: [{"name": ...}]
+    db.table("books b").join("authors a", on="a.id = b.author_id").where(sql("b.price < :p", p=20)) \
+        .select("a.name", "b.title").all()                        # the same Query on tables by name -> dicts
     db.sql("SELECT title FROM books WHERE price < :max", max=20).all()   # native SQL -> [{"title": "Go"}]
     with db.transaction():
         ...
 
 Drivers: SQLite uses the stdlib sqlite3. PostgreSQL needs psycopg 3, MySQL/MariaDB needs PyMySQL
 (or mysqlclient), SQL Server needs pyodbc, Oracle needs python-oracledb. Identifiers only ever come from
-model definitions and are quoted; every value is sent as a bound parameter.
+model definitions or are checked and quoted; every value is sent as a bound parameter.
 """
 import contextlib
 import copy
@@ -45,15 +47,17 @@ import json as _json
 import logging
 import os
 import re
+import inspect
 import runpy
+import sys
 import threading
 import time
+import types
+import typing
 import uuid as _uuid
 from urllib.parse import parse_qsl, unquote, urlsplit
 
-__all__ = ["Database", "Model", "sql", "ident", "Int", "BigInt", "Float", "Decimal", "Text", "Bool", "DateTime",
-           "Date", "Time", "JSON", "Bytes", "UUID", "ForeignKey", "ManyToMany", "Q", "F", "Count", "Sum", "Avg",
-           "Min", "Max",
+__all__ = ["Database", "Model", "col", "ref", "many", "fn", "sql", "ident", "Query",
            "migrate", "drop_tables", "diff", "Migration", "apply_migrations", "RenameColumn", "DropColumn",
            "AlterColumn", "RenameTable", "DropTable", "AddIndex", "CreateTables", "RunSQL", "RebuildTable",
            "upgrade", "downgrade", "DropIndex", "RunPython", "table", "make_migration",
@@ -110,7 +114,7 @@ class Dialect:
 
     def __init__(self):
         self._qc = {}  # quoted identifiers and "alias.column" strings: the same few are used by every query
-        self._sql = {}  # query shape -> its SQL, so a repeated query skips the compiler (QuerySet._fetch)
+        self._sql = {}  # query shape -> its SQL, so a repeated query skips the compiler (Query._fetch)
         q = self.quote
         self.qcol = lambda alias, col, _c=self._qc: _c.get((alias, col)) or _c.setdefault(
             (alias, col), "%s.%s" % (alias, q(col)) if alias else q(col))
@@ -696,10 +700,12 @@ class Database:
         finally:
             self._release()
 
-    def bind(self, models):
-        """make these models (and their many-to-many link tables) use this database: db.bind([Author, Book]).
+    def bind(self, *models):
+        """make these models (and their many-to-many link tables) use this database: db.bind(Author, Book).
         A model uses one database at a time: binding it again moves it. Bind at startup, before requests."""
-        models = list(models)
+        for m in models:
+            if not (isinstance(m, type) and issubclass(m, Model)):
+                raise TypeError("bind() takes model classes: db.bind(Author, Book), not %r" % (m,))
         for m in _with_links(models):
             m._meta.db = self
         self.models += [m for m in models if m not in self.models]
@@ -724,22 +730,12 @@ class Database:
         finally:
             self._release()
 
-    # -- query builder: table and column names, not models; rows come back as dicts ----------------------------
-    def select(self, *columns, **aggregates):
-        """db.select("b.title", "a.name AS author", n=Count("*")).from_("books b") ... .all()"""
-        return Select(self, None, columns, aggregates)
-
-    def insert(self, table):
-        """db.insert("tags").values({"name": "a"}, {"name": "b"}).on_conflict("name").execute()"""
-        return Insert(self, table)
-
-    def update(self, table):
-        """db.update("books").set(price=F("price") * 2).where(author_id=1).execute()"""
-        return Update(self, table)
-
-    def delete(self, table):
-        """db.delete("books").where(price__lt=1).execute()"""
-        return Delete(self, table)
+    def table(self, name):
+        """a query on a table by name, for what no model covers: db.table("books b").where(...).all() gives
+        dicts. The same Query as Book.where(...): where, order, limit, select, group, having, join; update,
+        delete, insert and upsert write."""
+        _ref(self.dialect, name, True)
+        return Query(None, self, name)
 
     def execute_raw(self, sql):
         c = self._conn()
@@ -793,141 +789,13 @@ def _parse_named(sql):
     return out
 
 
-class SQL:
-    """SQL text with :name parameters. db.sql(...) makes a statement that can run; sql(...) makes a fragment for
-    use inside a query or another statement."""
-    __slots__ = ("text", "params", "db", "model")
-
-    def __init__(self, text, params, db=None, model=None):
-        self.text, self.params, self.db, self.model = text, params, db, model
-
-    def _render(self, dia, add):
-        """-> the SQL for this database; add(value) binds a value and returns its placeholder"""
-        text, params = self.text, self.params
-        if isinstance(text, dict):
-            text = text.get(dia.name, text.get("*"))
-            if text is None:
-                raise ValueError("no SQL for %s" % dia.name)
-        parts = _parsed.get(text)
-        if parts is None:
-            if len(_parsed) >= 512:
-                _parsed.clear()
-            parts = _parsed[text] = _parse_named(text)
-        out, used = [], set()
-        for chunk, name in parts:
-            out.append(chunk)
-            if name is None:
-                continue
-            if name not in params:
-                raise ValueError("no value for :%s" % name)
-            used.add(name)
-            v = params[name]
-            if isinstance(v, (SQL, Ident)):
-                out.append(v._render(dia, add))
-                continue
-            items = v if isinstance(v, (list, tuple)) else (v,)
-            if not items:
-                raise ValueError(":%s is an empty list" % name)
-            out.append(", ".join(add(x.pk if isinstance(x, Model) else x) for x in items))
-        if len(used) != len(params):
-            raise ValueError("%s not in the SQL" % ", ".join(sorted(":" + n for n in set(params) - used)))
-        return "".join(out)
-
-    def sql(self, db=None):
-        """-> (SQL, params) as the database gets them"""
-        db = db or self.db
-        if db is None:
-            raise TypeError("sql(...) is a fragment: a statement to run comes from db.sql(...)")
-        args = []
-
-        def add(v):
-            args.append(v)
-            return db.dialect.param(len(args))
-        return self._render(db.dialect, add), args
-
-    def _execute(self):
-        sql, args = self.sql()
-        return self.db._execute(sql, args)
-
-    def as_(self, model):
-        """rows as instances of this model: columns are matched to its fields by name, values converted as in
-        any model query"""
-        return SQL(self.text, self.params, self.db, model)
-
-    def all(self):
-        """-> every row: a dict each, or a model instance after .as_(Model)"""
-        res = self._execute()
-        if self.model is None:
-            return _dicts(res)
-        by_col = {f.column.lower(): f for f in self.model._meta.fields}
-        try:
-            fields = [by_col[c.lower()] for c in res.columns]
-        except KeyError as e:
-            raise ValueError("%s has no column %s" % (self.model.__name__, e)) from None
-        return [_hydrate(self.model, self.db, [f.attr for f in fields], r, [f.to_python for f in fields])
-                for r in res.rows]
-
-    def __iter__(self):
-        return iter(self.all())
-
-    def first(self):
-        """-> the first row, or None when there is none"""
-        rows = self.all()
-        return rows[0] if rows else None
-
-    def one(self):
-        """-> the only row. No row raises DoesNotExist, more than one MultipleObjectsReturned."""
-        rows = self.all()
-        if len(rows) != 1:
-            raise (MultipleObjectsReturned if rows else DoesNotExist)("one(): the query returned %d rows" % len(rows))
-        return rows[0]
-
-    def scalar(self):
-        """-> the only column of the first row (SELECT COUNT(*) ...), or None when there is no row"""
-        res = self._execute()
-        if len(res.columns) != 1:
-            raise ValueError("scalar(): the query returns %d columns, not 1" % len(res.columns))
-        return res.rows[0][0] if res.rows else None
-
-    def run(self):
-        """run a statement that returns no rows (UPDATE, INSERT, DELETE, DDL) -> the number of rows it changed"""
-        return self._execute().rowcount
-
-    def __repr__(self):
-        return "sql(%r)" % (self.text,)
-
-
-class Ident:
-    """ident("books.title"): a table or column name that comes from a variable, checked and quoted"""
-    __slots__ = ("name",)
-
-    def __init__(self, name):
-        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_]\w*(\.[A-Za-z_]\w*)*", name):
-            raise ValueError("%r is not a table or column name" % (name,))
-        self.name = name
-
-    def _render(self, dia, add):
-        return ".".join(dia.quote(p) for p in self.name.split("."))
-
-
-def sql(text, **params):
-    """a piece of SQL for use inside a query: Book.filter(sql("lower(title) = :t", t="go")),
-    db.select("title", sql("row_number() OVER (ORDER BY price) AS n")), order_by(sql("random()"))"""
-    return SQL(text, params)
-
-
-def ident(name):
-    """a checked, quoted name: db.sql("SELECT * FROM :t ORDER BY :c", t=ident(table), c=ident(column))"""
-    return Ident(name)
-
-
 def _db(db, model=None):
     """the database to use: the one given, else the one the model is bound to"""
     db = db or (model._meta.db if model is not None else None)
     if db is None:
         if model is None:
             raise RuntimeError("no database given")
-        raise RuntimeError("%s is not bound to a database: call db.bind([%s])" % (model.__name__, model.__name__))
+        raise RuntimeError("%s is not bound to a database: call db.bind(%s)" % (model.__name__, model.__name__))
     return db
 
 
@@ -954,6 +822,13 @@ class Field:
         self.model, self.name = model, name
         self.column = self.column or name
         self.attr = name
+        self.col = Col(model, (name,))
+
+    def __get__(self, obj, owner):
+        """Book.price is the column, for conditions; book.price is the value, kept on the instance"""
+        if obj is None:
+            return self.col
+        raise AttributeError("%s.%s is not loaded" % (owner.__name__, self.attr))
 
     def get_default(self):
         if self.default is _NOTSET:
@@ -1208,7 +1083,7 @@ class ForeignKey(Field):
     @property
     def target(self):
         if isinstance(self.to, str):
-            self.to = Model._registry[self.to]
+            self.to = _named_model(self.to, self.model)
         return self.to
 
     def bind(self, model, name):
@@ -1216,6 +1091,7 @@ class ForeignKey(Field):
         self.column = name + "_id"
         self.attr = name + "_id"
         setattr(model, name, _ForwardDescriptor(self))
+        setattr(model, self.attr, self)  # Book.author_id: the same column as Book.author
         # reverse accessor on the target once it is known
         tgt = self.to if not isinstance(self.to, str) else None
         if tgt is not None:
@@ -1227,7 +1103,8 @@ class ForeignKey(Field):
         rel = self.related_name or self.model.__name__.lower() + "_set"
         if rel == "+":  # no reverse accessor (used by many-to-many link tables)
             return
-        setattr(tgt, rel, _ReverseDescriptor(self))
+        _free_name(tgt, rel)
+        setattr(tgt, rel, _ReverseDescriptor(self, Col(tgt, (rel,))))
         tgt._meta.reverse[rel] = self
 
     def to_python(self, v):
@@ -1253,13 +1130,13 @@ class ManyToMany:
     @property
     def target(self):
         if isinstance(self.to, str):
-            self.to = Model._registry[self.to]
+            self.to = _named_model(self.to, self.owner)
         return self.to
 
     def bind(self, owner, name):
         self.owner, self.name = owner, name
         owner._meta.m2m[name] = self
-        setattr(owner, name, _M2MDescriptor(self, True))
+        setattr(owner, name, _M2MDescriptor(self, True, Col(owner, (name,))))
         if isinstance(self.to, str) and self.to not in Model._registry:
             Model._pending_m2m.append(self)
         else:
@@ -1268,7 +1145,8 @@ class ManyToMany:
     def _bind_reverse(self):
         rel = self.related_name or self.owner.__name__.lower() + "_set"
         self.reverse_name = rel
-        setattr(self.target, rel, _M2MDescriptor(self, False))
+        _free_name(self.target, rel)
+        setattr(self.target, rel, _M2MDescriptor(self, False, Col(self.target, (rel,))))
         self.target._meta.m2m_reverse[rel] = self
 
     @property
@@ -1289,43 +1167,39 @@ class ManyToMany:
 
 
 class _M2MDescriptor:
-    def __init__(self, m, forward):
-        self.m, self.forward = m, forward
+    def __init__(self, m, forward, col):
+        self.m, self.forward, self.col = m, forward, col
 
     def __get__(self, obj, owner):
         if obj is None:
-            return self
+            return self.col
         m = self.m
         m.through  # build the link model so src/dst exist
         other = m.target if self.forward else m.owner
-        path = m.reverse_name if self.forward else m.name
-        qs = M2MQuerySet(other, obj._db)
-        qs._q = Q(**{path: obj.pk})
-        qs._link = (m, self.forward, obj)
-        pre = obj.__dict__.get("_prefetch", {}).get(m.name if self.forward else m.reverse_name)
-        if pre is not None:
-            qs._cache = pre
-        return qs
+        q = M2MQuery(other, obj._db)
+        q._where = (Cmp("=", Col(other, (m.reverse_name if self.forward else m.name,)), obj.pk),)
+        q._link = (m, self.forward, obj)
+        q._cache = obj.__dict__.get("_prefetch", {}).get(m.name if self.forward else m.reverse_name)
+        return q
 
     def __set__(self, obj, value):
         raise AttributeError("use .set([...]) to replace many-to-many links")
 
 
 class _ForwardDescriptor:
-    """book.author -> Author (loaded once, cached); book.author = a sets author_id"""
+    """Book.author -> the column; book.author -> Author (loaded once, cached); book.author = a sets author_id"""
 
     def __init__(self, f):
         self.f = f
 
     def __get__(self, obj, owner):
         if obj is None:
-            return self.f
+            return self.f.col
         cache = obj.__dict__.setdefault("_cache", {})
         name = self.f.name
         if name not in cache:
             fk = obj.__dict__.get(self.f.attr)
-            cache[name] = None if fk is None else QuerySet(self.f.target, obj._db).get(
-                **{self.f.target._meta.pk.name: fk})
+            cache[name] = None if fk is None else Query(self.f.target, obj._db).get(fk)
         return cache[name]
 
     def __set__(self, obj, value):
@@ -1338,20 +1212,126 @@ class _ForwardDescriptor:
 
 
 class _ReverseDescriptor:
-    """author.books -> QuerySet of books whose author is this author (prefetched results are reused)"""
+    """Author.books -> the relation, for conditions; author.books -> a Query of the books whose author this is
+    (rows loaded by include() are reused)"""
 
-    def __init__(self, f):
-        self.f = f
+    def __init__(self, f, col):
+        self.f, self.col = f, col
 
     def __get__(self, obj, owner):
         if obj is None:
-            return self
-        qs = QuerySet(self.f.model, obj._db).filter(**{self.f.attr: obj.pk})
-        qs._related = (self.f, obj)
-        pre = obj.__dict__.get("_prefetch", {}).get(self.f.related_name or self.f.model.__name__.lower() + "_set")
-        if pre is not None:
-            qs._cache = pre
-        return qs
+            return self.col
+        q = Query(self.f.model, obj._db).where(self.f.col == obj.pk)
+        q._related = (self.f, obj)
+        q._cache = obj.__dict__.get("_prefetch", {}).get(self.f.related_name or self.f.model.__name__.lower() + "_set")
+        return q
+
+
+def _named_model(name, near):
+    """the model a string names: the one in the module of the model that refers to it, else the last defined"""
+    m = getattr(sys.modules.get(near.__module__), name, None)
+    if not (isinstance(m, type) and issubclass(m, Model)):
+        m = Model._registry.get(name)
+    if m is None:
+        raise TypeError("%s refers to a model %r that is not defined" % (near.__name__, name))
+    return m
+
+
+def _free_name(model, name):
+    """a field or relation must not take the name of something the model class already has"""
+    if name in _RESERVED or isinstance(model.__dict__.get(name), (Field, _ForwardDescriptor, _ReverseDescriptor,
+                                                                   _M2MDescriptor)):
+        raise TypeError("%s.%s: the name is taken%s" % (model.__name__, name, " by hayabusa.db: pick another"
+                                                        if name in _RESERVED else ""))
+
+
+class _Spec:
+    """what col(), ref() and many() return: the options of a field whose type is in the annotation"""
+    __slots__ = ("kind", "options")
+
+    def __init__(self, kind, options):
+        self.kind, self.options = kind, options
+
+
+def col(**options):
+    """options of a column whose type is its annotation: title: str = col(max_length=200, index=True).
+    For every type: default (a value or a function), unique, index, primary_key, column (its name in the table).
+    str: max_length. Decimal: digits, places. int: big. datetime: tz, auto_now, auto_now_add."""
+    return _Spec("col", options)
+
+
+def ref(backref=None, on_delete="cascade", **options):
+    """options of a reference to another model: author: Author = ref(backref="books", on_delete="cascade").
+    backref names the way back (author.books); on_delete is "cascade", "set null", "restrict" or "no action";
+    also default, unique, index."""
+    return _Spec("ref", dict(options, related_name=backref, on_delete=on_delete.upper()))
+
+
+def many(backref=None, table=None):
+    """options of a many-to-many relation: tags: list[Tag] = many(backref="books"). table names the link table."""
+    return _Spec("many", {"related_name": backref, "table": table})
+
+
+_TYPES = {str: Text, int: Int, float: Float, bool: Bool, _decimal.Decimal: Decimal, _dt.datetime: DateTime,
+          _dt.date: Date, _dt.time: Time, dict: JSON, list: JSON, typing.Any: JSON, bytes: Bytes, _uuid.UUID: UUID}
+_FWD = re.compile(r"""(?P<many>list\[)?["']?(?P<name>[A-Za-z_]\w*)["']?(?(many)\])(?P<null>\|None)?""")
+
+
+def _annotation(a, cls):
+    """a field's annotation -> (its type, or the name of a model not defined yet; nullable; many)"""
+    null = many = False
+    if isinstance(a, typing.ForwardRef):
+        a = a.__forward_arg__
+    if isinstance(a, str):
+        try:
+            a = eval(a, dict(vars(sys.modules[cls.__module__])), dict(vars(cls)))
+        except NameError:
+            m = _FWD.fullmatch(a.replace(" ", ""))
+            if m is None:
+                raise TypeError("%s: cannot read the annotation %r" % (cls.__name__, a)) from None
+            return m.group("name"), bool(m.group("null")), bool(m.group("many"))
+    if typing.get_origin(a) in (typing.Union, types.UnionType):
+        args = [x for x in typing.get_args(a) if x is not type(None)]
+        if len(args) != 1 or len(typing.get_args(a)) != 2:
+            raise TypeError("%s: a column has one type, or one type | None, not %r" % (cls.__name__, a))
+        null, a = True, args[0]
+    if typing.get_origin(a) is list and len(typing.get_args(a)) == 1:
+        inner = typing.get_args(a)[0]
+        inner = inner.__forward_arg__ if isinstance(inner, typing.ForwardRef) else inner
+        if isinstance(inner, str) or isinstance(inner, type) and issubclass(inner, Model):
+            return inner, null, True
+    return typing.get_origin(a) or a, null, many
+
+
+def _field(cls, name, annotation, spec):
+    """the field an annotated attribute declares"""
+    base, null, is_many = _annotation(annotation, cls)
+    if not isinstance(spec, _Spec):
+        if isinstance(spec, (list, dict)):  # each row gets its own copy, as a function default would give
+            spec = (lambda v: lambda: copy.deepcopy(v))(spec)
+        spec = _Spec(None, {} if spec is _NOTSET else {"default": spec})
+    o = dict(spec.options)
+    model = isinstance(base, str) or isinstance(base, type) and issubclass(base, Model)
+    want = "many" if is_many else "ref" if model else "col"
+    if spec.kind not in (None, want):
+        raise TypeError("%s.%s: %s() does not fit the type %r: use %s()" % (cls.__name__, name, spec.kind, annotation, want))
+    try:
+        if is_many:
+            if null:
+                raise TypeError("a list of models cannot be None")
+            return ManyToMany(base, **o)
+        if model:
+            return ForeignKey(base, null=null, **o)
+        ftype = _TYPES.get(base)
+        if ftype is None:
+            raise TypeError("no column type for %r" % (annotation,))
+        if "digits" in o:
+            o["max_digits"] = o.pop("digits")
+        if ftype is Int and o.pop("big", False):
+            ftype = BigInt
+        return ftype(null=null, **o)
+    except (TypeError, ValueError) as e:
+        raise type(e)("%s.%s: %s" % (cls.__name__, name, e)) from None
 
 
 # =====================================================================================================
@@ -1385,12 +1365,23 @@ class Model:
         super().__init_subclass__(**kw)
         meta = cls._meta = _Meta(cls, cls.__dict__.get("__table__") or _snake_plural(cls.__name__))
         meta.unique_together = tuple(tuple(x) for x in cls.__dict__.get("__unique_together__", ()))
+        for k, a in inspect.get_annotations(cls).items():
+            v = cls.__dict__.get(k, _NOTSET)
+            if k[:1] != "_" and not isinstance(v, (Field, ManyToMany)) and typing.get_origin(a) is not typing.ClassVar:
+                setattr(cls, k, _field(cls, k, a, v))
+        for k, v in cls.__dict__.items():
+            if isinstance(v, (Field, ManyToMany, _Spec)):
+                if isinstance(v, _Spec):
+                    raise TypeError("%s.%s: %s() needs a type: %s: <type> = %s(...)" % (cls.__name__, k, v.kind, k, v.kind))
+                if k in _RESERVED:
+                    raise TypeError("%s.%s: the name is taken by hayabusa.db: pick another" % (cls.__name__, k))
         declared = sorted(((k, v) for k, v in cls.__dict__.items() if isinstance(v, Field)), key=lambda kv: kv[1]._order)
         m2ms = [(k, v) for k, v in cls.__dict__.items() if isinstance(v, ManyToMany)]
         pk = next((f for _, f in declared if f.primary_key), None)
         if pk is None:
             pk = AutoField()
             pk.bind(cls, "id")
+            cls.id = pk
             meta.fields.append(pk)
         for name, f in declared:
             f.bind(cls, name)
@@ -1491,8 +1482,7 @@ class Model:
         if self._saved and self.pk is not None:
             fields = [f for f in meta.fields if not f.primary_key and (update_fields is None or f.name in update_fields
                                                                           or f.attr in update_fields)]
-            QuerySet(meta.model, db).filter(**{meta.pk.name: self.pk})._update_values(
-                {f: d[f.attr] for f in fields})
+            Query(meta.model, db).where(meta.pk.col == self.pk)._update_values({f: d[f.attr] for f in fields})
         else:
             _insert(db, meta, [self])
         d["_db"] = db
@@ -1502,19 +1492,19 @@ class Model:
     def delete(self, db=None):
         if self.pk is None:
             raise ValueError("cannot delete an unsaved %s" % type(self).__name__)
-        QuerySet(self._meta.model, _db(db or self._db, type(self))).filter(**{self._meta.pk.name: self.pk}).delete()
+        Query(self._meta.model, _db(db or self._db, type(self))).where(self._meta.pk.col == self.pk).delete()
         self.__dict__["_saved"] = False
 
     def refresh(self):
-        fresh = QuerySet(self._meta.model, self._db).get(**{self._meta.pk.name: self.pk})
+        fresh = Query(self._meta.model, self._db).get(self.pk)
         self.__dict__.update({k: v for k, v in fresh.__dict__.items() if not k.startswith("_")})
         self.__dict__.pop("_cache", None)
         return self
 
 
 class _ClassQuery:
-    """Book.filter(...), Book.get(...): a query set method, called on the model class. An instance refuses it:
-    book.filter(...) would read as if it were about that one row."""
+    """Book.where(...), Book.get(...): a query method, called on the model class. An instance refuses it:
+    book.where(...) would read as if it were about that one row."""
     __slots__ = ("name",)
 
     def __init__(self, name):
@@ -1523,14 +1513,12 @@ class _ClassQuery:
     def __get__(self, obj, owner):
         if obj is not None:
             raise AttributeError("%s() is called on the class: %s.%s(...)" % (self.name, owner.__name__, self.name))
-        return getattr(QuerySet(owner), self.name)
+        return getattr(Query(owner), self.name)
 
 
-# update() and delete() stay on query sets: Book.filter(...).update(...), Book.all().delete()
-for _name in ("all", "filter", "exclude", "order_by", "distinct", "limit", "offset", "select_related",
-              "prefetch_related", "annotate", "values", "values_list", "using", "get", "first", "count", "exists",
-              "aggregate", "create", "bulk_create", "get_or_create", "upsert"):
-    setattr(Model, _name, _ClassQuery(_name))
+# the whole query surface of a model class; everything else is on the Query that where() returns
+for _n in ("where", "get", "all", "create", "insert", "upsert", "using"):
+    setattr(Model, _n, _ClassQuery(_n))
 
 
 def _hydrate(model, db, cols, row, conv):
@@ -1590,112 +1578,350 @@ def _insert(db, meta, objs):
 
 
 # =====================================================================================================
-# expressions
+# expressions: columns, conditions, functions
 # =====================================================================================================
-class Q:
-    """Q(a=1, b__gt=2) | ~Q(c=3)"""
+class Node:
+    """anything that becomes SQL inside a query: a column, a function call, a condition. Comparing gives a
+    condition (Book.price < 20); & | ~ combine conditions; + - * / compute; -x and x.desc() order descending."""
+    __slots__ = ()
+    __hash__ = object.__hash__
 
-    def __init__(self, *children, _op="AND", _neg=False, **kw):
-        self.children = list(children) + sorted(kw.items())
-        self.op, self.neg = _op, _neg
+    def _sql(self, c):
+        raise NotImplementedError
+
+    def _key(self, leaves):
+        """a hashable key for this node's shape, its compared values appended to leaves; None when a value
+        decides the SQL itself"""
+        return None
+
+    def __bool__(self):
+        raise TypeError("a column or condition has no truth value: combine conditions with & | ~ (not and, or, "
+                        "not), and test membership with .in_([...])")
+
+    def __eq__(self, other):
+        return Cmp("=", self, other)
+
+    def __ne__(self, other):
+        return Cmp("<>", self, other)
+
+    def __lt__(self, other):
+        return Cmp("<", self, other)
+
+    def __le__(self, other):
+        return Cmp("<=", self, other)
+
+    def __gt__(self, other):
+        return Cmp(">", self, other)
+
+    def __ge__(self, other):
+        return Cmp(">=", self, other)
 
     def __and__(self, other):
-        return Q(self, other, _op="AND")
+        return Logic("AND", self, other)
 
     def __or__(self, other):
-        return Q(self, other, _op="OR")
+        return Logic("OR", self, other)
 
     def __invert__(self):
-        return Q(self, _neg=True)
-
-
-class Expr:
-    def __init__(self, op, lhs, rhs):
-        self.op, self.lhs, self.rhs = op, lhs, rhs
+        return Negate(self)
 
     def _bin(op):
         def f(self, other):
-            return Expr(op, self, other)
+            return Bin(op, self, other)
 
         def r(self, other):
-            return Expr(op, other, self)
+            return Bin(op, other, self)
         return f, r
 
     __add__, __radd__ = _bin("+")
     __sub__, __rsub__ = _bin("-")
     __mul__, __rmul__ = _bin("*")
     __truediv__, __rtruediv__ = _bin("/")
+    del _bin
+
+    def __neg__(self):
+        return Order(self, True)
+
+    def desc(self):
+        return Order(self, True)
+
+    def asc(self):
+        return Order(self, False)
+
+    def in_(self, values):
+        """Book.id.in_([1, 2, 3]); an empty list matches nothing"""
+        return In(self, list(values))
+
+    def between(self, low, high):
+        return Between(self, low, high)
+
+    def is_null(self, null=True):
+        return Cmp("=" if null else "<>", self, None)
+
+    def contains(self, text):
+        return Like(self, "%%%s%%", text, False)
+
+    def startswith(self, text):
+        return Like(self, "%s%%", text, False)
+
+    def endswith(self, text):
+        return Like(self, "%%%s", text, False)
+
+    def icontains(self, text):
+        return Like(self, "%%%s%%", text, True)
+
+    def istartswith(self, text):
+        return Like(self, "%s%%", text, True)
+
+    def iendswith(self, text):
+        return Like(self, "%%%s", text, True)
+
+    def iexact(self, text):
+        return Like(self, None, text, True)
 
 
-class F(Expr):
-    """F("price") refers to a column: update(price=F("price") * 2), filter(sale__lt=F("price"))"""
-
-    def __init__(self, path):
-        self.path = path
+_PLAIN = frozenset({int, float, str, bool, bytes, _decimal.Decimal, _dt.datetime, _dt.date, _dt.time, _uuid.UUID})
 
 
-class Agg:
-    fn = "?"
+class Col(Node):
+    """a column of a model, as an object: Book.price, and along relations Book.author.name, Author.books.title,
+    Book.tags.name. A name the model does not have fails right here, with AttributeError."""
+    __slots__ = ("_model", "_parts")
 
-    def __init__(self, path, distinct=False):
-        self.path, self.distinct = path, distinct
+    def __init__(self, model, parts):
+        self._model, self._parts = model, parts
+
+    def __getattr__(self, name):
+        if name[:1] == "_":
+            raise AttributeError(name)
+        tgt = _reach(self._model, self._parts)
+        if tgt is None:
+            raise AttributeError("%r is a column, not a relation: it has no %r" % (self, name))
+        m = tgt._meta
+        if not (name in m.by_name or name in m.reverse or name in m.m2m or name in m.m2m_reverse):
+            raise AttributeError("%s has no field %r" % (tgt.__name__, name))
+        return Col(self._model, self._parts + (name,))
+
+    def __repr__(self):
+        return ".".join((self._model.__name__,) + self._parts)
+
+    def _sql(self, c):
+        return c.resolve(self)[0]
 
 
-class Count(Agg):
-    fn = "COUNT"
+# names a field or relation cannot take: they would hide a method of the model, or of its columns (Book.author.<name>)
+_RESERVED = frozenset(n for n in dir(Model) + dir(Col) if n[:1] != "_")
 
 
-class Sum(Agg):
-    fn = "SUM"
+def _reach(model, parts):
+    """the model a relation path leads to, or None when the path ends at a plain column"""
+    for name in parts:
+        meta = model._meta
+        f = meta.by_name.get(name)
+        if isinstance(f, ForeignKey):
+            model = f.target
+        elif f is not None:
+            return None
+        elif name in meta.reverse:
+            model = meta.reverse[name].model
+        elif name in meta.m2m:
+            model = meta.m2m[name].target
+        else:
+            model = meta.m2m_reverse[name].owner
+    return model
 
 
-class Avg(Agg):
-    fn = "AVG"
+def _col(model, name):
+    """the column or relation of a model by its name, for where(name=value)"""
+    m = model._meta
+    f = m.by_name.get(name)
+    if f is not None:
+        return f.col
+    if name in m.reverse or name in m.m2m or name in m.m2m_reverse:
+        return Col(model, (name,))
+    raise ValueError("%s has no field %r" % (model.__name__, name))
 
 
-class Min(Agg):
-    fn = "MIN"
+class Cmp(Node):
+    __slots__ = ("op", "lhs", "rhs")
+
+    def __init__(self, op, lhs, rhs):
+        self.op, self.lhs, self.rhs = op, lhs, rhs
+
+    def _sql(self, c):
+        left, f = c.resolve(self.lhs) if type(self.lhs) is Col else (c.sql(self.lhs), None)
+        if self.rhs is None:
+            if self.op not in ("=", "<>"):
+                raise ValueError("None compares with == and != only")
+            return "%s IS %sNULL" % (left, "" if self.op == "=" else "NOT ")
+        return "%s %s %s" % (left, self.op, c.value(self.rhs, f))
+
+    def _key(self, leaves):
+        if type(self.lhs) is Col and type(self.rhs) in _PLAIN:
+            leaves.append(self)
+            return self.op, self.lhs._parts
+        return None
 
 
-class Max(Agg):
-    fn = "MAX"
+class Logic(Node):
+    __slots__ = ("op", "items")
+
+    def __init__(self, op, *items):
+        for x in items:
+            if not isinstance(x, Node):
+                raise TypeError("%r is not a condition" % (x,))
+        self.op, self.items = op, items
+
+    def _sql(self, c):
+        return "(%s)" % (" %s " % self.op).join(c.cond(x) for x in self.items)
+
+    def _key(self, leaves):
+        keys = [x._key(leaves) for x in self.items]
+        return None if None in keys else (self.op, *keys)
 
 
-_LOOKUPS = {"exact", "iexact", "ne", "gt", "gte", "lt", "lte", "in", "contains", "icontains", "startswith",
-            "istartswith", "endswith", "iendswith", "isnull", "range"}
-_OPS = {"exact": "=", "ne": "<>", "gt": ">", "gte": ">=", "lt": "<", "lte": "<="}
+class Negate(Node):
+    __slots__ = ("item",)
+
+    def __init__(self, item):
+        self.item = item
+
+    def _sql(self, c):
+        return "NOT (%s)" % c.cond(self.item)
+
+    def _key(self, leaves):
+        k = self.item._key(leaves)
+        return k and ("NOT", k)
+
+
+class In(Node):
+    __slots__ = ("lhs", "values")
+
+    def __init__(self, lhs, values):
+        self.lhs, self.values = lhs, values
+
+    def _sql(self, c):
+        left, f = c.resolve(self.lhs) if type(self.lhs) is Col else (c.sql(self.lhs), None)
+        if not self.values:
+            return c.dia.empty_false()
+        return "%s IN (%s)" % (left, ", ".join(c.value(v, f) for v in self.values))
+
+
+class Between(Node):
+    __slots__ = ("lhs", "low", "high")
+
+    def __init__(self, lhs, low, high):
+        self.lhs, self.low, self.high = lhs, low, high
+
+    def _sql(self, c):
+        left, f = c.resolve(self.lhs) if type(self.lhs) is Col else (c.sql(self.lhs), None)
+        return "%s BETWEEN %s AND %s" % (left, c.value(self.low, f), c.value(self.high, f))
 
 
 def _like_escape(s):
     return s.replace("!", "!!").replace("%", "!%").replace("_", "!_")
 
 
-def _agg_value(a, v, comp):
-    """normalize an aggregate result to the same Python type on every database"""
-    if v is None:
-        return None if a.fn != "COUNT" else 0
-    if a.fn == "COUNT":
-        return int(v)
-    if a.path == "*":
-        return v
-    f = comp.resolve(a.path, allow_lookup=False)[1]
-    if a.fn == "AVG":  # rounded to 10 places, trailing zeros dropped: identical across databases
-        return _decimal.Decimal(str(v)).quantize(_decimal.Decimal("1e-10")).normalize() if f.kind == "decimal" \
-            else float(v)
-    return f.to_python(v)
+class Like(Node):
+    __slots__ = ("lhs", "pattern", "text", "insensitive")
+
+    def __init__(self, lhs, pattern, text, insensitive):
+        if not isinstance(text, str):
+            raise TypeError("a text match needs a string, not %r" % (text,))
+        self.lhs, self.pattern, self.text, self.insensitive = lhs, pattern, text, insensitive
+
+    def _sql(self, c):
+        left = c.sql(self.lhs)
+        if self.pattern is None:
+            return "LOWER(%s) = LOWER(%s)" % (left, c.p(self.text))
+        return c.dia.like(left, c.p(self.pattern % _like_escape(self.text)), self.insensitive)
+
+
+class Bin(Node):
+    __slots__ = ("op", "lhs", "rhs")
+
+    def __init__(self, op, lhs, rhs):
+        self.op, self.lhs, self.rhs = op, lhs, rhs
+
+    def _sql(self, c):
+        return "(%s %s %s)" % (c.sql(self.lhs), self.op, c.sql(self.rhs))
+
+
+class Order(Node):
+    __slots__ = ("item", "descending")
+
+    def __init__(self, item, descending):
+        self.item, self.descending = item, descending
+
+    def _sql(self, c):
+        return c.sql(self.item) + (" DESC" if self.descending else "")
+
+
+_AGGREGATES = ("count", "sum", "avg", "min", "max")
+
+
+class Func(Node):
+    """a SQL function call: fn.lower(Book.title), fn.coalesce(Book.pages, 0), fn.count(), fn.sum(Book.price)"""
+    __slots__ = ("name", "args", "distinct")
+
+    def __init__(self, name, args, distinct=False):
+        self.name, self.args, self.distinct = name, args, distinct
+
+    def _sql(self, c):
+        inner = ", ".join(c.sql(a) for a in self.args) or ("*" if self.name == "count" else "")
+        return "%s(%s%s)" % (self.name.upper(), "DISTINCT " if self.distinct else "", inner)
+
+
+class _Fn:
+    """fn.<name>(*args) is the SQL function of that name; count, sum, avg, min and max group the query.
+    fn.count() is COUNT(*); fn.count(Author.books, distinct=True) is COUNT(DISTINCT ...)."""
+
+    def __getattr__(self, name):
+        if not re.fullmatch(r"[a-z][a-z0-9_]*", name):
+            raise AttributeError(name)
+        return lambda *args, distinct=False: Func(name, args, distinct)
+
+
+fn = _Fn()
+
+
+def _is_agg(x):
+    if isinstance(x, Func):
+        return x.name in _AGGREGATES or any(_is_agg(a) for a in x.args)
+    return isinstance(x, Bin) and (_is_agg(x.lhs) or _is_agg(x.rhs))
+
+
+def _agg_conv(x, c):
+    """-> a function that gives an aggregate's result the same Python type on every database, or None"""
+    if not isinstance(x, Func) or x.name not in _AGGREGATES:
+        return None
+    if x.name == "count":
+        return _count
+    f = c.resolve(x.args[0])[1] if x.args and type(x.args[0]) is Col else None
+    if f is None:
+        return None
+    if x.name == "avg":  # rounded to 10 places, trailing zeros dropped: identical across databases
+        if f.kind == "decimal":
+            return lambda v: _decimal.Decimal(str(v)).quantize(_decimal.Decimal("1e-10")).normalize()
+        return float
+    return f.to_python
+
+
+def _count(v):
+    return int(v or 0)
 
 
 class _Compiler:
-    """builds SQL for one query: aliases, joins along foreign keys, bound parameters"""
+    """builds SQL for one query: aliases, joins along relations, bound parameters. model is None for a query on
+    a table by name: no aliases, no relation joins."""
 
-    def __init__(self, model, db, alias="t0", annotations=None):
+    def __init__(self, model, db, alias="t0"):
         self.model, self.db, self.dia = model, db, db.dialect
         self.params = []
         self.base = alias
         self.joins = {}   # path tuple -> (alias, model)
         self.join_sql = []
         self.multi = False  # a join to a "many" side happened: rows may repeat
-        self.annotations = annotations or {}  # annotation name -> aggregate SQL
 
     def p(self, v):
         self.params.append(v)
@@ -1704,42 +1930,56 @@ class _Compiler:
     def col(self, alias, field):
         return self.dia.qcol(alias, field.column)
 
-    def resolve(self, path, allow_lookup=True):
-        """'author__name__icontains' -> (sql column, field, lookup)"""
-        parts = path.split("__")
-        lookup = "exact"
-        if allow_lookup and len(parts) > 1 and parts[-1] in _LOOKUPS:
-            lookup = parts.pop()
-        model, alias = self.model, self.base
+    def sql(self, x):
+        return x._sql(self) if isinstance(x, Node) else self.p(x.pk if isinstance(x, Model) else x)
+
+    def value(self, v, field):
+        """the right-hand side of a comparison or assignment: converted as its column stores it, then bound"""
+        if isinstance(v, Node):
+            return v._sql(self)
+        if isinstance(v, Model):
+            v = v.pk
+        return self.p(self.dia.to_db(field, v) if field is not None else v)
+
+    def cond(self, x):
+        if not isinstance(x, Node):
+            raise TypeError("%r is not a condition" % (x,))
+        return "(%s)" % x._sql(self) if isinstance(x, SQL) else x._sql(self)
+
+    def where(self, conds):
+        return " AND ".join(self.cond(x) for x in conds)
+
+    def resolve(self, col):
+        """Book.author.name -> (the SQL column, its field), joining along the way"""
+        model, alias, parts = self.model, self.base, col._parts
+        if col._model is not model:
+            raise ValueError("%r is not a column of %s%s" % (
+                col, model.__name__ if model else "a table query (name its columns: ident(\"t.col\"))",
+                ": reach it through a relation" if model else ""))
         for i, name in enumerate(parts):
             last = i == len(parts) - 1
             f = model._meta.by_name.get(name)
-            if f is None:
-                if name in model._meta.reverse or name in model._meta.m2m or name in model._meta.m2m_reverse:
-                    alias, model = self.join(parts[:i + 1])
-                    if last:  # filter(books=b) / Count("books"): the related row's primary key
-                        return self.col(alias, model._meta.pk), model._meta.pk, lookup
-                    continue
-                raise ValueError("%s has no field %r (in %r)" % (model.__name__, name, path))
+            if f is None:  # a to-many relation: its row's primary key when the path ends here
+                alias, model = self.join(parts[:i + 1])
+                if last:
+                    return self.col(alias, model._meta.pk), model._meta.pk
+                continue
             if isinstance(f, ForeignKey) and not last:
                 if i == len(parts) - 2 and parts[-1] == f.target._meta.pk.name:
-                    return self.col(alias, f), f, lookup  # author__id: the local author_id column, no join
+                    return self.col(alias, f), f  # author.id: the local author_id column, no join
                 alias, model = self.join(parts[:i + 1])
                 continue
-            if not last:
-                raise ValueError("%r is not a relation (in %r)" % (name, path))
-            return self.col(alias, f), f, lookup
-        raise ValueError("bad field path %r" % path)
+            return self.col(alias, f), f
 
     def join(self, parts):
-        """LEFT JOIN along foreign keys named by parts -> (alias, model) of the last one"""
+        """LEFT JOIN along the relations named by parts -> (alias, model) of the last one"""
         model, alias = self.model, self.base
         q = self.dia.quote
         for i, name in enumerate(parts):
             key = tuple(parts[:i + 1])
             if key not in self.joins:
                 if alias is None:
-                    raise ValueError("lookups across relations are not allowed here (%r)" % "__".join(parts))
+                    raise ValueError("columns of related rows are not allowed here (%s)" % ".".join(parts))
                 meta = model._meta
                 f = meta.by_name.get(name)
                 a = "t%d" % (len(self.join_sql) + 1)
@@ -1753,7 +1993,7 @@ class _Compiler:
                     self.join_sql.append("LEFT JOIN %s %s ON %s = %s" % (
                         q(tgt._meta.table), a, self.col(a, rf), self.col(alias, meta.pk)))
                     self.multi = True
-                elif name in meta.m2m or name in meta.m2m_reverse:  # many-to-many through the link table
+                else:                                    # many-to-many through the link table
                     m = meta.m2m.get(name) or meta.m2m_reverse[name]
                     forward = name in meta.m2m
                     th = m.through._meta
@@ -1766,186 +2006,231 @@ class _Compiler:
                         q(tgt._meta.table), b, self.col(b, tgt._meta.pk), self.col(a, far)))
                     a = b
                     self.multi = True
-                else:
-                    raise ValueError("%r is not a relation on %s" % (name, model.__name__))
                 self.joins[key] = (a, tgt)
             alias, model = self.joins[key]
         return alias, model
 
-    def value(self, v, field):
-        if isinstance(v, Expr):
-            return self.expr(v)
-        if isinstance(v, Model):
-            v = v.pk
-        return self.p(self.dia.to_db(field, v) if field is not None else v)
 
-    def expr(self, e):
-        if isinstance(e, F):
-            return self.resolve(e.path, allow_lookup=False)[0]
-        if isinstance(e, Expr):
-            return "(%s %s %s)" % (self._operand(e.lhs), e.op, self._operand(e.rhs))
-        return self.p(e)
+class SQL(Node):
+    """SQL text with :name parameters. db.sql(...) makes a statement that can run; sql(...) makes a fragment for
+    use inside a query or another statement. A parameter is a value (bound), a list (one parameter per item),
+    a model instance (its key), or a column, ident(...) or another fragment (put in as SQL)."""
+    __slots__ = ("text", "params", "db", "model")
 
-    def _operand(self, x):
-        return self.expr(x) if isinstance(x, Expr) else self.p(x)
+    def __init__(self, text, params, db=None, model=None):
+        self.text, self.params, self.db, self.model = text, params, db, model
 
-    def where(self, q):
-        parts = []
-        for ch in q.children:
-            if isinstance(ch, Q):
-                sql = self.where(ch)
-            elif isinstance(ch, SQL):
-                sql = "(%s)" % ch._render(self.dia, self.p)
-            else:
-                sql = self.condition(*ch)
-            if sql:
-                parts.append(sql)
-        if not parts:
-            sql = ""
-        else:
-            sql = parts[0] if len(parts) == 1 else "(" + (" %s " % q.op).join(parts) + ")"
-        if q.neg:
-            return "NOT (%s)" % (sql or "1=1")
-        return sql
-
-    def condition(self, path, v):
-        head, _, rest = path.partition("__")
-        if head in self.annotations:  # HAVING on an aggregate: n__gt=2
-            col, f, lk = self.annotations[head], None, rest or "exact"
-            if lk not in _OPS and lk not in ("in", "range", "isnull"):
-                raise ValueError("lookup %r is not supported on annotation %r" % (lk, head))
-        else:
-            col, f, lk = self.resolve(path)
-        if isinstance(v, Model):
-            v = v.pk
-        if lk == "isnull":
-            return "%s IS %sNULL" % (col, "" if v else "NOT ")
-        if v is None and lk in ("exact", "ne"):
-            return "%s IS %sNULL" % (col, "" if lk == "exact" else "NOT ")
-        if lk in _OPS:
-            return "%s %s %s" % (col, _OPS[lk], self.value(v, f))
-        if lk == "in":
-            vals = [x.pk if isinstance(x, Model) else x for x in v]
-            if not vals:
-                return self.dia.empty_false()
-            return "%s IN (%s)" % (col, ", ".join(self.value(x, f) for x in vals))
-        if lk == "range":
-            lo, hi = v
-            return "%s BETWEEN %s AND %s" % (col, self.value(lo, f), self.value(hi, f))
-        if lk == "iexact":
-            return "LOWER(%s) = LOWER(%s)" % (col, self.p(v))
-        if not isinstance(v, str):
-            raise ValueError("%s lookup needs a string" % lk)
-        pat = {"contains": "%%%s%%", "icontains": "%%%s%%", "startswith": "%s%%", "istartswith": "%s%%",
-               "endswith": "%%%s", "iendswith": "%%%s"}[lk] % _like_escape(v)
-        return self.dia.like(col, self.p(pat), lk.startswith("i"))
-
-    def order(self, keys):
-        out = []
-        for k in keys:
-            if isinstance(k, SQL):
-                out.append(k._render(self.dia, self.p))
+    def _sql(self, c):
+        text, params = self.text, self.params
+        if isinstance(text, dict):
+            text = text.get(c.dia.name, text.get("*"))
+            if text is None:
+                raise ValueError("no SQL for %s" % c.dia.name)
+        parts = _parsed.get(text)
+        if parts is None:
+            if len(_parsed) >= 512:
+                _parsed.clear()
+            parts = _parsed[text] = _parse_named(text)
+        out, used = [], set()
+        for chunk, name in parts:
+            out.append(chunk)
+            if name is None:
                 continue
-            desc = k.startswith("-")
-            name = k.lstrip("-")
-            col = self.annotations[name] if name in self.annotations else self.resolve(name, allow_lookup=False)[0]
-            out.append(col + (" DESC" if desc else ""))
-        return out
+            if name not in params:
+                raise ValueError("no value for :%s" % name)
+            used.add(name)
+            v = params[name]
+            items = v if isinstance(v, (list, tuple)) else (v,)
+            if not items:
+                raise ValueError(":%s is an empty list" % name)
+            out.append(", ".join(c.sql(x) for x in items))
+        if len(used) != len(params):
+            raise ValueError("%s not in the SQL" % ", ".join(sorted(":" + n for n in set(params) - used)))
+        return "".join(out)
 
-    def agg(self, a):
-        c = "*" if a.path == "*" else self.resolve(a.path, allow_lookup=False)[0]
-        return "%s(%s%s)" % (a.fn, "DISTINCT " if a.distinct else "", c)
+    def sql(self, db=None):
+        """-> (SQL, params) as the database gets them"""
+        db = db or self.db
+        if db is None:
+            raise TypeError("sql(...) is a fragment: a statement to run comes from db.sql(...)")
+        c = _Compiler(None, db, None)
+        return self._sql(c), c.params
+
+    def _execute(self):
+        sql, args = self.sql()
+        return self.db._execute(sql, args)
+
+    def as_(self, model):
+        """rows as instances of this model: columns are matched to its fields by name, values converted as in
+        any model query"""
+        return SQL(self.text, self.params, self.db, model)
+
+    def all(self):
+        """-> every row: a dict each, or a model instance after .as_(Model)"""
+        res = self._execute()
+        if self.model is None:
+            return _dicts(res)
+        by_col = {f.column.lower(): f for f in self.model._meta.fields}
+        try:
+            fields = [by_col[c.lower()] for c in res.columns]
+        except KeyError as e:
+            raise ValueError("%s has no column %s" % (self.model.__name__, e)) from None
+        return [_hydrate(self.model, self.db, [f.attr for f in fields], r, [f.to_python for f in fields])
+                for r in res.rows]
+
+    def __iter__(self):
+        return iter(self.all())
+
+    def first(self):
+        """-> the first row, or None when there is none"""
+        rows = self.all()
+        return rows[0] if rows else None
+
+    def one(self):
+        """-> the only row. No row raises DoesNotExist, more than one MultipleObjectsReturned."""
+        rows = self.all()
+        if len(rows) != 1:
+            raise (MultipleObjectsReturned if rows else DoesNotExist)("one(): the query returned %d rows" % len(rows))
+        return rows[0]
+
+    def scalar(self):
+        """-> the only column of the first row (SELECT COUNT(*) ...), or None when there is no row"""
+        res = self._execute()
+        if len(res.columns) != 1:
+            raise ValueError("scalar(): the query returns %d columns, not 1" % len(res.columns))
+        return res.rows[0][0] if res.rows else None
+
+    def run(self):
+        """run a statement that returns no rows (UPDATE, INSERT, DELETE, DDL) -> the number of rows it changed"""
+        return self._execute().rowcount
+
+    def __repr__(self):
+        return "sql(%r)" % (self.text,)
 
 
-_PLAIN = frozenset({int, float, str, bool, bytes, _decimal.Decimal, _dt.datetime, _dt.date, _dt.time, _uuid.UUID})
-_NOQ = Q()  # the empty filter of every new queryset (a Q is never changed once made)
+class Ident(Node):
+    """ident("books.title"): a table or column name that comes from a variable, checked and quoted"""
+    __slots__ = ("name",)
+
+    def __init__(self, name):
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_]\w*(\.[A-Za-z_]\w*)*", name):
+            raise ValueError("%r is not a table or column name" % (name,))
+        self.name = name
+
+    def _sql(self, c):
+        return ".".join(c.dia.quote(p) for p in self.name.split("."))
 
 
-def _shape(q, leaves):
-    """-> a hashable key for the structure of a Q tree, its (path, value) pairs appended to leaves.
-    None if a value decides the SQL itself (None -> IS NULL, a list -> IN (...), a model, an expression)."""
-    key = [q.op, q.neg]
-    for ch in q.children:
-        if isinstance(ch, Q):
-            k = _shape(ch, leaves)
-            if k is None:
-                return None
-        elif isinstance(ch, SQL):
+def sql(text, **params):
+    """a piece of SQL for use inside a query: Book.where(sql("lower(:c) = :t", c=Book.title, t="go")),
+    select(Book.title, n=sql("row_number() OVER (ORDER BY price)")), order(sql("random()"))"""
+    return SQL(text, params)
+
+
+def ident(name):
+    """a checked, quoted name: db.sql("SELECT * FROM :t ORDER BY :c", t=ident(table), c=ident(column))"""
+    return Ident(name)
+
+
+# =====================================================================================================
+# Query
+# =====================================================================================================
+# Names in a table query are checked and quoted, never pasted in: "col", "t.col", "t.*", "*", and with an alias
+# "books b", "b.title AS t". SQL beyond that goes in as a sql("...") fragment.
+_REF = re.compile(r"\s*(\*|[A-Za-z_]\w*(?:\.(?:\*|[A-Za-z_]\w*))?)(?:\s+(?:[Aa][Ss]\s+)?([A-Za-z_]\w*))?\s*")
+_ON = re.compile(r"\s*([\w.]+)\s*=\s*([\w.]+)\s*")
+
+
+def _ref(dia, s, aliased=False):
+    m = _REF.fullmatch(s) if isinstance(s, str) else None
+    if m is None or (m.group(2) and (not aliased or m.group(1).endswith("*"))):
+        raise ValueError("%r is not a %sname (other SQL goes in as sql(...))" % (s, "table or column " if aliased
+                                                                                 else "column "))
+    out = ".".join(p if p == "*" else dia.quote(p) for p in m.group(1).split("."))
+    return out + (" " + dia.quote(m.group(2)) if m.group(2) else "")  # no AS: Oracle refuses it for tables
+
+
+def _name(dia, s):
+    if not isinstance(s, str) or not re.fullmatch(r"[A-Za-z_]\w*", s):
+        raise ValueError("%r is not a column name" % (s,))
+    return dia.quote(s)
+
+
+def _order_key(order):
+    """a hashable key for an ordering, or None when it is not plain columns"""
+    out = []
+    for k in order:
+        desc = isinstance(k, Order)
+        col = k.item if desc else k
+        if type(col) is not Col:
             return None
-        else:
-            if type(ch[1]) not in _PLAIN:
-                return None
-            k = ch[0]
-            leaves.append(ch)
-        key.append(k)
-    return tuple(key)
+        out.append((col._parts, desc and k.descending))
+    return tuple(out)
 
 
-# =====================================================================================================
-# QuerySet
-# =====================================================================================================
-class QuerySet:
-    def __init__(self, model, db=None):
-        self.model = model
-        self._dbobj = db
-        self._q = _NOQ
-        self._order = ()
-        self._limit = None
-        self._offset = 0
-        self._select_related = ()
-        self._prefetch = ()
-        self._values = None
-        self._flat = False
-        self._distinct = False
-        self._cache = None
-        self._related = None
-        self._annotations = {}
-        self._having = _NOQ
+class Query:
+    """the rows of a model (Book.where(...)) or of a table (db.table("books")), under construction. where(),
+    order(), limit() and the like each return a new Query, so a half-built one can be reused. Nothing reaches
+    the database until a call that asks for rows (all, first, one, scalar, count, exists, or a for loop) or a
+    write (update, delete, insert, upsert). A model query gives model instances, and dicts after select();
+    a table query gives dicts."""
+    _where = _having = _order = _joins = _group = _include = ()
+    _select = None      # (columns, named columns) once select() was called
+    _limit = None
+    _offset = 0
+    _distinct = _every = False
+    _cache = None       # rows loaded ahead by include(), for author.books
+    _related = None     # (foreign key, parent) of author.books: create() fills the key in
+
+    def __init__(self, model=None, db=None, table=None):
+        self.model, self._dbobj, self._table = model, db, table
 
     @property
     def db(self):
         return _db(self._dbobj, self.model)
 
     def _clone(self, **kw):
-        qs = type(self).__new__(type(self))
-        qs.__dict__.update(self.__dict__)
-        qs._cache = None
-        qs.__dict__.update(kw)
-        return qs
+        q = type(self).__new__(type(self))
+        q.__dict__.update(self.__dict__)
+        q._cache = None
+        q.__dict__.update(kw)
+        return q
 
-    # -- chaining ---------------------------------------------------------------
+    def __bool__(self):
+        raise TypeError("a query has no truth value: ask .exists(), or load the rows with .all()")
+
+    def __getitem__(self, name):
+        """books["price"]: a column of a table query, for conditions: books.where(books["price"] < 20)"""
+        if self.model is not None:
+            raise TypeError("a model's columns are on the model: %s.%s" % (self.model.__name__, name))
+        m = _REF.fullmatch(self._table)
+        return Ident("%s.%s" % (m.group(2) or m.group(1), name))
+
+    def _c(self, name):
+        return Ident(name) if self.model is None else _col(self.model, name)
+
+    # -- building -------------------------------------------------------------------
     def using(self, db):
+        """run on this database instead of the one the model is bound to"""
         return self._clone(_dbobj=db)
 
-    def all(self):
-        return self._clone()
+    def where(self, *conds, **equal):
+        """where(Book.price < 20, Book.author.name.contains("ann")): every condition must hold. name=value is
+        short for an equality: where(author=ann, active=True). Conditions combine with | & ~."""
+        for x in conds:
+            if not isinstance(x, Node):
+                raise TypeError("where() takes conditions such as Book.price < 20, and name=value pairs: got %r" % (x,))
+        if equal:
+            conds += tuple(Cmp("=", self._c(k), v) for k, v in equal.items())
+        return self._clone(_where=self._where + conds) if conds else self
 
-    def filter(self, *qs, **kw):
-        having = self._annotations and {k: v for k, v in kw.items() if k.split("__")[0] in self._annotations}
-        if having:
-            kw = {k: v for k, v in kw.items() if k not in having}
-            return self._clone(_q=Q(self._q, *qs, **kw) if (qs or kw) else self._q,
-                               _having=Q(self._having, **having))
-        return self._clone(_q=Q(self._q, *qs, **kw) if (qs or kw) else self._q)
+    def all_rows(self):
+        """say that the next update() or delete() means every row: Book.where().all_rows().delete()"""
+        return self._clone(_every=True)
 
-    def annotate(self, **aggs):
-        """Author.annotate(n=Count("books")).filter(n__gt=1).order_by("-n")
-        Book.values("author__name").annotate(total=Sum("price"))   -> GROUP BY author name"""
-        for k, a in aggs.items():
-            if not isinstance(a, Agg):
-                raise TypeError("annotate() values must be Count/Sum/Avg/Min/Max")
-            if k in self.model._meta.by_name:
-                raise ValueError("annotation %r clashes with a field" % k)
-        return self._clone(_annotations=dict(self._annotations, **aggs))
-
-    def exclude(self, *qs, **kw):
-        return self._clone(_q=Q(self._q, ~Q(*qs, **kw)))
-
-    def order_by(self, *keys):
+    def order(self, *keys):
+        """order(Book.title, -Book.price); a name of select() also works: order("-n")"""
         return self._clone(_order=keys)
-
-    def distinct(self):
-        return self._clone(_distinct=True)
 
     def limit(self, n):
         return self._clone(_limit=int(n))
@@ -1953,371 +2238,500 @@ class QuerySet:
     def offset(self, n):
         return self._clone(_offset=int(n))
 
-    def select_related(self, *paths):
-        return self._clone(_select_related=self._select_related + paths)
+    def distinct(self):
+        return self._clone(_distinct=True)
 
-    def prefetch_related(self, *names):
-        return self._clone(_prefetch=self._prefetch + names)
+    def select(self, *columns, **named):
+        """choose the columns: rows then come back as dicts. select(Book.title, author=Book.author.name).
+        With an aggregate the rest groups the rows: select(Book.author.name, n=fn.count(), top=fn.max(Book.price))."""
+        for x in columns:
+            if isinstance(x, (Func, Bin)):
+                raise TypeError("give the %s a name: select(name=...)" % ("function" if isinstance(x, Func) else "expression"))
+        if self.model is not None and not columns and not named:  # select(): every column of the model
+            columns = tuple(f.col for f in self.model._meta.fields)
+        return self._clone(_select=(columns, named))
 
-    def values(self, *paths):
-        return self._clone(_values=paths or tuple(f.attr for f in self.model._meta.fields), _flat=False)
+    def group(self, *columns):
+        """GROUP BY these, when it is not simply the columns of select() that are not aggregates"""
+        return self._clone(_group=self._group + columns)
 
-    def values_list(self, *paths, flat=False):
-        if flat and len(paths) != 1:
-            raise ValueError("flat=True needs exactly one field")
-        qs = self._clone(_values=paths, _flat="flat" if flat else "tuple")
-        return qs
+    def having(self, *conds):
+        """conditions on the groups: having(fn.count() > 1)"""
+        return self._clone(_having=self._having + conds)
 
-    def __getitem__(self, k):
-        if isinstance(k, slice):
-            if k.step not in (None, 1) or (k.start or 0) < 0 or (k.stop is not None and k.stop < 0):
-                raise ValueError("only non-negative slices without step")
-            start = self._offset + (k.start or 0)
-            limit = None if k.stop is None else max(0, k.stop - (k.start or 0))
-            if self._limit is not None:
-                limit = self._limit if limit is None else min(limit, self._limit - (k.start or 0))
-            return self._clone(_offset=start, _limit=limit)
-        if self._cache is not None:
-            return self._cache[k]
-        r = self[k:k + 1]._fetch()
-        if not r:
-            raise IndexError("query returned no row at index %d" % k)
-        return r[0]
+    def join(self, table, on, how="JOIN"):
+        """a table query joins by name: db.table("books b").join("authors a", on="a.id = b.author_id").
+        on is "left = right" between two columns, or any condition."""
+        if self.model is not None:
+            raise TypeError("a model query joins along its relations by itself: %s.<relation>.<column>" % self.model.__name__)
+        if isinstance(table, Query):
+            table = table._table
+        return self._clone(_joins=self._joins + ((how, table, on),))
 
-    # -- SQL ----------------------------------------------------------------------
-    def _select_sql(self, comp, columns_sql, group=None):
-        dia = self.db.dialect
-        where = comp.where(self._q)
-        sql_cols = list(columns_sql)
-        if self._annotations:
-            for name, a in self._annotations.items():
-                sql_cols.append(comp.annotations[name])
-        having = comp.where(self._having) if self._annotations else ""
-        order = comp.order(self._order)
-        sql = "SELECT %s%s FROM %s %s" % ("DISTINCT " if self._distinct else "", ", ".join(sql_cols),
-                                          dia.quote(self.model._meta.table), comp.base)
-        if comp.join_sql:
-            sql += " " + " ".join(comp.join_sql)
-        if where:
-            sql += " WHERE " + where
-        if self._annotations:
-            sql += " GROUP BY " + ", ".join(group if group is not None else columns_sql)
-        if having:
-            sql += " HAVING " + having
-        if order:
-            sql += " ORDER BY " + ", ".join(order)
-        return dia.limit(sql, self._limit, self._offset, bool(order))
+    def left_join(self, table, on):
+        return self.join(table, on, "LEFT JOIN")
 
-    def _compiler(self):
-        comp = _Compiler(self.model, self.db)
-        for name, a in self._annotations.items():
-            comp.annotations[name] = comp.agg(a)
-        return comp
+    def include(self, *relations):
+        """load related rows with the query: include(Book.author) joins the author in; include(Author.books)
+        and include(Book.tags) load them with one more query. book.author and author.books then cost nothing."""
+        out = []
+        for r in relations:
+            if type(r) is not Col or r._model is not self.model or _reach(r._model, r._parts) is None:
+                raise TypeError("include() takes relations of %s, not %r" % (
+                    self.model.__name__ if self.model else "a model", r))
+            out.append(r._parts)
+        return self._clone(_include=self._include + tuple(out))
 
-    def sql(self):
-        """-> (SQL, params) this queryset would run (for debugging and tests)"""
-        comp = self._compiler()
-        cols, _ = self._columns(comp)
-        return self._select_sql(comp, cols), comp.params
+    # -- SQL ----------------------------------------------------------------------------
+    def _included(self):
+        """-> (foreign-key paths to join in, to-many relations to load after)"""
+        joined, after = [], []
+        for parts in self._include:
+            model = self.model
+            for name in parts:
+                f = model._meta.by_name.get(name)
+                if not isinstance(f, ForeignKey):
+                    break
+                model = f.target
+            else:
+                joined.append(parts)
+                continue
+            if len(parts) != 1:
+                raise ValueError("include(%s): a to-many relation is loaded one step from the model" % ".".join(parts))
+            after.append(parts[0])
+        return joined, after
 
-    def _columns(self, comp):
+    def _model_columns(self, comp):
         meta = self.model._meta
-        if self._values is not None:
-            cols = []
-            fields = []
-            for path in self._values:
-                c, f, _ = comp.resolve(path, allow_lookup=False)
-                cols.append(c)
-                fields.append(f)
-            return cols, fields
         key = (self.model, comp.base)  # by model, not table: a table frozen in a migration has other columns
         cols = comp.dia._qc.get(key)
         if cols is None:
             cols = comp.dia._qc[key] = [comp.col(comp.base, f) for f in meta.fields]
         cols = list(cols)
-        for path in self._select_related:
-            parts = path.split("__")
+        for parts in self._included()[0]:
             for i in range(len(parts)):
                 alias, m = comp.join(parts[:i + 1])
                 cols += [comp.col(alias, tf) for tf in m._meta.fields]
-        return cols, None
+        return cols
 
-    def _fetch(self):
-        if self._cache is not None:
-            return self._cache
-        db = self.db
-        dia = db.dialect
-        # Queries of one shape (same lookups, order and slice; only the compared values differ) share their SQL.
-        key = hit = None
-        if not self._annotations:
-            leaves = []
-            key = _shape(self._q, leaves)
-            if key is not None:
-                key = (type(self), self.model, key, self._order, self._limit, self._offset, self._distinct,
-                       self._select_related, self._values and tuple(self._values))
-                hit = dia._sql.get(key)
-        if hit:
-            sql, fields, cols, vfields = hit
-            res = db._execute(sql, [dia.to_db(f, ch[1]) for f, ch in zip(fields, leaves)])
-        else:
-            comp = self._compiler()
-            cols, vfields = self._columns(comp)
-            sql = self._select_sql(comp, cols)
-            if key is not None and hit is None:
-                found = [comp.resolve(ch[0]) for ch in leaves]
-                if len(dia._sql) >= 512:  # every distinct LIMIT and OFFSET is a shape of its own
-                    dia._sql.clear()
-                # only plain comparisons bind their value unchanged; LIKE patterns, IN and IS NULL do not
-                dia._sql[key] = all(lk in _OPS for _, _, lk in found) and (sql, [f for _, f, _ in found], cols, vfields)
-            res = db._execute(sql, comp.params)
-        meta = self.model._meta
-        anns = list(self._annotations.items())
-        if anns:  # aggregate columns come last: normalize their types the same way aggregate() does
-            k = len(cols)
-            for r in res.rows:
-                r[k:] = [_agg_value(a, v, comp) for (_, a), v in zip(anns, r[k:])]
-        if self._values is not None:
-            convs = [f.to_python for f in vfields] + [lambda v: v] * len(anns)
-            rows = [[c(v) if v is not None else None for c, v in zip(convs, r)] for r in res.rows]
-            if self._flat == "flat":
-                out = [r[0] for r in rows]
-            elif self._flat == "tuple":
-                out = [tuple(r) for r in rows]
+    def _item(self, comp, x):
+        """a select/group/order entry that is a name -> its node, or None for a table's "b.title AS t" """
+        if not isinstance(x, str):
+            return x
+        return _col(self.model, x) if self.model is not None else None
+
+    def _selected(self, comp):
+        """-> (column SQL, a converter or None per column, the entries to group by when there is an aggregate)"""
+        dia = comp.dia
+        columns, named = self._select
+        cols, convs, plain, agg = [], [], [], False
+        for x in columns:
+            node = self._item(comp, x)
+            if node is None:
+                cols.append(_ref(dia, x, True))
+                convs.append(None)
+                plain.append(_REF.fullmatch(x).group(1))
+            elif type(node) is Col:
+                sql, f = comp.resolve(node)
+                cols.append(sql if f.attr == f.column else "%s %s" % (sql, dia.quote(f.attr)))
+                convs.append(f.to_python)
+                plain.append(node)
             else:
-                keys = list(self._values) + [n for n, _ in anns]
-                out = [dict(zip(keys, r)) for r in rows]
-            self._cache = out
-            return out
-        attrs = meta.attrs
-        convs = _converters(meta, db.dialect)
-        n = len(attrs)
-        out = []
-        model = self.model
-        plain = not self._select_related and not anns  # the common case: nothing per row but the object itself
-        for r in () if plain else res.rows:
-            obj = _hydrate(model, db, attrs, r, convs)
-            off = n
-            parent = obj
-            for path in self._select_related:  # nested objects from the joined columns
-                parent, m = obj, self.model
-                for name in path.split("__"):
-                    f = m._meta.by_name[name]
-                    m = f.target
-                    tm = m._meta
-                    k = len(tm.fields)
-                    chunk = r[off:off + k]
-                    off += k
-                    child = None if chunk[0] is None else _hydrate(m, db, tm.attrs, chunk, _converters(tm, db.dialect))
-                    parent.__dict__.setdefault("_cache", {})[f.name] = child
-                    if child is None:
-                        break
-                    parent = child
-            if anns:
-                obj.__dict__.update(zip((n for n, _ in anns), r[len(cols):]))
-            out.append(obj)
-        if plain:
-            out = [_hydrate(model, db, attrs, r, convs) for r in res.rows]
-        if self._prefetch and out:
-            self._do_prefetch(out)
-        self._cache = out
+                cols.append(comp.sql(node))
+                convs.append(None)
+                plain.append(node)
+        for name, x in named.items():
+            if not isinstance(x, Node):
+                raise TypeError("select(%s=...) takes a column, a function or sql(...), not %r" % (name, x))
+            cols.append("%s %s" % (comp.sql(x), _name(dia, name)))
+            if _is_agg(x):
+                agg = True
+                convs.append(_agg_conv(x, comp))
+            else:
+                convs.append(comp.resolve(x)[1].to_python if type(x) is Col else None)
+                plain.append(x)
+        return cols or ["*"], convs, plain if agg else ()
+
+    def _expr(self, comp, x):
+        """the SQL of a group or order entry"""
+        if isinstance(x, str):
+            desc = x.startswith("-")
+            name = x[1:] if desc else x
+            if self._select is not None and name in self._select[1]:
+                out = _name(comp.dia, name)
+            elif self.model is not None:
+                out = comp.resolve(_col(self.model, name))[0]
+            else:
+                out = _ref(comp.dia, name)
+            return out + (" DESC" if desc else "")
+        return comp.sql(x)
+
+    def _from(self, comp):
+        dia = comp.dia
+        if self.model is not None:
+            return "%s %s" % (dia.quote(self.model._meta.table), comp.base)
+        out = _ref(dia, self._table, True)
+        for how, table, on in self._joins:
+            if isinstance(on, str):
+                m = _ON.fullmatch(on)
+                if m is None:
+                    raise ValueError('join on=%r: write "left = right" with two column names, or pass a condition' % on)
+                cond = "%s = %s" % (_ref(dia, m.group(1)), _ref(dia, m.group(2)))
+            else:
+                cond = comp.cond(on)
+            out += " %s %s ON %s" % (how, _ref(dia, table, True), cond)
         return out
 
-    def _do_prefetch(self, objs):
+    def _compile(self, comp, what=None):
+        """-> (the SELECT, a converter per column or None). what replaces the columns (count, keys)."""
+        dia = comp.dia
+        convs, plain = None, ()
+        if what is not None:
+            cols = what
+        elif self._select is not None:
+            cols, convs, plain = self._selected(comp)
+        else:
+            cols = self._model_columns(comp) if self.model is not None else ["*"]
+        frm = self._from(comp)  # everything below is compiled in the order it stands in the SQL: so do the parameters
+        where = comp.where(self._where)
+        group = [self._expr(comp, g) for g in (self._group or plain)]
+        having = comp.where(self._having)
+        order = [self._expr(comp, k) for k in self._order]
+        sql = "SELECT %s%s FROM %s" % ("DISTINCT " if self._distinct else "", ", ".join(cols), frm)
+        if comp.join_sql:
+            sql += " " + " ".join(comp.join_sql)
+        if where:
+            sql += " WHERE " + where
+        if group:
+            sql += " GROUP BY " + ", ".join(group)
+        if having:
+            sql += " HAVING " + having
+        if order:
+            sql += " ORDER BY " + ", ".join(order)
+        return dia.limit(sql, self._limit, self._offset, bool(order)), convs
+
+    def sql(self):
+        """-> (SQL, params) this query would run, for debugging and tests"""
+        comp = _Compiler(self.model, self.db, "t0" if self.model is not None else None)
+        return self._compile(comp)[0], comp.params
+
+    def _plain(self):
+        """a query without select(), group() or joins by name: one whose rows are the table's own"""
+        return self._select is None and not self._group and not self._having and not self._joins
+
+    # -- reading ------------------------------------------------------------------------
+    def _rows(self):
+        """run a query whose rows are dicts -> (column names, rows as lists, converted)"""
+        db = self.db
+        comp = _Compiler(self.model, db, "t0" if self.model is not None else None)
+        sql, convs = self._compile(comp)
+        res = db._execute(sql, comp.params)
+        if convs is None:  # a table query without select(): the types of a model on that table, where there is one
+            by_col = _table_fields(db, [self._table] + [t for _, t, _ in self._joins])
+            convs = [by_col.get(c) for c in res.columns]
+        if any(convs):
+            for r in res.rows:
+                for i, c in enumerate(convs):
+                    if c is not None and (r[i] is not None or c is _count):
+                        r[i] = c(r[i])
+        return res
+
+    def all(self):
+        """-> every row, as a list"""
+        if self._cache is not None:
+            return list(self._cache)
+        if self.model is None or self._select is not None:
+            return _dicts(self._rows())
+        if not self._plain():
+            raise TypeError("group() and having() need select(): say which columns the groups give")
+        return self._fetch()
+
+    def __iter__(self):
+        return iter(self.all())
+
+    def _fetch(self):
+        db = self.db
+        dia = db.dialect
+        model = self.model
+        joined, after = self._included()
+        # Queries of one shape (same conditions, order and slice; only the compared values differ) share their SQL.
+        leaves = []
+        key = tuple(x._key(leaves) for x in self._where)
+        okey = _order_key(self._order)
+        hit = None
+        if None not in key and okey is not None:
+            key = (model, key, okey, self._limit, self._offset, self._distinct, tuple(joined))
+            hit = dia._sql.get(key)
+        else:
+            key = None
+        if hit:
+            sql, fields = hit
+            res = db._execute(sql, [dia.to_db(f, x.rhs) for f, x in zip(fields, leaves)])
+        else:
+            comp = _Compiler(model, db)
+            sql, _ = self._compile(comp)
+            if key is not None and hit is None:
+                if len(dia._sql) >= 512:  # every distinct LIMIT and OFFSET is a shape of its own
+                    dia._sql.clear()
+                dia._sql[key] = (sql, [comp.resolve(x.lhs)[1] for x in leaves])
+            res = db._execute(sql, comp.params)
+        meta = model._meta
+        attrs = meta.attrs
+        convs = _converters(meta, dia)
+        if not joined:  # the common case: nothing per row but the object itself
+            out = [_hydrate(model, db, attrs, r, convs) for r in res.rows]
+        else:
+            out = []
+            n = len(attrs)
+            for r in res.rows:
+                obj = _hydrate(model, db, attrs, r, convs)
+                off = n
+                for parts in joined:  # nested objects from the joined columns
+                    parent, m = obj, model
+                    for name in parts:
+                        f = m._meta.by_name[name]
+                        m = f.target
+                        tm = m._meta
+                        k = len(tm.fields)
+                        chunk = r[off:off + k]
+                        off += k
+                        if parent is not None:
+                            child = None if chunk[0] is None else _hydrate(m, db, tm.attrs, chunk, _converters(tm, dia))
+                            parent.__dict__.setdefault("_cache", {})[f.name] = child
+                            parent = child
+                out.append(obj)
+        if after and out:
+            self._load_many(out, after)
+        return out
+
+    def _load_many(self, objs, names):
         meta = self.model._meta
-        for name in self._prefetch:
-            f = meta.by_name.get(name)
-            if isinstance(f, ForeignKey):  # forward: one query for all referenced objects
-                ids = sorted({o.__dict__[f.attr] for o in objs if o.__dict__.get(f.attr) is not None})
-                found = {t.pk: t for t in QuerySet(f.target, self._dbobj).filter(
-                    **{f.target._meta.pk.name + "__in": ids})} if ids else {}
-                for o in objs:
-                    o.__dict__.setdefault("_cache", {})[f.name] = found.get(o.__dict__.get(f.attr))
-            elif name in meta.reverse:  # reverse: one query for all children
+        for name in names:
+            groups = {o.pk: [] for o in objs}
+            if name in meta.reverse:  # one query for all children
                 rf = meta.reverse[name]
-                groups = {o.pk: [] for o in objs}
-                for child in QuerySet(rf.model, self._dbobj).filter(**{rf.attr + "__in": list(groups)}).order_by(
-                        rf.model._meta.pk.name):
+                for child in Query(rf.model, self._dbobj).where(rf.col.in_(groups)).order(rf.model._meta.pk.col):
                     groups[child.__dict__[rf.attr]].append(child)
-                for o in objs:
-                    o.__dict__.setdefault("_prefetch", {})[name] = groups[o.pk]
-            elif name in meta.m2m or name in meta.m2m_reverse:  # one query through the link table
+            else:  # many-to-many: one query through the link table
                 m = meta.m2m.get(name) or meta.m2m_reverse[name]
                 th = m.through
                 near, far = (m.src, m.dst) if name in meta.m2m else (m.dst, m.src)
-                groups = {o.pk: [] for o in objs}
-                links = QuerySet(th, self._dbobj).filter(**{near.attr + "__in": list(groups)}).select_related(
-                    far.name).order_by(th._meta.pk.name)
-                for link in links:
+                for link in Query(th, self._dbobj).where(near.col.in_(groups)).include(far.col).order(th._meta.pk.col):
                     groups[link.__dict__[near.attr]].append(link.__dict__["_cache"][far.name])
-                for o in objs:
-                    o.__dict__.setdefault("_prefetch", {})[name] = groups[o.pk]
-            else:
-                raise ValueError("prefetch_related(%r): no such relation on %s" % (name, self.model.__name__))
+            for o in objs:
+                o.__dict__.setdefault("_prefetch", {})[name] = groups[o.pk]
 
-    # -- evaluation -----------------------------------------------------------------
-    def __iter__(self):
-        return iter(self._fetch())
+    def first(self):
+        """-> the first row, or None when there is none. A model query without order() goes by primary key."""
+        if self._cache is not None:
+            return self._cache[0] if self._cache else None
+        q = self
+        if self.model is not None and not self._order and self._plain():
+            q = self.order(self.model._meta.pk.col)
+        rows = q.limit(1).all()
+        return rows[0] if rows else None
 
-    def __len__(self):
-        return len(self._fetch())
+    def one(self):
+        """-> the only row. No row raises DoesNotExist, more than one MultipleObjectsReturned."""
+        rows = self._clone(_limit=2).all()
+        if len(rows) == 1:
+            return rows[0]
+        what = self.model.__name__ if self.model is not None else "row"
+        if rows:
+            raise (self.model or _Errors).MultipleObjectsReturned("more than one %s matches" % what)
+        raise (self.model or _Errors).DoesNotExist("no %s matches" % what)
 
-    def __bool__(self):
-        return bool(self._fetch())
+    def get(self, *conds, **equal):
+        """Book.get(7): the row with this primary key. Book.get(email=e) or Book.get(Book.email == e): the only
+        row that matches. No row raises DoesNotExist, more than one MultipleObjectsReturned."""
+        if len(conds) == 1 and not isinstance(conds[0], Node):
+            if self.model is None:
+                raise TypeError("a table query does not know its key: get(id=...)")
+            conds = (Cmp("=", self.model._meta.pk.col, conds[0]),)
+        return self.where(*conds, **equal).one()
 
-    def __repr__(self):
-        return "<QuerySet %r>" % (self._fetch()[:20],)
+    def scalar(self):
+        """-> the first column of the first row, or None when there is no row: select(n=fn.count()).scalar()"""
+        if self.model is not None and self._select is None:
+            raise TypeError("scalar() needs select(): say which column")
+        rows = self.limit(1)._rows().rows
+        return rows[0][0] if rows else None
 
     def count(self):
+        """-> how many rows the query gives"""
         if self._cache is not None:
             return len(self._cache)
-        if self._limit is not None or self._offset or self._distinct:
-            return len(self._fetch())
-        dia = self.db.dialect
-        if self._annotations:  # count the groups
-            comp = self._compiler()
-            cols, _ = self._clone(_select_related=())._columns(comp)
-            inner = self._clone(_order=())._select_sql(comp, cols)
-            return int(self.db._execute("SELECT COUNT(*) FROM (%s) sub" % inner, comp.params).rows[0][0])
-        comp = _Compiler(self.model, self.db)
-        where = comp.where(self._q)
+        db = self.db
+        comp = _Compiler(self.model, db, "t0" if self.model is not None else None)
+        if not self._plain() or self._limit is not None or self._offset or self._distinct:
+            q = self._clone(_include=())
+            if self._limit is None and not self._offset:
+                q._order = ()
+            inner = q._compile(comp, ["1"] if self._select is None and not self._distinct else None)[0]
+            return int(db._execute("SELECT COUNT(*) FROM (%s) sub" % inner, comp.params).rows[0][0])
+        where = comp.where(self._where)
         what = "COUNT(*)"
         if comp.multi:  # joined to a "many" side: count each row of this model once
             what = "COUNT(DISTINCT %s)" % comp.col(comp.base, self.model._meta.pk)
-        sql = "SELECT %s FROM %s %s" % (what, dia.quote(self.model._meta.table), comp.base)
+        sql = "SELECT %s FROM %s" % (what, self._from(comp))
         if comp.join_sql:
             sql += " " + " ".join(comp.join_sql)
         if where:
             sql += " WHERE " + where
-        return int(self.db._execute(sql, comp.params).rows[0][0])
+        return int(db._execute(sql, comp.params).rows[0][0])
 
     def exists(self):
+        """-> whether the query gives at least one row"""
         if self._cache is not None:
             return bool(self._cache)
-        return bool(self._clone(_limit=1, _values=(self.model._meta.pk.name,), _flat="flat")._fetch())
+        if not self._plain():
+            return bool(self.limit(1)._rows().rows)
+        comp = _Compiler(self.model, self.db, "t0" if self.model is not None else None)
+        sql, _ = self._clone(_limit=1, _order=(), _include=())._compile(comp, ["1"])
+        return bool(self.db._execute(sql, comp.params).rows)
 
-    def first(self):
-        qs = self if self._order else self.order_by(self.model._meta.pk.name)
-        r = qs[:1]._fetch()
-        return r[0] if r else None
-
-    def get(self, *qs, **kw):
-        r = self.filter(*qs, **kw)._clone(_limit=2, _offset=self._offset)._fetch()
-        if not r:
-            raise self.model.DoesNotExist("%s matching query does not exist" % self.model.__name__)
-        if len(r) > 1:
-            raise self.model.MultipleObjectsReturned("get() returned more than one %s" % self.model.__name__)
-        return r[0]
-
-    def aggregate(self, **aggs):
-        comp = _Compiler(self.model, self.db)
-        cols = []
-        for name, a in aggs.items():
-            if not isinstance(a, Agg):
-                raise TypeError("aggregate values must be Count/Sum/Avg/Min/Max")
-            cols.append(comp.agg(a))
-        where = comp.where(self._q)
-        dia = self.db.dialect
-        sql = "SELECT %s FROM %s %s" % (", ".join(cols), dia.quote(self.model._meta.table), comp.base)
-        if comp.join_sql:
-            sql += " " + " ".join(comp.join_sql)
-        if where:
-            sql += " WHERE " + where
-        row = self.db._execute(sql, comp.params).rows[0]
-        return {name: _agg_value(a, v, comp) for (name, a), v in zip(aggs.items(), row)}
-
-    # -- writes -------------------------------------------------------------------------
-    def create(self, **kw):
+    # -- writing ------------------------------------------------------------------------
+    def create(self, **values):
+        """insert one row -> the saved instance: Book.create(title="Go", author=ann)"""
+        self._needs_model("create")
         if self._related:
             f, parent = self._related
-            kw.setdefault(f.name, parent)
-        return self.model(**kw).save(self._dbobj)
+            values.setdefault(f.name, parent)
+        return self.model(**values).save(self._dbobj)
 
-    def bulk_create(self, objs, batch=500):
-        """insert many objects in one transaction; their primary keys are filled in"""
-        objs = list(objs)
+    def insert(self, *rows, **row):
+        """insert rows, in one transaction. A model takes instances or dicts and returns the saved instances,
+        their keys filled in: Book.insert(Book(title="a"), {"title": "b"}). A table takes dicts or name=value
+        and returns the number of rows written: db.table("tags").insert({"name": "a"}, {"name": "b"})."""
+        rows += (row,) if row else ()
+        if not rows:
+            raise ValueError("insert: no rows")
         db = self.db
-        for o in objs:
-            o._fill_auto()
-            o.full_clean()
+        if self.model is not None:
+            objs = [self.model(**r) if isinstance(r, dict) else r for r in rows]
+            for o in objs:
+                if type(o) is not self.model:
+                    raise TypeError("insert() takes %s instances or dicts, not %r" % (self.model.__name__, o))
+                o._fill_auto()
+                o.full_clean()
+            with db.transaction():
+                _insert(db, self.model._meta, objs)
+            return objs
+        dia = db.dialect
+        table = _ref(dia, self._table)
+        stmts = []
+        for r in rows:
+            if not r:
+                raise ValueError("insert: an empty row")
+            cols = [_name(dia, c) for c in r]
+            ph = [dia.param(i + 1) for i in range(len(cols))]
+            stmts.append(("INSERT INTO %s (%s) VALUES (%s)" % (table, ", ".join(cols), ", ".join(ph)),
+                          [v.pk if isinstance(v, Model) else v for v in r.values()]))
+        if len(stmts) == 1:
+            return db._execute(*stmts[0]).rowcount
         with db.transaction():
-            _insert(db, self.model._meta, objs)
-        return objs
+            return sum(db._execute(*s).rowcount for s in stmts)
 
-    def get_or_create(self, defaults=None, **kw):
-        try:
-            return self.get(**kw), False
-        except self.model.DoesNotExist:
-            try:
-                with self.db.transaction():
-                    return self.create(**dict(kw, **(defaults or {}))), True
-            except IntegrityError:  # someone else created it in between
-                return self.get(**kw), False
-
-    def upsert(self, on, update=None, **kw):
-        """one statement: insert a row, or update the row whose `on` fields match (they need a unique constraint).
-        Author.upsert(on="email", email=e, name=n) -> the row as it is now. update= names the fields a match
-        changes (default: those given, except `on`; () changes none). Fields not given take their defaults on insert."""
-        model, db = self.model, self.db
-        meta, dia = model._meta, db.dialect
-        names = (on,) if isinstance(on, str) else tuple(on)
-        if not names:
-            raise ValueError("upsert: on= names at least one field")
-        bad = [n for n in tuple(names) + tuple(update or ()) if n not in meta.by_name]
-        if bad:
-            raise ValueError("upsert: %s has no field(s) %s" % (model.__name__, ", ".join(bad)))
-        obj = model(**kw)
+    def upsert(self, values, /, *, conflict, update=None):
+        """one statement: insert the row, or update the row that is already there. conflict names the columns
+        of a unique key that decide "already there"; update names the columns a match changes (default: those
+        given, except the conflict columns; () changes none).
+        Author.upsert({"email": e, "name": n}, conflict=[Author.email]) -> the row as it is now.
+        db.table("tags").upsert({"name": "a"}, conflict=["name"]) -> the number of rows written."""
+        db = self.db
+        dia = db.dialect
+        q = dia.quote
+        if not conflict:
+            raise ValueError("upsert: conflict= names at least one column")
+        if self.model is None:
+            upd = [c for c in values if c not in conflict] if update is None else update
+            cols = [_name(dia, c) for c in values]
+            return db._execute(dia.upsert(_ref(dia, self._table), cols, [dia.param(i + 1) for i in range(len(cols))],
+                                          [_name(dia, c) for c in conflict], [_name(dia, c) for c in upd]),
+                               [v.pk if isinstance(v, Model) else v for v in values.values()]).rowcount
+        model = self.model
+        meta = model._meta
+        on = [self._field(c) for c in conflict]
+        obj = model(**values)
         obj._fill_auto()
         obj.full_clean()
-        on = [meta.by_name[n] for n in names]
         if update is None:
-            given = {meta.by_name[k] for k in kw}
-            upd = [f for f in meta.fields if not f.primary_key and f not in on
-                   and (f in given or (isinstance(f, DateTime) and f.auto_now))]
+            given = {meta.by_name[k].attr for k in values}
+            upd = [f for f in meta.fields if not f.primary_key and not any(f is o for o in on)
+                   and (f.attr in given or (isinstance(f, DateTime) and f.auto_now))]
         else:
-            upd = [meta.by_name[n] for n in update]
+            upd = [self._field(c) for c in update]
         d = obj.__dict__
         fields = [f for f in meta.fields if not (isinstance(f, AutoField) and d.get(f.attr) is None)]
-        q = dia.quote
         db._execute(dia.upsert(q(meta.table), [q(f.column) for f in fields], [dia.param(i + 1) for i in range(len(fields))],
                                [q(f.column) for f in on], [q(f.column) for f in upd]),
                     [dia.to_db(f, d.get(f.attr)) for f in fields])
         # read it back: only this is the same on every database (RETURNING, OUTPUT and lastrowid all differ)
-        return QuerySet(model, self._dbobj).get(**{f.attr: d[f.attr] for f in on})
+        return Query(model, self._dbobj).where(*(Cmp("=", f.col, d[f.attr]) for f in on)).one()
+
+    def _needs_model(self, what):
+        if self.model is None:
+            raise TypeError("%s() is for model queries" % what)
+
+    def _field(self, c):
+        """a column of this model, given as Book.title or "title" -> its field"""
+        meta = self.model._meta
+        if type(c) is Col and c._model is self.model and len(c._parts) == 1:
+            c = c._parts[0]
+        f = meta.by_name.get(c) if isinstance(c, str) else None
+        if f is None:
+            raise ValueError("%r is not a column of %s" % (c, self.model.__name__))
+        return f
+
+    def _guard(self, what):
+        if not self._where and self._limit is None and not self._every:
+            raise ValueError("%s() without a condition would change every row: add where(...), or say so with "
+                             ".all_rows().%s()" % (what, what))
+        if self.model is None and not (self._plain() and self._limit is None and not self._offset):
+            raise TypeError("%s() on a table query takes where() only" % what)
 
     def _pk_subquery(self, comp):
         """SELECT pk FROM (SELECT t0.pk ... WHERE ...) sub -- the double wrap keeps MySQL happy"""
         meta = self.model._meta
-        dia = self.db.dialect
-        inner = QuerySet._select_sql(self._clone(_values=None, _select_related=(), _order=()), comp,
-                                     [comp.col(comp.base, meta.pk)])
-        return "SELECT %s FROM (%s) sub" % (dia.quote(meta.pk.column), inner)
+        inner = self._clone(_include=(), _order=() if self._limit is None and not self._offset else self._order) \
+            ._compile(comp, [comp.col(comp.base, meta.pk)])[0]
+        return "SELECT %s FROM (%s) sub" % (comp.dia.quote(meta.pk.column), inner)
 
     def _update_values(self, values):
         db = self.db
         dia = db.dialect
         meta = self.model._meta
         sets_comp = _Compiler(self.model, db, alias=None)
-        sets = []
-        for f, v in values.items():
-            sets.append("%s = %s" % (dia.quote(f.column), sets_comp.value(v, f)))
+        sets = ["%s = %s" % (dia.quote(f.column), sets_comp.value(v, f)) for f, v in values.items()]
         if not sets:
             return 0
         comp = _Compiler(self.model, db)
         comp.params = sets_comp.params  # placeholders continue numbering after the SET values
-        sub = self._pk_subquery(comp)
         sql = "UPDATE %s SET %s WHERE %s IN (%s)" % (dia.quote(meta.table), ", ".join(sets),
-                                                     dia.quote(meta.pk.column), sub)
+                                                     dia.quote(meta.pk.column), self._pk_subquery(comp))
         return db._execute(sql, comp.params).rowcount
 
-    def update(self, **kw):
-        """bulk UPDATE; returns the number of rows changed. Values may use F() expressions."""
+    def update(self, values=None, /, **more):
+        """change the rows the query matches -> how many. Values may compute from columns:
+        Book.where(author=ann).update(price=Book.price * 2). The query needs a condition, or all_rows()."""
+        self._guard("update")
+        values = dict(values or {}, **more)
+        if not values:
+            raise ValueError("update: nothing to set")
+        if self.model is None:
+            comp = _Compiler(None, self.db, None)
+            dia = comp.dia
+            sets = ", ".join("%s = %s" % (_name(dia, k), comp.value(v, None)) for k, v in values.items())
+            sql = "UPDATE %s SET %s" % (_ref(dia, self._table), sets)
+            where = comp.where(self._where)
+            return self.db._execute(sql + (" WHERE " + where if where else ""), comp.params).rowcount
         meta = self.model._meta
-        values = {}
-        for k, v in kw.items():
+        out = {}
+        for k, v in values.items():
             f = meta.by_name.get(k)
             if f is None or f.primary_key:
                 raise ValueError("cannot update %r on %s" % (k, self.model.__name__))
-            if not isinstance(v, Expr):
+            if not isinstance(v, Node):
                 if isinstance(v, Model) and isinstance(f, ForeignKey):
                     v = v.pk
                 if v is None:
@@ -2328,17 +2742,24 @@ class QuerySet:
                         v = f.clean(v)
                     except ValueError as e:
                         raise ValidationError({f.name: str(e)}) from None
-            values[f] = v
+            out[f] = v
         for f in meta.fields:
-            if isinstance(f, DateTime) and f.auto_now and f not in values:
+            if isinstance(f, DateTime) and f.auto_now and f not in out:
                 now = _dt.datetime.now(_UTC)
-                values[f] = now if f.tz else now.replace(tzinfo=None)
-        return self._update_values(values)
+                out[f] = now if f.tz else now.replace(tzinfo=None)
+        return self._update_values(out)
 
     def delete(self):
-        """bulk DELETE; returns the number of rows deleted (database FKs handle cascades)"""
+        """delete the rows the query matches -> how many (the database's foreign keys handle cascades).
+        The query needs a condition, or all_rows()."""
+        self._guard("delete")
         db = self.db
         dia = db.dialect
+        if self.model is None:
+            comp = _Compiler(None, db, None)
+            where = comp.where(self._where)
+            return db._execute("DELETE FROM %s%s" % (_ref(dia, self._table), " WHERE " + where if where else ""),
+                               comp.params).rowcount
         meta = self.model._meta
         comp = _Compiler(self.model, db)
         sql = "DELETE FROM %s WHERE %s IN (%s)" % (dia.quote(meta.table), dia.quote(meta.pk.column),
@@ -2346,8 +2767,29 @@ class QuerySet:
         return db._execute(sql, comp.params).rowcount
 
 
-class M2MQuerySet(QuerySet):
-    """book.tags / tag.books: a normal QuerySet plus link management"""
+class _Errors:
+    DoesNotExist, MultipleObjectsReturned = DoesNotExist, MultipleObjectsReturned
+
+
+def _table_fields(db, tables):
+    """column name -> its converter, from the models bound to db on these tables; a name two of them share
+    is left alone"""
+    by_table = {m._meta.table: m for m in db.models}
+    out, seen = {}, set()
+    for t in tables:
+        m = by_table.get(_REF.fullmatch(t).group(1)) if isinstance(t, str) and _REF.fullmatch(t) else None
+        for f in m._meta.fields if m is not None else ():
+            if f.column in seen:
+                out.pop(f.column, None)
+            else:
+                seen.add(f.column)
+                out[f.column] = f.to_python
+    return out
+
+
+class M2MQuery(Query):
+    """book.tags / tag.books: a Query plus the links themselves: add, remove, set, clear"""
+    _link = None
 
     def _ids(self, objs):
         out = []
@@ -2364,288 +2806,49 @@ class M2MQuerySet(QuerySet):
         m, forward, obj = self._link
         th = m.through
         near, far = (m.src, m.dst) if forward else (m.dst, m.src)
-        return th, near, far, obj
+        return th, near, far, obj, Query(th, self._dbobj).where(near.col == obj.pk)
 
     def add(self, *objs):
-        th, near, far, obj = self._ends()
+        th, near, far, obj, links = self._ends()
         ids = list(dict.fromkeys(self._ids(objs)))
         if not ids:
             return
         with self.db.transaction():
-            have = set(QuerySet(th, self._dbobj).filter(**{near.attr: obj.pk, far.attr + "__in": ids})
-                       .values_list(far.attr, flat=True))
+            have = {l.__dict__[far.attr] for l in links.where(far.col.in_(ids))}
             new = [th(**{near.attr: obj.pk, far.attr: i}) for i in ids if i not in have]
             if new:
                 _insert(self.db, th._meta, new)
         obj.__dict__.get("_prefetch", {}).clear()
 
     def remove(self, *objs):
-        th, near, far, obj = self._ends()
+        th, near, far, obj, links = self._ends()
         ids = self._ids(objs)
         if ids:
-            QuerySet(th, self._dbobj).filter(**{near.attr: obj.pk, far.attr + "__in": ids}).delete()
+            links.where(far.col.in_(ids)).delete()
         obj.__dict__.get("_prefetch", {}).clear()
 
     def clear(self):
-        th, near, far, obj = self._ends()
-        QuerySet(th, self._dbobj).filter(**{near.attr: obj.pk}).delete()
-        obj.__dict__.get("_prefetch", {}).clear()
+        self._ends()[4].delete()
+        self._link[2].__dict__.get("_prefetch", {}).clear()
 
     def set(self, objs):
-        th, near, far, obj = self._ends()
+        th, near, far, obj, links = self._ends()
         want = list(dict.fromkeys(self._ids(objs)))
         with self.db.transaction():
-            have = set(QuerySet(th, self._dbobj).filter(**{near.attr: obj.pk}).values_list(far.attr, flat=True))
+            have = {l.__dict__[far.attr] for l in links}
             gone = [i for i in have if i not in set(want)]
             if gone:
-                QuerySet(th, self._dbobj).filter(**{near.attr: obj.pk, far.attr + "__in": gone}).delete()
+                links.where(far.col.in_(gone)).delete()
             new = [th(**{near.attr: obj.pk, far.attr: i}) for i in want if i not in have]
             if new:
                 _insert(self.db, th._meta, new)
         obj.__dict__.get("_prefetch", {}).clear()
 
-    def create(self, **kw):
+    def create(self, **values):
         with self.db.transaction():
-            o = self.model(**kw).save(self._dbobj)
+            o = self.model(**values).save(self._dbobj)
             self.add(o)
         return o
-
-
-# =====================================================================================================
-# query builder: db.select / db.insert / db.update / db.delete
-# =====================================================================================================
-# Names are checked and quoted, never pasted in: "col", "t.col", "t.*", "*", and with an alias "books b",
-# "b.title AS t". SQL beyond that (functions, subqueries) goes in as a sql("...") fragment, or through db.sql().
-_REF = re.compile(r"\s*(\*|[A-Za-z_]\w*(?:\.(?:\*|[A-Za-z_]\w*))?)(?:\s+(?:[Aa][Ss]\s+)?([A-Za-z_]\w*))?\s*")
-
-
-def _ref(dia, s, aliased=False):
-    m = _REF.fullmatch(s) if isinstance(s, str) else None
-    if m is None or (m.group(2) and (not aliased or m.group(1).endswith("*"))):
-        raise ValueError("%r is not a %sname (other SQL goes through sql(...))" % (s, "table or column " if aliased
-                                                                                    else "column "))
-    sql = ".".join(p if p == "*" else dia.quote(p) for p in m.group(1).split("."))
-    return sql + (" " + dia.quote(m.group(2)) if m.group(2) else "")  # no AS: Oracle refuses it for tables
-
-
-def _name(dia, s):
-    if not isinstance(s, str) or not re.fullmatch(r"[A-Za-z_]\w*", s):
-        raise ValueError("%r is not a column name" % (s,))
-    return dia.quote(s)
-
-
-class _SQLCompiler(_Compiler):
-    """the model compiler's where/having/order, over table and column names: "b.price__lt" -> "b"."price" <"""
-
-    def __init__(self, db):
-        super().__init__(None, db, alias=None)
-
-    def resolve(self, path, allow_lookup=True):
-        parts = path.split("__")
-        lookup = "exact"
-        if allow_lookup and len(parts) > 1 and parts[-1] in _LOOKUPS:
-            lookup = parts.pop()
-        return _ref(self.dia, "__".join(parts)), None, lookup
-
-
-class _Statement:
-    """a statement under construction. Every method returns a new one, so a half-built query can be reused."""
-    _q = _NOQ
-
-    def __init__(self, db, table):
-        self.db, self._table = db, table
-
-    def _with(self, **kw):
-        s = copy.copy(self)
-        s.__dict__.update(kw)
-        return s
-
-    def where(self, *qs, **kw):
-        """where(price__lt=10), where(Q(a=1) | Q(b=2)), where({"b.price__lt": 10}) for qualified names"""
-        return self._with(_q=Q(self._q, *(Q(**q) if isinstance(q, dict) else q for q in qs), **kw))
-
-    def _where(self, comp, sql):
-        w = comp.where(self._q)
-        return sql + " WHERE " + w if w else sql
-
-    def execute(self):
-        """run it -> the number of rows changed, as the driver counts them"""
-        return self.db._execute(*self.sql()).rowcount
-
-
-class Select(_Statement):
-    _joins = _group = _order = ()
-    _having = _NOQ
-    _limit = None
-    _offset = 0
-    _distinct = False
-
-    def __init__(self, db, table, columns, aggregates):
-        super().__init__(db, table)
-        self._cols, self._aggs = tuple(columns), dict(aggregates)
-        for a in self._aggs.values():
-            if not isinstance(a, Agg):
-                raise TypeError("select() keyword values must be Count/Sum/Avg/Min/Max")
-
-    def from_(self, table):
-        return self._with(_table=table)
-
-    def join(self, table, left, right):
-        """join("authors a", "a.id", "b.author_id"): JOIN authors a ON a.id = b.author_id"""
-        return self._with(_joins=self._joins + (("JOIN", table, left, right),))
-
-    def left_join(self, table, left, right):
-        return self._with(_joins=self._joins + (("LEFT JOIN", table, left, right),))
-
-    def group_by(self, *columns):
-        return self._with(_group=self._group + columns)
-
-    def having(self, *qs, **kw):
-        """conditions on the aggregates, by their names: having(n__gt=1)"""
-        return self._with(_having=Q(self._having, *qs, **kw))
-
-    def order_by(self, *keys):
-        """columns or aggregate names, "-" first for descending"""
-        return self._with(_order=keys)
-
-    def limit(self, n):
-        return self._with(_limit=int(n))
-
-    def offset(self, n):
-        return self._with(_offset=int(n))
-
-    def distinct(self):
-        return self._with(_distinct=True)
-
-    def sql(self):
-        """-> (SQL, params) it would run"""
-        if self._table is None:
-            raise ValueError("select: say where from, with .from_(table)")
-        comp = _SQLCompiler(self.db)
-        dia = comp.dia
-        cols = [c._render(dia, comp.p) if isinstance(c, SQL) else _ref(dia, c, True) for c in self._cols] \
-            or ([] if self._aggs else ["*"])
-        for name, a in self._aggs.items():
-            comp.annotations[name] = comp.agg(a)
-            cols.append("%s %s" % (comp.annotations[name], _name(dia, name)))
-        sql = "SELECT %s%s FROM %s" % ("DISTINCT " if self._distinct else "", ", ".join(cols),
-                                       _ref(dia, self._table, True))
-        for kind, t, left, right in self._joins:
-            sql += " %s %s ON %s = %s" % (kind, _ref(dia, t, True), _ref(dia, left), _ref(dia, right))
-        sql = self._where(comp, sql)
-        if self._group:
-            sql += " GROUP BY " + ", ".join(_ref(dia, g) for g in self._group)
-        having = comp.where(self._having)
-        if having:
-            sql += " HAVING " + having
-        order = comp.order(self._order)
-        if order:
-            sql += " ORDER BY " + ", ".join(order)
-        return dia.limit(sql, self._limit, self._offset, bool(order)), comp.params
-
-    def all(self):
-        """-> every row, as a dict"""
-        return _dicts(self.db._execute(*self.sql()))
-
-    def __iter__(self):
-        return iter(self.all())
-
-    def first(self):
-        """-> the first row as a dict, or None"""
-        rows = self.limit(1).all()
-        return rows[0] if rows else None
-
-    def value(self):
-        """-> the first column of the first row, or None"""
-        rows = self.db._execute(*self.limit(1).sql()).rows
-        return rows[0][0] if rows else None
-
-    def count(self):
-        """-> how many rows the select returns"""
-        q = self if self._limit is not None or self._offset else self._with(_order=())
-        sql, params = q.sql()
-        return int(self.db._execute("SELECT COUNT(*) FROM (%s) sub" % sql, params).rows[0][0])
-
-    def execute(self):
-        raise TypeError("a select is run with .all(), .first(), .value() or .count()")
-
-
-class Insert(_Statement):
-    _rows = ()
-    _conflict = None
-    _update = None
-
-    def values(self, *rows, **kw):
-        """values({"a": 1}, {"a": 2}) or values(a=1): one row per dict"""
-        return self._with(_rows=self._rows + rows + ((kw,) if kw else ()))
-
-    def on_conflict(self, *columns, update=None):
-        """upsert: when a row duplicates these columns (a unique constraint), set update= columns on the row
-        there instead (default: every column given but these; () changes nothing)"""
-        if not columns:
-            raise ValueError("on_conflict: name the unique column(s)")
-        return self._with(_conflict=columns, _update=update)
-
-    def statements(self):
-        """-> [(SQL, params)], one per row"""
-        if not self._rows:
-            raise ValueError("insert: no values")
-        dia = self.db.dialect
-        table = _ref(dia, self._table)
-        out = []
-        for row in self._rows:
-            if not row:
-                raise ValueError("insert: an empty row")
-            cols = [_name(dia, c) for c in row]
-            ph = [dia.param(i + 1) for i in range(len(cols))]
-            params = [v.pk if isinstance(v, Model) else v for v in row.values()]
-            if self._conflict is None:
-                sql = "INSERT INTO %s (%s) VALUES (%s)" % (table, ", ".join(cols), ", ".join(ph))
-            else:
-                upd = [c for c in row if c not in self._conflict] if self._update is None else self._update
-                sql = dia.upsert(table, cols, ph, [_name(dia, c) for c in self._conflict], [_name(dia, c) for c in upd])
-            out.append((sql, params))
-        return out
-
-    def sql(self):
-        s = self.statements()
-        if len(s) > 1:
-            raise ValueError("insert: %d rows are %d statements: use .statements()" % (len(s), len(s)))
-        return s[0]
-
-    def execute(self):
-        """insert every row, in one transaction -> the number of rows written"""
-        stmts = self.statements()
-        if len(stmts) == 1:
-            return self.db._execute(*stmts[0]).rowcount
-        with self.db.transaction():
-            return sum(self.db._execute(*s).rowcount for s in stmts)
-
-
-class Update(_Statement):
-    _set = {}
-
-    def set(self, *values, **kw):
-        """set(price=F("price") * 2, title="x") or set({"title": "x"})"""
-        merged = dict(self._set)
-        for v in values:
-            merged.update(v)
-        merged.update(kw)
-        return self._with(_set=merged)
-
-    def sql(self):
-        if not self._set:
-            raise ValueError("update: nothing to set")
-        comp = _SQLCompiler(self.db)
-        dia = comp.dia
-        sets = ", ".join("%s = %s" % (_name(dia, k), comp.value(v, None)) for k, v in self._set.items())
-        return self._where(comp, "UPDATE %s SET %s" % (_ref(dia, self._table), sets)), comp.params
-
-
-class Delete(_Statement):
-    def sql(self):
-        comp = _SQLCompiler(self.db)
-        return self._where(comp, "DELETE FROM %s" % _ref(comp.dia, self._table)), comp.params
 
 
 # =====================================================================================================
@@ -3140,7 +3343,7 @@ def _find(migs, to):
 def _applied(db):
     """-> {name: whether its operations ran}"""
     migrate([_AppliedMigration], db)
-    return {n: bool(r) for n, r in QuerySet(_AppliedMigration, db).values_list("name", "ran")}
+    return {m.name: bool(m.ran) for m in Query(_AppliedMigration, db)}
 
 
 def _run(db, name, ops, up):
@@ -3159,7 +3362,7 @@ def _run(db, name, ops, up):
             if up:
                 _AppliedMigration(name=name).save(db)
             else:
-                QuerySet(_AppliedMigration, db).filter(name=name).delete()
+                Query(_AppliedMigration, db).where(name=name).delete()
     finally:
         if d.name == "sqlite":
             db.execute_raw("PRAGMA foreign_keys = ON")

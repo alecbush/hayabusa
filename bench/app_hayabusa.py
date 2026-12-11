@@ -2,7 +2,7 @@
 import os
 import real
 from hayabusa import templates as tpl
-from hayabusa.db import Database, Int, Model, Text
+from hayabusa.db import Database, Model
 from common import TEMPLATE, ROWS
 from hayabusa import Hayabusa, HTTPException
 
@@ -11,14 +11,15 @@ db = Database("postgresql://postgres@%s:5433/postgres" % os.environ.get("PGHOST"
 
 class Item(Model):
     __table__ = "items"
-    name = Text(); price = Int()
+    name: str
+    price: int
 
 
-db.bind([Item])
+db.bind(Item)
 
 
 def items(n):
-    return list(Item.order_by("id")[:n].values())
+    return Item.where().order(Item.id).limit(n).select().all()
 
 
 page = tpl.template(TEMPLATE)
@@ -30,7 +31,7 @@ app.get("/text", lambda c: c.text("Hello, World!"))
 app.get("/json", lambda c: c.json({"message": "Hello, World!"}))
 app.get("/html", lambda c: c.html(page(title="Items", rows=ROWS)))
 app.get("/html-jinja", lambda c: c.html(jpage.render(title="Items", rows=ROWS)))
-app.get("/db/one", lambda c: c.json(Item.get(id=7)))
+app.get("/db/one", lambda c: c.json(Item.get(7)))
 app.get("/db/many", lambda c: c.json(items(20)))
 app.get("/db/html", lambda c: c.html(page(title="Items", rows=items(20))))
 

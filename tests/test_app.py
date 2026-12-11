@@ -823,12 +823,12 @@ class ScaffoldTests(unittest.TestCase):
         self.assertIn("applied 0001_initial", run("migrate"))
         self.assertIn("up to date", run("migrate", "check"))
         with open(os.path.join(root, "models.py"), "w") as f:   # a lookup table, and notes that point at it
-            f.write("from hayabusa.db import Database, DateTime, ForeignKey, Model, Text\n\n"
+            f.write("from datetime import datetime\n\nfrom hayabusa.db import Database, Model, col\n\n"
                     "db = Database('sqlite:///app.db')\n\n\n"
-                    "class Kind(Model):\n    name = Text(max_length=20)\n\n\n"
-                    "class Note(Model):\n    text = Text(max_length=500)\n"
-                    "    created = DateTime(auto_now_add=True)\n    kind = ForeignKey(Kind, null=True)\n\n\n"
-                    "db.bind([Kind, Note])\n")
+                    "class Kind(Model):\n    name: str = col(max_length=20)\n\n\n"
+                    "class Note(Model):\n    text: str = col(max_length=500)\n"
+                    "    created: datetime = col(auto_now_add=True)\n    kind: Kind | None\n\n\n"
+                    "db.bind(Kind, Note)\n")
         self.assertIn("0002_kinds.py", run("makemigrations", "kinds"))
 
         def fill(name, up, pre=""):  # an empty migration, filled in by hand
@@ -849,7 +849,7 @@ class ScaffoldTests(unittest.TestCase):
         self.assertIn("no changes", run("makemigrations"))
         self.assertIn("up to date", run("migrate", "check"))
         code = ("import models\n"
-                "assert list(models.Kind.values_list('name', flat=True)) == ['memo']\n"
+                "assert [k.name for k in models.Kind.all()] == ['memo']\n"
                 "assert models.Note.get(text='n').kind_id == 1\n")
         out = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True)
         self.assertEqual(out.returncode, 0, out.stderr)

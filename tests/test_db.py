@@ -1,5 +1,5 @@
-"""ORM tests. Runs the same suite against SQLite and PostgreSQL (local :5433), and checks the SQL generated for
-MySQL, SQL Server and Oracle.   python3 test_db.py"""
+"""Database and model tests. Runs the same suite against SQLite and PostgreSQL (local :5433), and checks the
+SQL generated for MySQL, SQL Server and Oracle.   python3 test_db.py"""
 import datetime as dt
 import decimal
 import os
@@ -7,15 +7,15 @@ import tempfile
 import time
 import unittest
 import uuid
+from typing import Any
 
 from hayabusa.db import (
-    _applied, _AppliedMigration, _Compiler, AlterColumn, apply_migrations, AutoField, Avg, BigInt, Bool, Bytes,
-    ColumnExists, Count, create_table_sql, CreateTables, Database, DatabaseError, Date, DateTime, Decimal, diff,
-    DoesNotExist, ident, sql,
-    downgrade, drop_tables, DropColumn, DropTable, F, Float, ForeignKey, Int, IntegrityError, JSON, make_migration,
-    ManyToMany, Max, migrate, Migration, Min, Model, MSSQLDialect, MultipleObjectsReturned, MySQLDialect, Not,
-    OracleDialect, PostgresDialect, PreconditionFailed, Q, QuerySet, RenameColumn, RenameTable, RunPython, RunSQL,
-    SQLCheck, SQLiteDialect, Sum, table, TableExists, Text, upgrade, UUID, ValidationError,
+    _applied, _AppliedMigration, _Compiler, AlterColumn, apply_migrations, AutoField, col, ColumnExists,
+    create_table_sql, CreateTables, Database, DatabaseError, diff, DoesNotExist, downgrade, drop_tables, DropColumn,
+    DropTable, fn, ident, Int, IntegrityError, make_migration, many, migrate, Migration, Model, MSSQLDialect,
+    MultipleObjectsReturned, MySQLDialect, Not, OracleDialect, PostgresDialect, PreconditionFailed, Query, ref,
+    RenameColumn, RenameTable, RunPython, RunSQL, sql, SQLCheck, SQLiteDialect, table, TableExists, upgrade,
+    ValidationError,
 )
 
 UTC = dt.timezone.utc
@@ -35,39 +35,39 @@ needs_pg = unittest.skipUnless(PG_UP, "no Postgres on 127.0.0.1:5433 (run tests/
 
 
 class Publisher(Model):
-    name = Text(max_length=100, unique=True)
+    name: str = col(max_length=100, unique=True)
 
 
 class Author(Model):
-    name = Text(max_length=100)
-    email = Text(max_length=200, unique=True)
-    publisher = ForeignKey(Publisher, related_name="authors", on_delete="SET NULL", null=True)
-    joined = DateTime(auto_now_add=True)
+    name: str = col(max_length=100)
+    email: str = col(max_length=200, unique=True)
+    publisher: Publisher | None = ref(backref="authors", on_delete="set null")
+    joined: dt.datetime = col(auto_now_add=True)
 
 
 class Label(Model):
-    name = Text(max_length=50, unique=True)
+    name: str = col(max_length=50, unique=True)
 
 
 class Book(Model):
-    title = Text(max_length=200, index=True)
-    labels = ManyToMany(Label, related_name="books")
-    price = Decimal(10, 2, default=0)
-    author = ForeignKey(Author, related_name="books", on_delete="CASCADE")
-    published = Date(null=True)
-    active = Bool(default=True)
-    tags = JSON(default=list)
-    isbn = UUID(default=uuid.uuid4)
-    cover = Bytes(null=True)
-    rating = Float(null=True)
-    pages = Int(null=True)
-    updated = DateTime(auto_now=True)
-    blurb = Text(null=True)
+    title: str = col(max_length=200, index=True)
+    labels: list[Label] = many(backref="books")
+    price: decimal.Decimal = col(digits=10, places=2, default=0)
+    author: Author = ref(backref="books", on_delete="cascade")
+    published: dt.date | None
+    active: bool = True
+    tags: Any = col(default=list)
+    isbn: uuid.UUID = col(default=uuid.uuid4)
+    cover: bytes | None
+    rating: float | None
+    pages: int | None
+    updated: dt.datetime = col(auto_now=True)
+    blurb: str | None
 
 
 class Gadget(Model):
     __table__ = "gadgets_test"
-    name = Text(max_length=50)
+    name: str = col(max_length=50)
 
 
 MODELS = [Publisher, Author, Label, Book]
@@ -76,35 +76,35 @@ MODELS = [Publisher, Author, Label, Book]
 # schema versions of one table, for the migration tests
 class ParentV1(Model):
     __table__ = "mig_parents"
-    title = Text(max_length=20)
-    qty = Int(null=True, index=True)
+    title: str = col(max_length=20)
+    qty: int | None = col(index=True)
 
 
 class ChildV1(Model):
     __table__ = "mig_children"
-    parent = ForeignKey(ParentV1, related_name="+", on_delete="CASCADE")
+    parent: ParentV1 = ref(backref="+")
 
 
 class ParentV2(Model):
     __table__ = "mig_parents"
-    label = Text(max_length=20)
-    qty = Int(null=True, index=True)
+    label: str = col(max_length=20)
+    qty: int | None = col(index=True)
 
 
 class ParentV3(Model):
     __table__ = "mig_parents"
-    label = Text(max_length=100, null=True)
-    qty = Int(null=True, index=True)
+    label: str | None = col(max_length=100)
+    qty: int | None = col(index=True)
 
 
 class ParentV4(Model):
     __table__ = "mig_parents"
-    label = Text(max_length=100, null=True)
+    label: str | None = col(max_length=100)
 
 
 def bind_all(db):
     """bind every model these tests define to db (each suite runs on its own database)"""
-    db.bind([m for name, m in list(Model._registry.items()) if not name.startswith("table:")])
+    db.bind(*[m for name, m in list(Model._registry.items()) if not name.startswith("table:")])
 
 
 MIG_TABLES = ["mig_kids", "mig_children", "mig_parents", "orm_migrations"]
@@ -113,36 +113,36 @@ MIG_TABLES = ["mig_kids", "mig_children", "mig_parents", "orm_migrations"]
 # two versions of a lookup table and a table that references it, for the migration file tests
 class StatusV1(Model):
     __table__ = "mf_statuses"
-    code = Text(max_length=10, primary_key=True)
-    name = Text(max_length=20)
+    code: str = col(max_length=10, primary_key=True)
+    name: str = col(max_length=20)
 
 
 class TicketV1(Model):
     __table__ = "mf_tickets"
-    title = Text(max_length=20)
-    legacy = Int(null=True)
-    status = ForeignKey(StatusV1, related_name="+", on_delete="RESTRICT")
+    title: str = col(max_length=20)
+    legacy: int | None
+    status: StatusV1 = ref(backref="+", on_delete="restrict")
 
 
 class StatusV2(Model):
     __table__ = "mf_statuses"
-    code = Text(max_length=10, primary_key=True)
-    name = Text(max_length=20)
+    code: str = col(max_length=10, primary_key=True)
+    name: str = col(max_length=20)
 
 
 class TicketV2(Model):
     __table__ = "mf_tickets"
-    title = Text(max_length=100, null=True)
-    note = Text(max_length=50, null=True, index=True)
-    status = ForeignKey(StatusV2, related_name="+", on_delete="RESTRICT")
+    title: str | None = col(max_length=100)
+    note: str | None = col(max_length=50, index=True)
+    status: StatusV2 = ref(backref="+", on_delete="restrict")
 
 
 class TicketV3(Model):
     __table__ = "mf_tickets"
-    title = Text(max_length=100, null=True)
-    note = Text(max_length=50, null=True, index=True)
-    status = ForeignKey(StatusV2, related_name="+", on_delete="RESTRICT")
-    rank = Int()
+    title: str | None = col(max_length=100)
+    note: str | None = col(max_length=50, index=True)
+    status: StatusV2 = ref(backref="+", on_delete="restrict")
+    rank: int
 
 
 PRE = table("mf_pre", {"id": AutoField(), "n": Int(null=True)})
@@ -150,16 +150,20 @@ PRE = table("mf_pre", {"id": AutoField(), "n": Int(null=True)})
 
 class IxV1(Model):
     __table__ = "mf_ix"
-    a = Int(null=True)
-    b = Text(max_length=10, null=True, index=True)
-    name = Text(max_length=10, null=True)
+    a: int | None
+    b: str | None = col(max_length=10, index=True)
+    name: str | None = col(max_length=10)
 
 
 class IxV2(Model):
     __table__ = "mf_ix"
-    a = BigInt(null=True, index=True)        # type changed, index added
-    b = Text(max_length=10, null=True)       # index removed
-    title = Text(max_length=10, null=True)   # "name" renamed
+    a: int | None = col(big=True, index=True)        # type changed, index added
+    b: str | None = col(max_length=10)               # index removed
+    title: str | None = col(max_length=10)           # "name" renamed
+
+
+def titles(rows):
+    return sorted(b.title for b in rows)
 
 
 class Suite:
@@ -179,10 +183,8 @@ class Suite:
 
     def setUp(self):
         bind_all(self.db)
-        Book.all().delete()
-        Author.all().delete()
-        Publisher.all().delete()
-        Label.all().delete()
+        for m in (Book, Author, Publisher, Label):
+            m.where().all_rows().delete()
         self.pub = Publisher.create(name="Acme")
         self.ann = Author.create(name="Ann", email="ann@x.io", publisher=self.pub)
         self.bob = Author.create(name="Bob", email="bob@x.io")
@@ -199,26 +201,59 @@ class Suite:
 
         class Gadget2(Model):
             __table__ = "gadgets_test"
-            name = Text(max_length=50)
-            color = Text(max_length=20, default="red")
-            weight = Float(null=True, index=True)
-        self.db.bind([Gadget2])
+            name: str = col(max_length=50)
+            color: str = col(max_length=20, default="red")
+            weight: float | None = col(index=True)
+        self.db.bind(Gadget2)
         plan = migrate([Gadget2])                                    # the database it is bound to
         self.assertEqual(len(plan), 3)  # two ADD COLUMNs and one index
         self.assertEqual(Gadget2.get(name="g").color, "red")
         with self.assertRaises(ValueError):
             class Gadget3(Model):
                 __table__ = "gadgets_test"
-                name = Text(max_length=50)
-                needed = Int()  # NOT NULL without a default cannot be added to existing rows
+                name: str = col(max_length=50)
+                needed: int  # NOT NULL without a default cannot be added to existing rows
             migrate([Gadget3], self.db)
+
+    def test_model_definition(self):
+        kinds = {f.name: (type(f).__name__, f.null) for f in Book._meta.fields}
+        self.assertEqual(kinds["price"], ("Decimal", False))
+        self.assertEqual(kinds["published"], ("Date", True))               # | None makes it nullable
+        self.assertEqual(kinds["active"], ("Bool", False))
+        self.assertEqual(Book._meta.by_name["active"].default, True)       # a plain value is the default
+        self.assertEqual(kinds["tags"], ("JSON", False))
+        self.assertEqual(kinds["author"], ("ForeignKey", False))
+        self.assertEqual([f.name for f in Book._meta.fields][:3], ["id", "title", "price"])   # in written order
+
+        class Node(Model):                                                 # names not defined yet: as strings
+            parent: "Node | None" = ref(backref="children", on_delete="set null")
+            peers: list["Node"] = many(backref="peer_of")
+            notes: "str | None"
+        self.assertIs(Node._meta.by_name["parent"].target, Node)
+        self.assertTrue(Node._meta.by_name["parent"].null and Node._meta.by_name["notes"].null)
+        self.assertIs(Node._meta.m2m["peers"].target, Node)
+        for bad in ("where: int", "save: str", "desc: str", "x: int = ref()", "x: Author = col(index=True)",
+                    "x: list[Author] = ref()", "x: set", "x: int | str", "x = col()", "x: Author = ref(on_delete='set null')",
+                    "x: str = col(nope=1)"):
+            with self.assertRaises((TypeError, ValueError), msg=bad):
+                exec("class Bad(Model):\n    " + bad, {"Model": Model, "col": col, "ref": ref, "Author": Author})
+        with self.assertRaises(TypeError):
+            class Clash(Model):
+                book: Author = ref(backref="name")                         # Author.name is a column already
+        with self.assertRaises(AttributeError):
+            Book.nope                                                      # a typo fails where it is written
+        with self.assertRaises(AttributeError):
+            Book.author.nope
+        with self.assertRaises(AttributeError):
+            Book.title.nope                                                # a column leads nowhere
+        self.assertEqual(repr(Book.author.publisher.name), "Book.author.publisher.name")
 
     # -- CRUD and types -------------------------------------------------------------------
     def test_types_round_trip(self):
         when = dt.datetime(2026, 12, 4, 21, 0, 5, 123456, tzinfo=UTC)
         b = Book.create(title="T", price="1234.56", author=self.bob, published=dt.date(1999, 12, 31),
                         tags={"k": [1, "two", None]}, cover=b"\x00\xffbin", rating=0.25, pages=7, active=False)
-        g = Book.get(id=b.id)
+        g = Book.get(b.id)
         self.assertEqual(g.price, decimal.Decimal("1234.56"))
         self.assertIsInstance(g.price, decimal.Decimal)
         self.assertEqual(g.published, dt.date(1999, 12, 31))
@@ -229,22 +264,22 @@ class Suite:
         self.assertIsInstance(g.isbn, uuid.UUID)
         self.assertEqual(g.isbn, b.isbn)
         self.assertEqual(g.updated.tzinfo, UTC)
-        a = Author.get(id=self.ann.id)
+        a = Author.get(self.ann.id)
         a.joined = when
         a.save()
-        self.assertEqual(Author.get(id=a.id).joined, when)
+        self.assertEqual(Author.get(a.id).joined, when)
 
     def test_save_update_delete_refresh(self):
         b = self.b1
         b.title = "Go 2"
         b.save()
-        self.assertEqual(Book.get(id=b.id).title, "Go 2")
-        Book.filter(id=b.id).update(title="Go 3")
+        self.assertEqual(Book.get(b.id).title, "Go 2")
+        Book.where(id=b.id).update(title="Go 3")
         self.assertEqual(b.refresh().title, "Go 3")
         b.delete()
-        self.assertFalse(Book.filter(id=b.id).exists())
+        self.assertFalse(Book.where(id=b.id).exists())
         with self.assertRaises(Book.DoesNotExist):
-            Book.get(id=b.id)
+            Book.get(b.id)
 
     def test_validation(self):
         with self.assertRaises(ValidationError) as e:
@@ -253,147 +288,216 @@ class Suite:
         with self.assertRaises(ValidationError):
             Book(price=1, author=self.ann).save()  # title required
         with self.assertRaises(ValidationError):
-            Author.filter(id=self.ann.id).update(joined=dt.datetime(2020, 1, 1))          # naive datetime, tz field
+            Author.where(id=self.ann.id).update(joined=dt.datetime(2020, 1, 1))          # naive datetime, tz field
         with self.assertRaises(TypeError):
             Book(nope=1)
         with self.assertRaises(ValidationError):
-            Book.filter(id=self.b1.id).update(pages="many")
+            Book.where(id=self.b1.id).update(pages="many")
         with self.assertRaises(ValidationError):
             Book(title="big", price=decimal.Decimal("123456789012"), author=self.ann).save()  # > 10 digits
 
     def test_integrity(self):
         with self.assertRaises(IntegrityError):
             Author.create(name="Dup", email="ann@x.io")
-        self.assertEqual(Author.count(), 2)          # nothing half-written
-        obj, created = Publisher.get_or_create(name="Acme")
-        self.assertFalse(created)
-        obj, created = Publisher.get_or_create(name="New")
-        self.assertTrue(created and obj.pk)
+        self.assertEqual(Author.where().count(), 2)          # nothing half-written
 
     # -- queries ------------------------------------------------------------------
-    def test_lookups(self):
-        T = lambda qs: sorted(b.title for b in qs)
-        self.assertEqual(T(Book.filter(price__gt=10)), ["Go 100%", "Rust_book"])
-        self.assertEqual(T(Book.filter(price__lte="12.50")), ["Go 100%", "Zig"])
-        self.assertEqual(T(Book.filter(title__contains="100%")), ["Go 100%"])
-        self.assertEqual(T(Book.filter(title__contains="_")), ["Rust_book"])          # _ is literal, not a wildcard
-        self.assertEqual(T(Book.filter(title__icontains="RUST")), ["Rust_book"])
-        self.assertEqual(T(Book.filter(title__startswith="Z")), ["Zig"])
-        self.assertEqual(T(Book.filter(title__iexact="zig")), ["Zig"])
-        self.assertEqual(T(Book.filter(title__in=["Zig", "nope"])), ["Zig"])
-        self.assertEqual(T(Book.filter(title__in=[])), [])
-        self.assertEqual(T(Book.filter(published__isnull=False)), ["Go 100%"])
-        self.assertEqual(T(Book.filter(pages__range=(50, 150))), ["Go 100%"])
-        self.assertEqual(T(Book.filter(active=False)), ["Rust_book"])
-        self.assertEqual(T(Book.filter(blurb=None)), ["Go 100%", "Rust_book", "Zig"])
-        self.assertEqual(T(Book.exclude(author=self.ann)), ["Zig"])
-        self.assertEqual(T(Book.filter(title__ne="Zig")), ["Go 100%", "Rust_book"])
+    def test_conditions(self):
+        T, B = titles, Book
+        self.assertEqual(T(B.where(B.price > 10)), ["Go 100%", "Rust_book"])
+        self.assertEqual(T(B.where(B.price <= "12.50")), ["Go 100%", "Zig"])
+        self.assertEqual(T(B.where(10 < B.price)), ["Go 100%", "Rust_book"])          # either side
+        self.assertEqual(T(B.where(B.title.contains("100%"))), ["Go 100%"])
+        self.assertEqual(T(B.where(B.title.contains("_"))), ["Rust_book"])            # _ is literal, not a wildcard
+        self.assertEqual(T(B.where(B.title.icontains("RUST"))), ["Rust_book"])
+        self.assertEqual(T(B.where(B.title.startswith("Z"))), ["Zig"])
+        self.assertEqual(T(B.where(B.title.endswith("book"))), ["Rust_book"])
+        self.assertEqual(T(B.where(B.title.iexact("zig"))), ["Zig"])
+        self.assertEqual(T(B.where(B.title.in_(["Zig", "nope"]))), ["Zig"])
+        self.assertEqual(T(B.where(B.title.in_([]))), [])
+        self.assertEqual(T(B.where(B.published != None)), ["Go 100%"])  # noqa: E711
+        self.assertEqual(T(B.where(B.published.is_null(False))), ["Go 100%"])
+        self.assertEqual(T(B.where(B.pages.between(50, 150))), ["Go 100%"])
+        self.assertEqual(T(B.where(active=False)), ["Rust_book"])                     # name=value: equality
+        self.assertEqual(T(B.where(blurb=None)), ["Go 100%", "Rust_book", "Zig"])
+        self.assertEqual(T(B.where(B.author != self.ann)), ["Zig"])
+        self.assertEqual(T(B.where(~(B.author == self.ann))), ["Zig"])
+        self.assertEqual(T(B.where(B.title != "Zig")), ["Go 100%", "Rust_book"])
+        self.assertEqual(T(B.where(B.price > 10, active=True)), ["Go 100%"])          # all must hold
+        self.assertEqual(T(B.where(B.price > 10).where(B.pages > 200)), ["Rust_book"])
+        self.assertEqual(T(B.where(fn.lower(B.title) == "zig")), ["Zig"])
+        self.assertEqual(T(B.where(fn.coalesce(B.pages, 0) < 50)), ["Zig"])
+        for bad in (lambda: B.where("title = 'x'"), lambda: B.where(B.title.contains(5)), lambda: B.where(nope=1),
+                    lambda: B.where(Author.name == "Ann").all(), lambda: B.where(B.pages < None).all()):
+            with self.assertRaises((TypeError, ValueError)):
+                bad()
+
+    def test_a_query_never_runs_by_accident(self):
+        q = Book.where(Book.price > 10)
+        for accident in (lambda: bool(q), lambda: len(q), lambda: q[0], lambda: bool(Book.price > 10),
+                         lambda: Book.price > 10 and Book.pages > 5, lambda: Book.title in ["Zig", "x"]):
+            with self.assertRaises(TypeError):
+                accident()
+        self.assertNotIn("Go", repr(q))                                    # printing it loads nothing
+        self.assertEqual(len(q.all()), 2)
+        self.assertEqual(len(list(q)), 2)                                  # a loop is a read
+        for write in (lambda q: q.delete(), lambda q: q.update(pages=1)):
+            with self.assertRaisesRegex(ValueError, "without a condition"):
+                write(Book.where())
+            with self.assertRaisesRegex(ValueError, "without a condition"):
+                write(self.db.table("books"))
+        self.assertEqual(Book.where().count(), 3)
+        self.assertEqual(Book.where().all_rows().update(pages=1), 3)
+        self.assertEqual(self.db.table("labels").all_rows().delete(), 0)
 
     def test_same_shape_queries_share_sql_but_not_values(self):
-        def titles(qs):
-            return sorted(b.title for b in qs)
-        B = Book.all()
+        B = Book
         cached = self.db.dialect._sql
+        cached.clear()
         for _ in range(2):  # the second pass runs every query from the cache where there is one
-            self.assertEqual(titles(B.filter(pages__gt=50)), ["Go 100%", "Rust_book"])
-            self.assertEqual(titles(B.filter(pages__gt=200)), ["Rust_book"])
-            self.assertEqual(titles(B.filter(pages__gt=200, active=True)), [])
-            self.assertEqual(titles(B.filter(Q(pages=100) | Q(title="Zig"))), ["Go 100%", "Zig"])
-            self.assertEqual(titles(B.filter(Q(pages=300) | Q(title="Zig"))), ["Rust_book", "Zig"])
-            self.assertEqual(titles(B.filter(author__name="Ann")), ["Go 100%", "Rust_book"])
-            self.assertEqual(titles(B.filter(author__name="Bob")), ["Zig"])
-            self.assertEqual(B.filter(pages__gt=50).order_by("title")[:1][0].title, "Go 100%")
-            self.assertEqual(B.filter(pages__gt=50).order_by("-title")[:1][0].title, "Rust_book")
-            self.assertEqual(B.filter(pages__gt=50).order_by("title")[1:2][0].title, "Rust_book")
-            self.assertEqual(B.filter(pages__gt=50).values_list("title", flat=True).order_by("title")[:1][0], "Go 100%")
+            self.assertEqual(titles(B.where(B.pages > 50)), ["Go 100%", "Rust_book"])
+            self.assertEqual(titles(B.where(B.pages > 200)), ["Rust_book"])
+            self.assertEqual(titles(B.where(B.pages > 200, active=True)), [])
+            self.assertEqual(titles(B.where((B.pages == 100) | (B.title == "Zig"))), ["Go 100%", "Zig"])
+            self.assertEqual(titles(B.where((B.pages == 300) | (B.title == "Zig"))), ["Rust_book", "Zig"])
+            self.assertEqual(titles(B.where(B.author.name == "Ann")), ["Go 100%", "Rust_book"])
+            self.assertEqual(titles(B.where(B.author.name == "Bob")), ["Zig"])
+            self.assertEqual(B.where(B.pages > 50).order(B.title).first().title, "Go 100%")
+            self.assertEqual(B.where(B.pages > 50).order(-B.title).first().title, "Rust_book")
+            self.assertEqual(B.where(B.pages > 50).order(B.title).offset(1).first().title, "Rust_book")
             self.assertEqual(B.get(title="Zig").pk, self.b3.pk)
             self.assertEqual(B.get(title="Rust_book").pk, self.b2.pk)
+            self.assertEqual(B.get(self.b3.pk).title, "Zig")
+            self.assertEqual(B.get(self.b2.pk).title, "Rust_book")
             # values that shape the SQL are never served from another value's SQL
-            self.assertEqual(titles(B.filter(title__startswith="Go")), ["Go 100%"])
-            self.assertEqual(titles(B.filter(title__startswith="Z")), ["Zig"])
-            self.assertEqual(titles(B.filter(pages=None)), ["Zig"])
-            self.assertEqual(titles(B.filter(pages=100)), ["Go 100%"])
-            self.assertEqual(titles(B.filter(pages__isnull=True)), ["Zig"])
-            self.assertEqual(titles(B.filter(pages__isnull=False)), ["Go 100%", "Rust_book"])
-            self.assertEqual(titles(B.filter(pages__in=[100])), ["Go 100%"])
-            self.assertEqual(titles(B.filter(pages__in=[100, 300])), ["Go 100%", "Rust_book"])
-            self.assertEqual(titles(B.filter(author=self.bob)), ["Zig"])
-        self.assertTrue(any(cached.values()))                       # plain comparisons were cached
-        self.assertTrue(any(v is False for v in cached.values()))   # the LIKE and IS NULL shapes were refused
+            self.assertEqual(titles(B.where(B.title.startswith("Go"))), ["Go 100%"])
+            self.assertEqual(titles(B.where(B.title.startswith("Z"))), ["Zig"])
+            self.assertEqual(titles(B.where(pages=None)), ["Zig"])
+            self.assertEqual(titles(B.where(pages=100)), ["Go 100%"])
+            self.assertEqual(titles(B.where(B.pages != None)), ["Go 100%", "Rust_book"])  # noqa: E711
+            self.assertEqual(titles(B.where(B.pages.in_([100]))), ["Go 100%"])
+            self.assertEqual(titles(B.where(B.pages.in_([100, 300]))), ["Go 100%", "Rust_book"])
+            self.assertEqual(titles(B.where(author=self.bob)), ["Zig"])
+            self.assertEqual(titles(B.where(B.pages < B.price * 20)), ["Go 100%", "Rust_book"])
+        n = len(cached)
+        self.assertGreater(n, 5)                                    # plain comparisons were cached
+        self.assertFalse(any("LIKE" in v[0] or " IN " in v[0] or "NULL" in v[0] for v in cached.values()))
+        B.where(B.pages > 77).all()
+        self.assertEqual(len(cached), n)                            # one more value, no more SQL
         for page in range(600):  # every OFFSET is a shape of its own: the cache must stay bounded
-            list(B.order_by("id")[page:page + 1])
+            B.where().order(B.id).offset(page).limit(1).all()
         self.assertLessEqual(len(cached), 512)
 
-    def test_q_f_and_joins(self):
-        T = lambda qs: sorted(b.title for b in qs)
-        self.assertEqual(T(Book.filter(Q(price__lt=10) | Q(active=False))), ["Rust_book", "Zig"])
-        self.assertEqual(T(Book.filter(~Q(author__name="Ann"))), ["Zig"])
-        self.assertEqual(T(Book.filter(author__publisher__name="Acme")), ["Go 100%", "Rust_book"])
-        self.assertEqual(T(Book.filter(author__id=self.bob.id)), ["Zig"])
-        self.assertEqual(T(Book.filter(pages__lt=F("price") * 10)), ["Go 100%"])          # 300 < 300 is false
-        self.assertEqual(T(Book.filter(pages__lte=F("price") * 10)), ["Go 100%", "Rust_book"])
+    def test_or_not_and_columns_of_related_rows(self):
+        T, B = titles, Book
+        self.assertEqual(T(B.where((B.price < 10) | (B.active == False))), ["Rust_book", "Zig"])  # noqa: E712
+        self.assertEqual(T(B.where(~(B.author.name == "Ann"))), ["Zig"])
+        self.assertEqual(T(B.where((B.price > 10) & ~B.title.startswith("G"))), ["Rust_book"])
+        self.assertEqual(T(B.where(B.author.publisher.name == "Acme")), ["Go 100%", "Rust_book"])
+        self.assertEqual(T(B.where(B.author.id == self.bob.id)), ["Zig"])
+        self.assertNotIn("JOIN", B.where(B.author.id == 1).sql()[0])                    # the local author_id
+        self.assertEqual(T(B.where(B.author_id == self.bob.id)), ["Zig"])
+        self.assertEqual(T(B.where(B.pages < B.price * 10)), ["Go 100%"])              # 300 < 300 is false
+        self.assertEqual(T(B.where(B.pages <= B.price * 10)), ["Go 100%", "Rust_book"])
 
-    def test_order_slice_count_first(self):
-        self.assertEqual([b.title for b in Book.order_by("-price")], ["Rust_book", "Go 100%", "Zig"])
-        self.assertEqual([b.title for b in Book.order_by("author__name", "title")],
-                         ["Go 100%", "Rust_book", "Zig"])
-        self.assertEqual([b.title for b in Book.order_by("price")[1:3]], ["Go 100%", "Rust_book"])
-        self.assertEqual([b.title for b in Book.order_by("price")[1:]], ["Go 100%", "Rust_book"])
-        self.assertEqual(Book.order_by("price")[2].title, "Rust_book")
-        self.assertEqual(Book.count(), 3)
-        self.assertEqual(Book.filter(author=self.ann).count(), 2)
-        self.assertEqual(Book.order_by("-title").first().title, "Zig")
-        self.assertIsNone(Book.filter(title="none").first())
-        with self.assertRaises(Book.MultipleObjectsReturned):
-            Book.get(author=self.ann)
+    def test_order_limit_count_first_one(self):
+        B = Book
+        self.assertEqual([b.title for b in B.where().order(-B.price)], ["Rust_book", "Go 100%", "Zig"])
+        self.assertEqual([b.title for b in B.where().order(B.price.desc())], ["Rust_book", "Go 100%", "Zig"])
+        self.assertEqual([b.title for b in B.where().order(B.author.name, B.title)], ["Go 100%", "Rust_book", "Zig"])
+        self.assertEqual([b.title for b in B.where().order(B.price).offset(1).limit(2)], ["Go 100%", "Rust_book"])
+        self.assertEqual([b.title for b in B.where().order(B.price).offset(1)], ["Go 100%", "Rust_book"])
+        self.assertEqual(len(B.all()), 3)
+        self.assertEqual(B.where().count(), 3)
+        self.assertEqual(B.where(author=self.ann).count(), 2)
+        self.assertEqual(B.where().order(B.price).limit(2).count(), 2)
+        self.assertEqual(B.where().order(-B.title).first().title, "Zig")
+        self.assertEqual(B.where().first().pk, self.b1.pk)                 # by primary key when unordered
+        self.assertIsNone(B.where(title="none").first())
+        self.assertEqual(B.where(title="Zig").one().pk, self.b3.pk)
+        with self.assertRaises(B.MultipleObjectsReturned):
+            B.get(author=self.ann)
+        with self.assertRaises(B.DoesNotExist):
+            B.where(title="none").one()
+        with self.assertRaises(B.DoesNotExist):
+            B.get(0)
+        self.assertEqual(B.get(B.title == "Zig", active=True).pk, self.b3.pk)
 
-    def test_values(self):
-        rows = Book.filter(author=self.bob).values("title", "author__name", "price")
-        self.assertEqual(list(rows), [{"title": "Zig", "author__name": "Bob", "price": decimal.Decimal("7.99")}])
-        self.assertEqual(sorted(Book.values_list("title", flat=True)), ["Go 100%", "Rust_book", "Zig"])
-        self.assertEqual(Book.filter(title="Zig").values_list("title", "pages")[0], ("Zig", None))
+    def test_select(self):
+        B = Book
+        rows = B.where(author=self.bob).select(B.title, B.price, B.author_id, author=B.author.name).all()
+        self.assertEqual(rows, [{"title": "Zig", "price": decimal.Decimal("7.99"), "author_id": self.bob.pk,
+                                 "author": "Bob"}])
+        self.assertEqual(sorted(r["title"] for r in B.where().select("title")), ["Go 100%", "Rust_book", "Zig"])
+        self.assertEqual(B.where(title="Zig").select(B.title, B.pages).one(), {"title": "Zig", "pages": None})
+        self.assertEqual(B.where(title="Zig").select(B.isbn).scalar(), self.b3.isbn)          # converted like a model's
+        self.assertEqual(B.where().select(double=B.pages * 2).order(B.title).first(), {"double": 200})
+        self.assertEqual(B.where().select(B.active).distinct().count(), 2)
+        with self.assertRaises(ValueError):
+            Author.where().select(Author.name, Author.publisher.name).all()   # two columns named "name": name one
+        with self.assertRaises(TypeError):
+            B.where().select(fn.count())                                   # a function needs a name
+        with self.assertRaises(TypeError):
+            B.where().scalar()                                             # which column?
 
     def test_relations(self):
-        b = Book.get(id=self.b1.id)
+        b = Book.get(self.b1.id)
         self.assertEqual(b.author.name, "Ann")         # lazy load
         self.assertEqual(b.author_id, self.ann.id)
-        self.assertEqual(sorted(x.title for x in self.ann.books), ["Go 100%", "Rust_book"])
+        self.assertEqual(titles(self.ann.books), ["Go 100%", "Rust_book"])
+        self.assertEqual(titles(self.ann.books.where(Book.pages > 100)), ["Rust_book"])
         self.ann.books.create(title="New", price=1)
         self.assertEqual(self.ann.books.count(), 3)
         self.assertEqual([a.name for a in self.pub.authors], ["Ann"])
 
-    def test_select_related_and_prefetch(self):
-        qs = Book.select_related("author__publisher").order_by("title")
-        books = list(qs)
+    def test_include(self):
+        books = Book.where().include(Book.author.publisher).order(Book.title).all()
         self.assertEqual(books[0].__dict__["_cache"]["author"].name, "Ann")
         self.assertEqual(books[0].author.publisher.name, "Acme")
         self.assertIsNone(books[2].author.publisher)   # Bob has no publisher: LEFT JOIN gives None
-        authors = list(Author.prefetch_related("books").order_by("name"))
-        self.assertEqual(sorted(b.title for b in authors[0].books), ["Go 100%", "Rust_book"])
-        self.assertEqual([b.title for b in authors[1].books], ["Zig"])
-        books = list(Book.prefetch_related("author"))
-        self.assertTrue(all(b.__dict__["_cache"]["author"].pk == b.author_id for b in books))
+        lone = Author.create(name="Cy", email="cy@x.io")
+        authors = Author.where().include(Author.books, Author.publisher).order(Author.name).all()
+        self.db.close()                                # from here on, nothing may query
+        self.assertEqual(titles(authors[0].books), ["Go 100%", "Rust_book"])
+        self.assertEqual([b.title for b in authors[1].books.all()], ["Zig"])
+        self.assertEqual((authors[2].books.all(), authors[2].books.count(), authors[2].books.first()), ([], 0, None))
+        self.assertEqual((authors[0].publisher.name, authors[1].publisher), ("Acme", None))
+        self.assertEqual(lone.pk, authors[2].pk)
+        with self.assertRaises(TypeError):
+            Book.where().include(Book.title)           # not a relation
+        with self.assertRaises(TypeError):
+            Book.where().include(Author.books)         # not Book's
+        with self.assertRaises(ValueError):
+            Publisher.where().include(Publisher.authors.books).all()
 
     def test_aggregates(self):
-        r = Book.aggregate(n=Count("id"), total=Sum("price"), avg=Avg("pages"), lo=Min("price"),
-                           hi=Max("price"), authors=Count("author", distinct=True))
+        B = Book
+        r = B.where().select(n=fn.count(B.id), total=fn.sum(B.price), avg=fn.avg(B.pages), lo=fn.min(B.price),
+                             hi=fn.max(B.price), authors=fn.count(B.author, distinct=True)).one()
         self.assertEqual(r["n"], 3)
         self.assertEqual(r["total"], decimal.Decimal("50.49"))
         self.assertEqual(r["avg"], 200.0)
         self.assertEqual((r["lo"], r["hi"]), (decimal.Decimal("7.99"), decimal.Decimal("30.00")))
         self.assertEqual(r["authors"], 2)
-        self.assertEqual(Book.filter(author__name="Ann").aggregate(n=Count("*"))["n"], 2)
+        self.assertEqual(B.where(B.author.name == "Ann").select(n=fn.count()).scalar(), 2)
+        self.assertEqual(B.where(title="none").select(n=fn.count(), top=fn.max(B.price)).one(), {"n": 0, "top": None})
 
-    def test_bulk_update_delete(self):
-        n = Book.filter(author__name="Ann").update(price=F("price") * 2, active=True)
+    def test_update_delete_many(self):
+        n = Book.where(Book.author.name == "Ann").update(price=Book.price * 2, active=True)
         self.assertEqual(n, 2)
-        self.assertEqual(Book.get(id=self.b1.id).price, decimal.Decimal("25.00"))
-        self.assertEqual(Book.filter(author__publisher__name="Acme").delete(), 2)
-        self.assertEqual(Book.count(), 1)
+        self.assertEqual(Book.get(self.b1.id).price, decimal.Decimal("25.00"))
+        self.assertEqual(Book.where().order(Book.price).limit(1).update({"blurb": "cheapest"}), 1)
+        self.assertEqual(Book.get(blurb="cheapest").title, "Zig")
+        self.assertEqual(Book.where(Book.author.publisher.name == "Acme").delete(), 2)
+        self.assertEqual(Book.where().count(), 1)
+        with self.assertRaises(ValueError):
+            Book.where(id=1).update(id=5)
+        with self.assertRaises(ValueError):
+            Book.where(id=1).update()
 
     def test_cascade_and_set_null(self):
         self.pub.delete()
-        self.assertIsNone(Author.get(id=self.ann.id).publisher_id)
+        self.assertIsNone(Author.get(self.ann.id).publisher_id)
         self.ann.delete()
         self.assertEqual([b.title for b in Book.all()], ["Zig"])
 
@@ -402,7 +506,7 @@ class Suite:
         self.b1.labels.add(go, go, rust)                      # duplicates ignored
         self.b2.labels.add(rust)
         self.assertEqual(sorted(l.name for l in self.b1.labels), ["go", "rust"])
-        self.assertEqual(sorted(b.title for b in rust.books), ["Go 100%", "Rust_book"])   # reverse side
+        self.assertEqual(titles(rust.books), ["Go 100%", "Rust_book"])   # reverse side
         self.assertEqual(self.b1.labels.count(), 2)
         self.b1.labels.remove(go)
         self.assertEqual([l.name for l in self.b1.labels.all()], ["rust"])
@@ -412,44 +516,55 @@ class Suite:
         self.assertEqual([b.title for b in new.books], ["Zig"])
         rust.books.add(self.b3)                                # add from the reverse side
         self.assertEqual(sorted(l.name for l in self.b3.labels), ["rust", "zig"])
-        # filtering across the relation, both directions
-        self.assertEqual(sorted(b.title for b in Book.filter(labels__name="rust")), ["Rust_book", "Zig"])
-        self.assertEqual(sorted(l.name for l in Label.filter(books__author__name="Bob")), ["rust", "zig"])
-        self.assertEqual(Book.filter(labels__name__in=["rust", "zig"]).count(), 2)          # Zig counted once
-        self.assertEqual(len(Book.filter(labels__name__in=["rust", "zig"]).distinct()), 2)
-        # prefetch both ways: no query per object
-        books = {b.title: b for b in Book.prefetch_related("labels")}
+        # conditions across the relation, both directions
+        self.assertEqual(titles(Book.where(Book.labels.name == "rust")), ["Rust_book", "Zig"])
+        self.assertEqual(sorted(l.name for l in Label.where(Label.books.author.name == "Bob")), ["rust", "zig"])
+        self.assertEqual(Book.where(Book.labels.name.in_(["rust", "zig"])).count(), 2)          # Zig counted once
+        self.assertEqual(len(Book.where(Book.labels.name.in_(["rust", "zig"])).distinct().all()), 2)
+        self.assertEqual(titles(Book.where(labels=rust)), ["Rust_book", "Zig"])
+        # include both ways: no query per object
+        books = {b.title: b for b in Book.where().include(Book.labels)}
+        labels = {l.name: l for l in Label.where().include(Label.books)}
+        self.db.close()
         self.assertEqual(sorted(l.name for l in books["Zig"].labels), ["rust", "zig"])
-        labels = {l.name: l for l in Label.prefetch_related("books")}
-        self.assertEqual(sorted(b.title for b in labels["rust"].books), ["Rust_book", "Zig"])
+        self.assertEqual(titles(labels["rust"].books), ["Rust_book", "Zig"])
         self.b3.labels.clear()
         self.assertEqual(self.b3.labels.count(), 0)
         rust.delete()                                          # link rows go with it (ON DELETE CASCADE)
-        self.assertEqual(Book.filter(labels__name="rust").count(), 0)
+        self.assertEqual(Book.where(Book.labels.name == "rust").count(), 0)
 
-    def test_reverse_filters(self):
-        self.assertEqual([a.name for a in Author.filter(books__title="Zig")], ["Bob"])
-        self.assertEqual([a.name for a in Author.filter(books__price__gt=10).distinct()], ["Ann"])
-        self.assertEqual(Author.filter(books__price__gt=10).count(), 1)          # Ann has two such books
-        self.assertEqual([p.name for p in Publisher.filter(authors__books__title="Rust_book")], ["Acme"])
-        self.assertEqual(list(Author.filter(books__isnull=True)), [])
+    def test_conditions_on_to_many_relations(self):
+        A = Author
+        self.assertEqual([a.name for a in A.where(A.books.title == "Zig")], ["Bob"])
+        self.assertEqual([a.name for a in A.where(A.books.price > 10).distinct()], ["Ann"])
+        self.assertEqual(A.where(A.books.price > 10).count(), 1)          # Ann has two such books
+        self.assertEqual([p.name for p in Publisher.where(Publisher.authors.books.title == "Rust_book")], ["Acme"])
+        self.assertEqual(A.where(A.books == None).all(), [])  # noqa: E711
+        self.assertEqual([a.name for a in A.where(books=self.b3)], ["Bob"])
 
-    def test_annotate_group_by(self):
-        rows = Author.annotate(n=Count("books"), spent=Sum("books__price")).order_by("-n", "name")
-        self.assertEqual([(a.name, a.n, a.spent) for a in rows],
-                         [("Ann", 2, decimal.Decimal("42.50")), ("Bob", 1, decimal.Decimal("7.99"))])
-        self.assertEqual([a.name for a in Author.annotate(n=Count("books")).filter(n__gt=1)], ["Ann"])
-        self.assertEqual(Author.annotate(n=Count("books")).filter(n__gte=1).count(), 2)
-        totals = Book.values("author__name").annotate(total=Sum("price"), n=Count("id")).order_by("author__name")
-        self.assertEqual(list(totals), [{"author__name": "Ann", "total": decimal.Decimal("42.50"), "n": 2},
-                                        {"author__name": "Bob", "total": decimal.Decimal("7.99"), "n": 1}])
-        top = Book.values("author__name").annotate(total=Sum("price")).order_by("-total")[:1]
-        self.assertEqual(top[0]["author__name"], "Ann")
-        lonely = Publisher.create(name="Empty")
-        self.assertEqual({p.name: p.n for p in Publisher.annotate(n=Count("authors"))},
+    def test_group_by(self):
+        A, B = Author, Book
+        rows = A.where().select(A.name, n=fn.count(A.books), spent=fn.sum(A.books.price)).order("-n", A.name).all()
+        self.assertEqual(rows, [{"name": "Ann", "n": 2, "spent": decimal.Decimal("42.50")},
+                                {"name": "Bob", "n": 1, "spent": decimal.Decimal("7.99")}])
+        busy = A.where().select(A.name, n=fn.count(A.books)).having(fn.count(A.books) > 1)
+        self.assertEqual(busy.all(), [{"name": "Ann", "n": 2}])
+        self.assertEqual(busy.count(), 1)
+        self.assertTrue(busy.exists())
+        self.assertEqual(A.where().select(A.name, n=fn.count(A.books)).having(fn.count(A.books) >= 1).count(), 2)
+        totals = B.where().select(author=B.author.name, total=fn.sum(B.price), n=fn.count()).order(B.author.name)
+        self.assertEqual(totals.all(), [{"author": "Ann", "total": decimal.Decimal("42.50"), "n": 2},
+                                        {"author": "Bob", "total": decimal.Decimal("7.99"), "n": 1}])
+        self.assertEqual(totals.order("-total").first()["author"], "Ann")
+        self.assertEqual(totals.order(fn.sum(B.price)).first()["author"], "Bob")
+        Publisher.create(name="Empty")
+        P = Publisher
+        self.assertEqual({r["name"]: r["n"] for r in P.where().select(P.name, n=fn.count(P.authors))},
                          {"Acme": 1, "Empty": 0})
-        with self.assertRaises(ValueError):
-            Author.annotate(name=Count("books"))          # clashes with a field
+        by_active = B.where().select(n=fn.count()).group(B.active).order(B.active).all()   # grouped by a column not shown
+        self.assertEqual(by_active, [{"n": 1}, {"n": 2}])
+        with self.assertRaises(TypeError):
+            B.where().group(B.active).all()                                # groups of what?
 
     def test_migrations(self):
         db = self.db
@@ -470,7 +585,7 @@ class Suite:
                                                              "0005_rename_table"])
         self.assertEqual(apply_migrations(steps, db), [])            # each runs once
         self.assertEqual(apply_migrations(steps, db, dry_run=True), {})
-        got = ParentV4.get(id=p.id)
+        got = ParentV4.get(p.id)
         self.assertEqual(got.label, "first")                              # data survived rename + rebuild
         ParentV4.create(label="x" * 100)                                  # widened column
         ParentV4.create(label=None)                                       # now nullable
@@ -483,8 +598,8 @@ class Suite:
         bad = steps + [Migration("0006_bad", RenameColumn(ParentV4, "label", "name"), RunSQL("SELECT nope"))]
         with self.assertRaises(DatabaseError):
             apply_migrations(bad, db)
-        self.assertEqual(ParentV4.get(id=p.id).label, "first")           # rename rolled back
-        self.assertNotIn("0006_bad", QuerySet(_AppliedMigration, db).values_list("name", flat=True))
+        self.assertEqual(ParentV4.get(p.id).label, "first")           # rename rolled back
+        self.assertNotIn("0006_bad", [m.name for m in Query(_AppliedMigration, db)])
         for tname in MIG_TABLES:
             if db._execute(db.dialect.columns_sql(), [tname]).rows:
                 db.sql("DROP TABLE %s" % q(tname)).run()
@@ -499,7 +614,7 @@ class Suite:
                     db.sql("DROP TABLE %s" % q(tname)).run()
 
         def names():
-            return dict(StatusV1.order_by("code").values_list("code", "name"))
+            return {s.code: s.name for s in StatusV1.all()}
         clear()
         d = os.path.join(tempfile.mkdtemp(), "migrations")
         v1, v2 = [StatusV1, TicketV1], [StatusV2, TicketV2]
@@ -536,19 +651,19 @@ class Suite:
                     "    db.RunSQL('UPDATE mf_tickets SET status_id = :new WHERE status_id = :old', new='open', old='old'),\n"
                     "    db.RunSQL('DELETE FROM mf_statuses WHERE code = :old', old='old'),\n]"))
         self.assertEqual(upgrade(d, db), ["0003_retire_old"])
-        self.assertEqual(TicketV1.get(id=t.id).status_id, "open")
+        self.assertEqual(TicketV1.get(t.id).status_id, "open")
         self.assertEqual(names(), {"open": "Open"})
         # a schema change, up and down
         self.assertEqual(os.path.basename(make_migration(v2, "Add note", d)), "0004_add_note.py")
         self.assertIsNone(make_migration(v2, path=d))
         self.assertEqual(upgrade(d, db), ["0004_add_note"])
         self.assertEqual(diff(v2, db), same)
-        TicketV2.filter(id=t.id).update(note="n" * 50, title="x" * 100)           # new column, widened column
+        TicketV2.where(id=t.id).update(note="n" * 50, title="x" * 100)           # new column, widened column
         TicketV2.create(title=None, status_id="open").delete()                     # now nullable
-        TicketV2.filter(id=t.id).update(title="t1")
+        TicketV2.where(id=t.id).update(title="t1")
         self.assertEqual(downgrade(d, db), ["0004_add_note"])
         self.assertEqual(diff(v1, db), same)
-        self.assertEqual(TicketV1.get(id=t.id).title, "t1")
+        self.assertEqual(TicketV1.get(t.id).title, "t1")
         with self.assertRaises(ValidationError):
             TicketV1.create(title=None, status_id="open")
         self.assertEqual(downgrade(d, db, to="base"), ["0003_retire_old", "0002_statuses", "0001_initial"])
@@ -590,10 +705,10 @@ class Suite:
             f.write(up + "down = [" + down)
         self.assertIsNone(make_migration([IxV2], path=d))            # the edited file still adds up to the models
         self.assertEqual(upgrade(d, db), ["0002_two"])
-        self.assertEqual(IxV2.get().title, "keep")
+        self.assertEqual(IxV2.where().one().title, "keep")
         IxV2.create(a=2 ** 40).delete()                                   # the column is a BIGINT now
         self.assertEqual(downgrade(d, db), ["0002_two"])
-        self.assertEqual(IxV1.get().name, "keep")
+        self.assertEqual(IxV1.where().one().name, "keep")
         self.assertEqual(downgrade(d, db, to="base"), ["0001_initial"])
         self.assertEqual(db._execute(db.dialect.columns_sql(), ["mf_ix"]).rows, [])
         self.assertEqual(upgrade(d, db), ["0001_initial", "0002_two"])
@@ -652,11 +767,15 @@ class Suite:
         lower = sql("lower(:c) = :v", c=ident("title"), v="zig")
         self.assertEqual(db.sql("SELECT COUNT(*) FROM :t WHERE :w AND :c IS NULL", t=ident("books"), w=lower,
                                 c=ident("blurb")).scalar(), 1)
-        self.assertEqual([b.title for b in Book.filter(lower, active=True)], ["Zig"])
-        self.assertEqual([b.title for b in Book.filter(Q(lower) | Q(title="Go 100%")).order_by(sql("lower(title) DESC"))],
+        self.assertEqual([b.title for b in Book.where(lower, active=True)], ["Zig"])
+        self.assertEqual([b.title for b in Book.where(lower | (Book.title == "Go 100%")).order(sql("lower(title) DESC"))],
                          ["Zig", "Go 100%"])
-        rows = db.select("title", sql("length(title) AS n")).from_("books").where(lower).all()
+        by_column = sql("lower(:c) = :v", c=Book.author.name, v="bob")     # a model's column inside a fragment
+        self.assertEqual(Book.where(by_column).select(Book.title, n=sql("length(:c)", c=Book.title)).all(),
+                         [{"title": "Zig", "n": 3}])
+        rows = db.table("books").select("title", sql("length(title) AS n")).where(lower).all()
         self.assertEqual(rows, [{"title": "Zig", "n": 3}])
+        self.assertEqual(db.table("books").where(sql("length(title)") == 3).count(), 1)
         self.assertEqual(db.sql({"nope": "SELECT 2", "*": "SELECT COUNT(*) FROM :t"}, t=ident("authors")).scalar(), 2)
         with self.assertRaises(ValueError):
             db.sql({"nope": "SELECT 2"}).scalar()                          # nothing for this database
@@ -669,21 +788,23 @@ class Suite:
     def test_bind(self):
         class Loose(Model):
             __table__ = "loose_test"
-            name = Text()
-        with self.assertRaisesRegex(RuntimeError, r"Loose is not bound to a database: call db.bind\(\[Loose\]\)"):
-            Loose.count()
+            name: str
+        with self.assertRaisesRegex(RuntimeError, r"Loose is not bound to a database: call db.bind\(Loose\)"):
+            Loose.all()
         with self.assertRaises(RuntimeError):
             Loose(name="x").save()
         with self.assertRaises(RuntimeError):
             upgrade([], None)                                          # the runner needs the database
         other = Database(self.url)
-        other.bind([Loose])
+        other.bind(Loose)
         self.assertIs(Loose._meta.db, other)
         self.assertEqual(other.models, [Loose])
-        other.bind([Loose])
+        other.bind(Loose)
+        with self.assertRaises(TypeError):
+            other.bind([Loose])                                            # models, not a list of them
         self.assertEqual(other.models, [Loose])                            # binding twice adds it once
         self.assertIs(Book._meta.m2m["labels"].through._meta.db, self.db)  # link tables are bound with their model
-        self.assertEqual(Loose.using(self.db).sql()[0], 'SELECT t0.%s, t0.%s FROM %s t0' % (
+        self.assertEqual(Loose.using(self.db).where().sql()[0], 'SELECT t0.%s, t0.%s FROM %s t0' % (
             self.db.dialect.quote("id"), self.db.dialect.quote("name"), self.db.dialect.quote("loose_test")))
         other.close()
 
@@ -725,7 +846,7 @@ class Suite:
             with self.db.transaction():
                 Publisher.create(name="Gone")
                 raise RuntimeError
-        self.assertFalse(Publisher.filter(name="Gone").exists())
+        self.assertFalse(Publisher.where(name="Gone").exists())
         with self.db.transaction():
             Publisher.create(name="Kept")
             try:
@@ -734,110 +855,135 @@ class Suite:
                     raise ValueError
             except ValueError:
                 pass
-        self.assertTrue(Publisher.filter(name="Kept").exists())
-        self.assertFalse(Publisher.filter(name="Inner").exists())
+        self.assertTrue(Publisher.where(name="Kept").exists())
+        self.assertFalse(Publisher.where(name="Inner").exists())
 
-    def test_bulk_create_and_raw(self):
-        objs = Publisher.bulk_create(Publisher(name="P%d" % i) for i in range(50))
+    def test_insert_many(self):
+        objs = Publisher.insert(*(Publisher(name="P%d" % i) for i in range(50)))
         self.assertTrue(all(o.pk for o in objs))
-        self.assertEqual(Publisher.filter(name__startswith="P").count(), 50)
-        books = Book.bulk_create(Book(title="bulk%d" % i, author=self.bob) for i in range(3))          # auto_now fields
+        self.assertEqual(Publisher.where(Publisher.name.startswith("P")).count(), 50)
+        books = Book.insert(Book(title="one", author=self.bob), {"title": "two", "author": self.bob})   # auto_now fields
         self.assertTrue(all(b.updated and b.pk for b in books))
-        q = self.db.dialect.quote
-        rows = self.db.sql("SELECT * FROM %s WHERE %s = :t" % (q("books"), q("title")), t="Zig").as_(Book)
-        self.assertEqual([r.title for r in rows], ["Zig"])
+        self.assertEqual(Book.get(title="two").author_id, self.bob.pk)
+        with self.assertRaises(ValidationError):
+            Book.insert(Book(title="ok", author=self.bob), Book(author=self.bob))
+        self.assertFalse(Book.where(title="ok").exists())                  # all or none
+        with self.assertRaises(TypeError):
+            Book.insert(self.ann)
 
     def test_injection_attempts(self):
         evil = "x'; DROP TABLE books; --"
-        self.assertEqual(list(Book.filter(title=evil)), [])
+        self.assertEqual(Book.where(title=evil).all(), [])
         Book.create(title=evil, author=self.bob)
         self.assertEqual(Book.get(title=evil).title, evil)
-        for bad in ({"title; DROP TABLE books": 1}, {"title__gt) OR (1=1": 1}):
+        for bad in ({"title; DROP TABLE books": 1}, {"title) OR (1=1": 1}):
             with self.assertRaises(ValueError):
-                list(Book.filter(**bad))
+                Book.where(**bad).all()
+            with self.assertRaises(ValueError):
+                self.db.table("books").where(**bad).all()
         with self.assertRaises(ValueError):
-            list(Book.order_by("title; DROP TABLE books"))
-        self.assertEqual(Book.count(), 4)
+            Book.where().order("title; DROP TABLE books").all()
+        with self.assertRaises(AttributeError):
+            fn.__getattr__("lower(x); DROP TABLE books; --")
+        self.assertEqual(Book.where().count(), 4)
 
     # -- model class methods, upsert ------------------------------------------------------
     def test_query_methods_live_on_the_class(self):
         with self.assertRaises(AttributeError):
-            self.ann.filter(name="Bob")   # would read as a query about this row
+            self.ann.where(name="Bob")   # would read as a query about this row
         with self.assertRaises(AttributeError):
             self.ann.create(name="x")
-        self.assertFalse(hasattr(Book, "objects"))
-        self.assertEqual(Book.all().count(), 3)
+        self.assertEqual(len(Book.all()), 3)
+        self.assertEqual(Book.using(self.db).where(title="Zig").count(), 1)
 
     def test_upsert(self):
+        A = Author
         joined = self.ann.joined
-        a = Author.upsert(on="email", email="ann@x.io", name="Ann B.")         # match: updates name only
+        a = A.upsert({"email": "ann@x.io", "name": "Ann B."}, conflict=[A.email])         # match: updates name only
         self.assertEqual((a.pk, a.name, a.joined, a.publisher_id), (self.ann.pk, "Ann B.", joined, self.pub.pk))
-        c = Author.upsert(on="email", email="cy@x.io", name="Cy")              # no match: inserts
-        self.assertEqual((Author.count(), Author.get(email="cy@x.io").pk), (3, c.pk))
-        same = Author.upsert(on=("email",), update=(), email="cy@x.io", name="ignored")
+        c = A.upsert({"email": "cy@x.io", "name": "Cy"}, conflict=[A.email])              # no match: inserts
+        self.assertEqual((A.where().count(), A.get(email="cy@x.io").pk), (3, c.pk))
+        same = A.upsert({"email": "cy@x.io", "name": "ignored"}, conflict=["email"], update=())
         self.assertEqual((same.pk, same.name), (c.pk, "Cy"))
-        a = Author.upsert(on="email", update=["publisher"], email="ann@x.io", name="not set", publisher=None)
+        a = A.upsert({"email": "ann@x.io", "name": "not set", "publisher": None}, conflict=[A.email],
+                     update=[A.publisher])
         self.assertEqual((a.name, a.publisher_id), ("Ann B.", None))
         with self.assertRaises(ValidationError):
-            Author.upsert(on="email", email="d@x.io")                            # name is required
+            A.upsert({"email": "d@x.io"}, conflict=[A.email])                            # name is required
         with self.assertRaises(ValueError):
-            Author.upsert(on="nope", email="d@x.io", name="D")
-        lab = Label.upsert(on="name", name="py")
-        self.assertEqual(Label.upsert(on="name", name="py").pk, lab.pk)          # only `on` given: nothing to update
+            A.upsert({"email": "d@x.io", "name": "D"}, conflict=["nope"])
+        with self.assertRaises(ValueError):
+            A.upsert({"email": "d@x.io", "name": "D"}, conflict=[Book.title])
+        lab = Label.upsert({"name": "py"}, conflict=[Label.name])
+        self.assertEqual(Label.upsert({"name": "py"}, conflict=[Label.name]).pk, lab.pk)   # nothing to update
 
     # -- query builder ----------------------------------------------------------------------
-    def test_select_builder(self):
+    def test_table_queries(self):
         db = self.db
-        q = (db.select("a.name", n=Count("*"), top=Max("b.pages")).from_("books b")
-             .join("authors a", "a.id", "b.author_id").group_by("a.name").having(n__gte=1).order_by("-n"))
+        books = db.table("books b")
+        q = (books.join("authors a", on="a.id = b.author_id").select("a.name", n=fn.count(), top=fn.max(ident("b.pages")))
+             .having(fn.count() >= 1).order("-n"))
         self.assertEqual([(r["name"], r["n"], r["top"]) for r in q.all()], [("Ann", 2, 300), ("Bob", 1, None)])
         self.assertEqual(q.count(), 2)
         self.assertEqual(q.first()["name"], "Ann")
-        self.assertEqual(q.having(n__gt=1).value(), "Ann")
-        rows = (db.select("b.title", "p.name AS publisher").from_("books b").join("authors a", "a.id", "b.author_id")
-                .left_join("publishers p", "p.id", "a.publisher_id").where({"a.name": "Bob"}).all())
+        self.assertEqual(q.having(fn.count() > 1).scalar(), "Ann")
+        authors = db.table("authors a")
+        rows = (books.join(authors, on=authors["id"] == books["author_id"])
+                .left_join("publishers p", on="p.id = a.publisher_id").where(authors["name"] == "Bob")
+                .select("b.title", "p.name AS publisher").all())
         self.assertEqual(rows, [{"title": "Zig", "publisher": None}])
-        base = db.select("title").from_("books")
-        self.assertEqual([r["title"] for r in base.where(Q(pages__gte=200) | Q(title__startswith="Z"))
-                          .order_by("title")], ["Rust_book", "Zig"])
-        self.assertEqual(base.where(author_id=self.ann, title__icontains="go").value(), "Go 100%")
-        self.assertEqual(base.order_by("title").limit(1).offset(1).value(), "Rust_book")
+        base = db.table("books").select("title")
+        self.assertEqual([r["title"] for r in base.where((ident("pages") >= 200) | ident("title").startswith("Z"))
+                          .order("title")], ["Rust_book", "Zig"])
+        self.assertEqual(base.where(ident("title").icontains("go"), author_id=self.ann).scalar(), "Go 100%")
+        self.assertEqual(base.order("title").limit(1).offset(1).scalar(), "Rust_book")
+        self.assertEqual(base.order("-title").first(), {"title": "Zig"})
         self.assertEqual(base.count(), 3)                                    # earlier chains did not change base
-        self.assertEqual(db.select().from_("labels").first(), None)
-        self.assertEqual(db.select().distinct().from_("books").where(id=self.b3.pk).all()[0]["title"], "Zig")
+        self.assertEqual(db.table("labels").first(), None)
+        self.assertFalse(db.table("labels").exists())
+        zig = db.table("books").where(id=self.b3.pk).one()                   # typed by the model on that table
+        self.assertEqual((zig["title"], zig["price"], zig["isbn"], zig["active"]),
+                         ("Zig", decimal.Decimal("7.99"), self.b3.isbn, True))
+        self.assertEqual(db.table("books").distinct().where(id=self.b3.pk).all()[0]["title"], "Zig")
         for bad in ("title; DROP TABLE books", "a.b.c", "(SELECT 1)", "* x"):
             with self.assertRaises(ValueError):
-                db.select(bad).from_("books").all()
+                db.table("books").select(bad).all()
         with self.assertRaises(ValueError):
-            db.select().from_("books; DROP TABLE books").all()
+            db.table("books; DROP TABLE books")
         with self.assertRaises(ValueError):
-            db.select().from_("books").where(**{"title) OR (1=1": 1}).all()
+            books.join("authors a", on="a.id = b.author_id OR 1=1").all()
+        with self.assertRaises(TypeError):
+            Book.where().join("authors a", on="a.id = b.author_id")          # a model follows its relations
         with self.assertRaises(ValueError):
-            db.select().all()                                                # no from_
-        self.assertEqual(Book.count(), 3)
+            db.table("books").where(Book.title == "x").all()                 # a model's column in a table query
+        self.assertEqual(Book.where().count(), 3)
 
-    def test_write_builders(self):
+    def test_table_writes(self):
         db = self.db
-        self.assertEqual(db.insert("labels").values({"name": "a"}, {"name": "b"}).values(name="c").execute(), 3)
-        self.assertEqual(list(Label.order_by("name").values_list("name", flat=True)), ["a", "b", "c"])
-        db.insert("labels").values(name="a").on_conflict("name", update=()).execute()      # already there: kept
-        self.assertEqual(Label.count(), 3)
+        labels = db.table("labels")
+        self.assertEqual(labels.insert({"name": "a"}, {"name": "b"}), 2)
+        self.assertEqual(labels.insert(name="c"), 1)
+        self.assertEqual([l.name for l in Label.where().order(Label.name)], ["a", "b", "c"])
+        labels.upsert({"name": "a"}, conflict=["name"], update=())             # already there: kept
+        self.assertEqual(Label.where().count(), 3)
         with self.assertRaises(IntegrityError):
-            db.insert("labels").values(name="a").execute()
-        db.insert("publishers").values(name="Acme", id=self.pub.pk).on_conflict("name").execute()  # sets id, same
-        db.insert("publishers").values(name="New").on_conflict("name").execute()
-        self.assertEqual(Publisher.count(), 2)
-        n = db.update("books").set(pages=F("pages") * 2, active=False).where(author_id=self.ann.pk).execute()
+            labels.insert(name="a")
+        db.table("publishers").upsert({"name": "Acme", "id": self.pub.pk}, conflict=["name"])   # sets id, same
+        db.table("publishers").upsert({"name": "New"}, conflict=["name"])
+        self.assertEqual(Publisher.where().count(), 2)
+        books = db.table("books")
+        n = books.where(author_id=self.ann.pk).update(pages=ident("pages") * 2, active=False)
         self.assertEqual(n, 2)
-        self.assertEqual(Book.get(id=self.b1.pk).pages, 200)
-        self.assertEqual(db.update("books").set({"blurb": "x"}).where(title__in=["Zig", "nope"]).execute(), 1)
-        self.assertEqual(db.delete("books").where(blurb="x").execute(), 1)
-        self.assertEqual(Book.count(), 2)
+        self.assertEqual(Book.get(self.b1.pk).pages, 200)
+        self.assertEqual(books.where(ident("title").in_(["Zig", "nope"])).update({"blurb": "x"}), 1)
+        self.assertEqual(books.where(blurb="x").delete(), 1)
+        self.assertEqual(Book.where().count(), 2)
         with self.assertRaises(ValueError):
-            db.update("books").execute()                                     # nothing to set
+            books.where(id=1).update()                                         # nothing to set
         with self.assertRaises(ValueError):
-            db.insert("labels").values(**{}).execute()                       # no rows
-
+            labels.insert()                                                    # no rows
+        with self.assertRaises(TypeError):
+            books.where(id=1).limit(1).delete()
 
 @needs_pg
 class Integration(unittest.TestCase):
@@ -855,7 +1001,7 @@ class Integration(unittest.TestCase):
             try:
                 for j in range(20):
                     Book.create(title="b%d-%d" % (i, j), price="1.10", author=a)
-                    Book.filter(title__startswith="b%d-" % i).count()
+                    Book.where(Book.title.startswith("b%d-" % i)).count()
             except Exception as e:  # each thread must get its own connection
                 errors.append(e)
             finally:
@@ -864,11 +1010,11 @@ class Integration(unittest.TestCase):
         [t.start() for t in ts]
         [t.join() for t in ts]
         self.assertEqual(errors, [])
-        self.assertEqual(Book.count(), 160)
+        self.assertEqual(Book.where().count(), 160)
         app = Hayabusa()
-        app.get("/b", lambda c: c.json(Book.select_related("author").order_by("id")[:1].values(
-            "title", "price", "isbn", "updated", "author__name")[0]))
-        app.get("/obj", lambda c: c.json(Book.order_by("id").first()))
+        app.get("/b", lambda c: c.json(Book.where().order(Book.id).select(
+            Book.title, Book.price, Book.isbn, Book.updated, author__name=Book.author.name).first()))
+        app.get("/obj", lambda c: c.json(Book.where().first()))
         st, _, body = app.request("/b")
         import json
         d = json.loads(body)
@@ -1007,8 +1153,8 @@ class GeneratedSQL(unittest.TestCase):
         return qs.using(Database(url)).sql()
 
     def test_mysql(self):
-        sql, params = self.sql("mysql://u:p@h/db", Book.filter(author__name__icontains="a", price__gt=5)
-                               .order_by("-price")[10:20])
+        sql, params = self.sql("mysql://u:p@h/db", Book.where(Book.author.name.icontains("a"), Book.price > 5)
+                               .order(-Book.price).offset(10).limit(10))
         self.assertIn("FROM `books` t0 LEFT JOIN `authors` t1 ON t0.`author_id` = t1.`id`", sql)
         self.assertIn("LOWER(t1.`name`) LIKE LOWER(%s) ESCAPE '!'", sql)
         self.assertTrue(sql.endswith("ORDER BY t0.`price` DESC LIMIT 10 OFFSET 10"))
@@ -1020,7 +1166,7 @@ class GeneratedSQL(unittest.TestCase):
         self.assertIn("REFERENCES `authors` (`id`) ON DELETE CASCADE", ddl[0])
 
     def test_mssql(self):
-        sql, _ = self.sql("mssql://u:p@h/db", Book.filter(title="x")[5:10])
+        sql, _ = self.sql("mssql://u:p@h/db", Book.where(title="x").offset(5).limit(5))
         self.assertIn("FROM [books] t0 WHERE t0.[title] = ?", sql)
         self.assertTrue(sql.endswith("ORDER BY (SELECT NULL) OFFSET 5 ROWS FETCH NEXT 5 ROWS ONLY"))
         ddl = create_table_sql(Book, MSSQLDialect())
@@ -1032,7 +1178,7 @@ class GeneratedSQL(unittest.TestCase):
                          "INSERT INTO [t] ([a]) OUTPUT INSERTED.[id] VALUES (?)")
 
     def test_oracle(self):
-        sql, params = self.sql("oracle://u:p@h/svc", Book.filter(title__in=["a", "b"]).order_by("title")[:3])
+        sql, params = self.sql("oracle://u:p@h/svc", Book.where(Book.title.in_(["a", "b"])).order(Book.title).limit(3))
         self.assertIn('WHERE t0."title" IN (:1, :2)', sql)
         self.assertTrue(sql.endswith("OFFSET 0 ROWS FETCH NEXT 3 ROWS ONLY"))
         ddl = create_table_sql(Book, OracleDialect())
@@ -1057,23 +1203,19 @@ class GeneratedSQL(unittest.TestCase):
                          'MERGE INTO "t" tgt USING (SELECT :1 "k", :2 "v" FROM dual) src ON (tgt."k" = src."k") '
                          'WHEN NOT MATCHED THEN INSERT ("k", "v") VALUES (src."k", src."v")')
 
-    def test_builder_sql(self):
+    def test_table_query_sql(self):
         ms, ora = Database("mssql://u:p@h/d"), Database("oracle://u:p@h/d")
-        sql, params = (ms.select("a.name", n=Count("*")).from_("books b").join("authors a", "a.id", "b.author_id")
-                       .where(price__gt=5).group_by("a.name").having(n__gt=1).order_by("-n").limit(10).sql())
+        sql, params = (ms.table("books b").join("authors a", on="a.id = b.author_id").where(ident("price") > 5)
+                       .select("a.name", n=fn.count()).having(fn.count() > 1).order("-n").limit(10).sql())
         self.assertEqual(sql, "SELECT [a].[name], COUNT(*) [n] FROM [books] [b] JOIN [authors] [a] ON [a].[id] = "
                               "[b].[author_id] WHERE [price] > ? GROUP BY [a].[name] HAVING COUNT(*) > ? "
-                              "ORDER BY COUNT(*) DESC OFFSET 0 ROWS FETCH NEXT 10 ROWS ONLY")
+                              "ORDER BY [n] DESC OFFSET 0 ROWS FETCH NEXT 10 ROWS ONLY")
         self.assertEqual(params, [5, 1])
-        sql, params = ora.update("books").set(price=F("price") + 1).where(id__in=[1, 2]).sql()
-        self.assertEqual((sql, params), ('UPDATE "books" SET "price" = ("price" + :1) WHERE "id" IN (:2, :3)',
-                                         [1, 1, 2]))
-        self.assertEqual(ora.delete("books").sql(), ('DELETE FROM "books"', []))
-        sql, params = ora.insert("tags").values(name="x").on_conflict("name").sql()
-        self.assertTrue(sql.startswith('MERGE INTO "tags" tgt USING (SELECT :1 "name" FROM dual) src'))
-        self.assertEqual(params, ["x"])
-        with self.assertRaises(ValueError):
-            ora.insert("tags").values(name="x").values(name="y").sql()        # two statements
+        # parameters stand in the order of the SQL text, whatever order the query was built in
+        sql, params = (Book.using(Database("sqlite:///:memory:")).where(Book.title == "t").having(fn.count() > 9)
+                       .order(fn.coalesce(fn.max(Book.pages), 7)).select(n=fn.coalesce(fn.count(), 3)).sql())
+        self.assertEqual(params, [3, "t", 9, 7])
+        self.assertLess(sql.index("COALESCE(COUNT(*), ?)"), sql.index("WHERE"))
 
     def test_migration_sql(self):
         my, ms, ora = (Database(u) for u in ("mysql://u:p@h/d", "mssql://u:p@h/d", "oracle://u:p@h/d"))
@@ -1090,15 +1232,15 @@ class GeneratedSQL(unittest.TestCase):
         self.assertEqual(RenameTable("a", "b").sql(my), ["RENAME TABLE `a` TO `b`"])
         self.assertEqual(DropColumn("t", "c").sql(ms), ["DROP INDEX IF EXISTS [ix_t_c] ON [t]",
                                                             "ALTER TABLE [t] DROP COLUMN [c]"])
-        sql, _ = Author.using(ms).annotate(n=Count("books")).order_by("-n")[:5].sql()
+        sql, _ = Author.using(ms).select(Author.id, Author.name, n=fn.count(Author.books)).order("-n").limit(5).sql()
         self.assertIn("GROUP BY t0.[id], t0.[name]", sql)
-        self.assertIn("ORDER BY COUNT(t1.[id]) DESC OFFSET 0 ROWS FETCH NEXT 5 ROWS ONLY", sql)
-        sql, _ = Book.using(ora).filter(labels__name="go").sql()
+        self.assertIn("ORDER BY [n] DESC OFFSET 0 ROWS FETCH NEXT 5 ROWS ONLY", sql)
+        sql, _ = Book.using(ora).where(Book.labels.name == "go").sql()
         self.assertIn('LEFT JOIN "books_labels" t1 ON t1."book_id" = t0."id" LEFT JOIN "labels" t2 ON t2."id" = t1."label_id"', sql)
 
     def test_update_subquery_shape(self):
         db = Database("mysql://u:p@h/db")
-        qs = Book.using(db).filter(author__name="Ann")
+        qs = Book.using(db).where(Book.author.name == "Ann")
         comp = _Compiler(Book, db)
         sub = qs._pk_subquery(comp)
         self.assertTrue(sub.startswith("SELECT `id` FROM (SELECT t0.`id` FROM `books` t0 LEFT JOIN"))

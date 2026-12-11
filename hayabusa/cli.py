@@ -4,7 +4,7 @@
     hayabusa dev [app.py]      run it for development: one worker, debug on, restart when a .py file changes
     hayabusa skill [folder]    install the AI agent skill and API reference in folder/.claude/skills/hayabusa
 
-Migration files (in the project folder: models.py with `db = Database(url)` and `db.bind([...])`):
+Migration files (in the project folder: models.py with `db = Database(url)` and `db.bind(...)`):
 
     hayabusa makemigrations [name]        write the next file in migrations/ from what changed in models.py
     hayabusa makemigrations --empty name  write an empty one, for changes to data you write yourself
@@ -39,7 +39,7 @@ app.static("/static", "static")
 @app.get("/")
 @threaded                                # talks to the database, so it runs on the thread pool
 def index(c):
-    return c.render("index.html", notes=Note.order_by("-id")[:50])
+    return c.render("index.html", notes=Note.where().order(-Note.id).limit(50).all())
 
 
 @app.post("/notes")
@@ -61,17 +61,19 @@ if __name__ == "__main__":
 ''',
     "models.py": '''import os
 
-from hayabusa.db import Database, DateTime, Model, Text
+from datetime import datetime
+
+from hayabusa.db import Database, Model, col
 
 db = Database(os.environ.get("DATABASE_URL", "sqlite:///app.db"))
 
 
 class Note(Model):
-    text = Text(max_length=500)
-    created = DateTime(auto_now_add=True)
+    text: str = col(max_length=500)
+    created: datetime = col(auto_now_add=True)
 
 
-db.bind([Note])
+db.bind(Note)
 ''',
     "templates/base.html": '''<!doctype html>
 <html lang="en">
@@ -213,7 +215,7 @@ def _project():
     except (ImportError, AttributeError) as e:
         sys.exit("hayabusa: this needs models.py with db = Database(url) in the current folder (%s)" % e)
     if not isinstance(db, hdb.Database) or not db.models:
-        sys.exit("hayabusa: models.db must be a hayabusa.db.Database with models bound to it: db.bind([...])")
+        sys.exit("hayabusa: models.db must be a hayabusa.db.Database with models bound to it: db.bind(...)")
     return hdb, db
 
 
