@@ -135,7 +135,7 @@ DB = Database("postgresql://bench_scram:s3cret-scram@127.0.0.1:5433/postgres?ssl
 
 @app.get("/db")
 def db(c):
-    return c.json(DB.query_value("select count(*) from items"))
+    return c.json(DB.sql("select count(*) from items").scalar())
 
 
 STREAM_MARK = "/tmp/hayabusa_stream_closed"
@@ -589,7 +589,7 @@ class Server(unittest.TestCase):
         r = raw_request(b"GET /db HTTP/1.1\r\nHost: x\r\n\r\n")
         self.assertEqual(status_of(r), 200, r)
         admin = Database("postgresql://postgres@127.0.0.1:5433/postgres")
-        admin.execute("select pg_terminate_backend(pid) from pg_stat_activity where usename = 'bench_scram'")
+        admin.sql("select pg_terminate_backend(pid) from pg_stat_activity where usename = 'bench_scram'").run()
         admin.close()
         r = raw_request(b"GET /db HTTP/1.1\r\nHost: x\r\n\r\n")  # may fail once per worker: never retried
         oks = sum(status_of(raw_request(b"GET /db HTTP/1.1\r\nHost: x\r\n\r\n")) == 200 for _ in range(6))
@@ -602,9 +602,9 @@ class Database(unittest.TestCase):
         db = Database("postgresql://postgres@127.0.0.1:5433/postgres?query_timeout=0.5")
         t0 = time.time()
         with self.assertRaises(DatabaseError):
-            db.execute("select pg_sleep(3)")
+            db.sql("select pg_sleep(3)").run()
         self.assertLess(time.time() - t0, 1.5)
-        self.assertEqual(db.query_value("select 1"), 1)  # the connection survives the cancel
+        self.assertEqual(db.sql("select 1").scalar(), 1)  # the connection survives the cancel
         db.close()
 
     def test_default_workers_respects_cpu_quota(self):

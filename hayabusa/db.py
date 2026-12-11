@@ -1,6 +1,6 @@
 """hayabusa.db: databases and models for hayabusa, on PostgreSQL, MySQL/MariaDB, SQLite, SQL Server and Oracle.
 
-    from hayabusa.db import Avg, Count, Database, DateTime, Decimal, F, ForeignKey, JSON, migrate, Model, Q, Text
+    from hayabusa.db import Avg, Count, Database, DateTime, Decimal, F, ForeignKey, JSON, migrate, Model, Q, Text, sql
     db = Database("postgresql://user:pass@localhost/app")    # or sqlite:///app.db, mysql://..., mssql://..., oracle://...
 
     class Author(Model):
@@ -29,7 +29,7 @@
     db.select("a.name", n=Count("*")).from_("books b").join("authors a", "a.id", "b.author_id") \
         .group_by("a.name").having(n__gt=1).order_by("-n").all()     # query builder -> [{"name": ..., "n": 2}]
     db.update("books").set(price=0).where(id=7).execute()
-    db.query("SELECT title FROM books WHERE price < :max", max=20)   # raw SQL -> [{"title": "Go"}]
+    db.sql("SELECT title FROM books WHERE price < :max", max=20).all()   # native SQL -> [{"title": "Go"}]
     with db.transaction():
         ...
 
@@ -51,7 +51,7 @@ import time
 import uuid as _uuid
 from urllib.parse import parse_qsl, unquote, urlsplit
 
-__all__ = ["Database", "Model", "Int", "BigInt", "Float", "Decimal", "Text", "Bool", "DateTime",
+__all__ = ["Database", "Model", "sql", "ident", "Int", "BigInt", "Float", "Decimal", "Text", "Bool", "DateTime",
            "Date", "Time", "JSON", "Bytes", "UUID", "ForeignKey", "ManyToMany", "Q", "F", "Count", "Sum", "Avg",
            "Min", "Max",
            "migrate", "drop_tables", "diff", "Migration", "apply_migrations", "RenameColumn", "DropColumn",
@@ -704,60 +704,25 @@ class Database:
             m._meta.db = self
         self.models += [m for m in models if m not in self.models]
 
-    def query(self, sql, **params):
-        """run a query with named parameters -> every row, as a dict:
-        db.query("SELECT * FROM books WHERE author_id = :a AND price < :p", a=ann, p=20). Every value is
+    def sql(self, text, **params):
+        """native SQL with :name parameters -> a statement, run by .all(), .first(), .one(), .scalar() or .run():
+        db.sql("SELECT * FROM books WHERE author_id = :a AND price < :p", a=ann, p=20).all(). Every value is
         sent bound, never pasted into the SQL. A model instance stands for its primary key; a list or tuple
-        expands to one parameter per item, for IN (:ids)."""
-        return _dicts(self._named(sql, params))
+        expands to one parameter per item, for IN (:ids); ident("name") gives a checked, quoted table or
+        column name; a sql(...) fragment is put in as it is. Pass a dict for SQL that differs per database:
+        db.sql({"postgresql": "...", "*": "..."})."""
+        return SQL(text, params, self)
 
-    def query_one(self, sql, **params):
-        """-> the only row as a dict, or None when there is none. More than one row raises
-        MultipleObjectsReturned."""
-        rows = self.query(sql, **params)
-        if len(rows) > 1:
-            raise MultipleObjectsReturned("query_one: the query returned %d rows" % len(rows))
-        return rows[0] if rows else None
-
-    def query_value(self, sql, **params):
-        """-> the only value of the only row (SELECT COUNT(*) ...), or None when there is no row"""
-        res = self._named(sql, params)
-        if len(res.rows) > 1:
-            raise MultipleObjectsReturned("query_value: the query returned %d rows" % len(res.rows))
-        if len(res.columns) != 1:
-            raise ValueError("query_value: the query returns %d columns, not 1" % len(res.columns))
-        return res.rows[0][0] if res.rows else None
-
-    def execute(self, sql, **params):
-        """run a statement with named parameters (UPDATE, INSERT, DELETE, DDL) -> the number of rows it changed"""
-        return self._named(sql, params).rowcount
-
-    def _named(self, sql, params):
-        parts = _parsed.get(sql)
-        if parts is None:
-            if len(_parsed) >= 512:
-                _parsed.clear()
-            parts = _parsed[sql] = _parse_named(sql)
-        out, args, used = [], [], set()
-        for text, name in parts:
-            out.append(text)
-            if name is None:
-                continue
-            if name not in params:
-                raise ValueError("no value for :%s" % name)
-            used.add(name)
-            v = params[name]
-            items = v if isinstance(v, (list, tuple)) else (v,)
-            if not items:
-                raise ValueError(":%s is an empty list" % name)
-            ph = []
-            for x in items:
-                args.append(x.pk if isinstance(x, Model) else x)
-                ph.append(self.dialect.param(len(args)))
-            out.append(", ".join(ph))
-        if len(used) != len(params):
-            raise ValueError("%s not in the SQL" % ", ".join(sorted(":" + n for n in set(params) - used)))
-        return self._execute("".join(out), args)
+    @contextlib.contextmanager
+    def connection(self):
+        """with db.connection() as raw: the driver's own connection, for what nothing here covers (COPY, LISTEN,
+        bulk loaders). It is this thread's connection, so it is inside the current transaction. Outside
+        db.transaction(), committing is yours on MySQL, SQL Server and Oracle."""
+        c = self._conn()
+        try:
+            yield c
+        finally:
+            self._release()
 
     # -- query builder: table and column names, not models; rows come back as dicts ----------------------------
     def select(self, *columns, **aggregates):
@@ -826,6 +791,134 @@ def _parse_named(sql):
             pos = m.end()
         out.append((part[pos:], None))
     return out
+
+
+class SQL:
+    """SQL text with :name parameters. db.sql(...) makes a statement that can run; sql(...) makes a fragment for
+    use inside a query or another statement."""
+    __slots__ = ("text", "params", "db", "model")
+
+    def __init__(self, text, params, db=None, model=None):
+        self.text, self.params, self.db, self.model = text, params, db, model
+
+    def _render(self, dia, add):
+        """-> the SQL for this database; add(value) binds a value and returns its placeholder"""
+        text, params = self.text, self.params
+        if isinstance(text, dict):
+            text = text.get(dia.name, text.get("*"))
+            if text is None:
+                raise ValueError("no SQL for %s" % dia.name)
+        parts = _parsed.get(text)
+        if parts is None:
+            if len(_parsed) >= 512:
+                _parsed.clear()
+            parts = _parsed[text] = _parse_named(text)
+        out, used = [], set()
+        for chunk, name in parts:
+            out.append(chunk)
+            if name is None:
+                continue
+            if name not in params:
+                raise ValueError("no value for :%s" % name)
+            used.add(name)
+            v = params[name]
+            if isinstance(v, (SQL, Ident)):
+                out.append(v._render(dia, add))
+                continue
+            items = v if isinstance(v, (list, tuple)) else (v,)
+            if not items:
+                raise ValueError(":%s is an empty list" % name)
+            out.append(", ".join(add(x.pk if isinstance(x, Model) else x) for x in items))
+        if len(used) != len(params):
+            raise ValueError("%s not in the SQL" % ", ".join(sorted(":" + n for n in set(params) - used)))
+        return "".join(out)
+
+    def sql(self, db=None):
+        """-> (SQL, params) as the database gets them"""
+        db = db or self.db
+        if db is None:
+            raise TypeError("sql(...) is a fragment: a statement to run comes from db.sql(...)")
+        args = []
+
+        def add(v):
+            args.append(v)
+            return db.dialect.param(len(args))
+        return self._render(db.dialect, add), args
+
+    def _execute(self):
+        sql, args = self.sql()
+        return self.db._execute(sql, args)
+
+    def as_(self, model):
+        """rows as instances of this model: columns are matched to its fields by name, values converted as in
+        any model query"""
+        return SQL(self.text, self.params, self.db, model)
+
+    def all(self):
+        """-> every row: a dict each, or a model instance after .as_(Model)"""
+        res = self._execute()
+        if self.model is None:
+            return _dicts(res)
+        by_col = {f.column.lower(): f for f in self.model._meta.fields}
+        try:
+            fields = [by_col[c.lower()] for c in res.columns]
+        except KeyError as e:
+            raise ValueError("%s has no column %s" % (self.model.__name__, e)) from None
+        return [_hydrate(self.model, self.db, [f.attr for f in fields], r, [f.to_python for f in fields])
+                for r in res.rows]
+
+    def __iter__(self):
+        return iter(self.all())
+
+    def first(self):
+        """-> the first row, or None when there is none"""
+        rows = self.all()
+        return rows[0] if rows else None
+
+    def one(self):
+        """-> the only row. No row raises DoesNotExist, more than one MultipleObjectsReturned."""
+        rows = self.all()
+        if len(rows) != 1:
+            raise (MultipleObjectsReturned if rows else DoesNotExist)("one(): the query returned %d rows" % len(rows))
+        return rows[0]
+
+    def scalar(self):
+        """-> the only column of the first row (SELECT COUNT(*) ...), or None when there is no row"""
+        res = self._execute()
+        if len(res.columns) != 1:
+            raise ValueError("scalar(): the query returns %d columns, not 1" % len(res.columns))
+        return res.rows[0][0] if res.rows else None
+
+    def run(self):
+        """run a statement that returns no rows (UPDATE, INSERT, DELETE, DDL) -> the number of rows it changed"""
+        return self._execute().rowcount
+
+    def __repr__(self):
+        return "sql(%r)" % (self.text,)
+
+
+class Ident:
+    """ident("books.title"): a table or column name that comes from a variable, checked and quoted"""
+    __slots__ = ("name",)
+
+    def __init__(self, name):
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_]\w*(\.[A-Za-z_]\w*)*", name):
+            raise ValueError("%r is not a table or column name" % (name,))
+        self.name = name
+
+    def _render(self, dia, add):
+        return ".".join(dia.quote(p) for p in self.name.split("."))
+
+
+def sql(text, **params):
+    """a piece of SQL for use inside a query: Book.filter(sql("lower(title) = :t", t="go")),
+    db.select("title", sql("row_number() OVER (ORDER BY price) AS n")), order_by(sql("random()"))"""
+    return SQL(text, params)
+
+
+def ident(name):
+    """a checked, quoted name: db.sql("SELECT * FROM :t ORDER BY :c", t=ident(table), c=ident(column))"""
+    return Ident(name)
 
 
 def _db(db, model=None):
@@ -1436,7 +1529,7 @@ class _ClassQuery:
 # update() and delete() stay on query sets: Book.filter(...).update(...), Book.all().delete()
 for _name in ("all", "filter", "exclude", "order_by", "distinct", "limit", "offset", "select_related",
               "prefetch_related", "annotate", "values", "values_list", "using", "get", "first", "count", "exists",
-              "aggregate", "create", "bulk_create", "get_or_create", "upsert", "raw"):
+              "aggregate", "create", "bulk_create", "get_or_create", "upsert"):
     setattr(Model, _name, _ClassQuery(_name))
 
 
@@ -1701,6 +1794,8 @@ class _Compiler:
         for ch in q.children:
             if isinstance(ch, Q):
                 sql = self.where(ch)
+            elif isinstance(ch, SQL):
+                sql = "(%s)" % ch._render(self.dia, self.p)
             else:
                 sql = self.condition(*ch)
             if sql:
@@ -1748,6 +1843,9 @@ class _Compiler:
     def order(self, keys):
         out = []
         for k in keys:
+            if isinstance(k, SQL):
+                out.append(k._render(self.dia, self.p))
+                continue
             desc = k.startswith("-")
             name = k.lstrip("-")
             col = self.annotations[name] if name in self.annotations else self.resolve(name, allow_lookup=False)[0]
@@ -1772,6 +1870,8 @@ def _shape(q, leaves):
             k = _shape(ch, leaves)
             if k is None:
                 return None
+        elif isinstance(ch, SQL):
+            return None
         else:
             if type(ch[1]) not in _PLAIN:
                 return None
@@ -2245,15 +2345,6 @@ class QuerySet:
                                                    self._pk_subquery(comp))
         return db._execute(sql, comp.params).rowcount
 
-    def raw(self, sql, params=()):
-        """run your own SELECT and get model instances back (columns matched by name)"""
-        db = self.db
-        res = db._execute(sql, params)
-        meta = self.model._meta
-        by_col = {f.column.lower(): f for f in meta.fields}
-        fields = [by_col[c.lower()] for c in res.columns]
-        return [_hydrate(self.model, db, [f.attr for f in fields], r, [f.to_python for f in fields]) for r in res.rows]
-
 
 class M2MQuerySet(QuerySet):
     """book.tags / tag.books: a normal QuerySet plus link management"""
@@ -2324,14 +2415,14 @@ class M2MQuerySet(QuerySet):
 # query builder: db.select / db.insert / db.update / db.delete
 # =====================================================================================================
 # Names are checked and quoted, never pasted in: "col", "t.col", "t.*", "*", and with an alias "books b",
-# "b.title AS t". SQL beyond that (functions, subqueries) goes through db.query().
+# "b.title AS t". SQL beyond that (functions, subqueries) goes in as a sql("...") fragment, or through db.sql().
 _REF = re.compile(r"\s*(\*|[A-Za-z_]\w*(?:\.(?:\*|[A-Za-z_]\w*))?)(?:\s+(?:[Aa][Ss]\s+)?([A-Za-z_]\w*))?\s*")
 
 
 def _ref(dia, s, aliased=False):
     m = _REF.fullmatch(s) if isinstance(s, str) else None
     if m is None or (m.group(2) and (not aliased or m.group(1).endswith("*"))):
-        raise ValueError("%r is not a %sname (other SQL goes through db.query)" % (s, "table or column " if aliased
+        raise ValueError("%r is not a %sname (other SQL goes through sql(...))" % (s, "table or column " if aliased
                                                                                     else "column "))
     sql = ".".join(p if p == "*" else dia.quote(p) for p in m.group(1).split("."))
     return sql + (" " + dia.quote(m.group(2)) if m.group(2) else "")  # no AS: Oracle refuses it for tables
@@ -2432,7 +2523,8 @@ class Select(_Statement):
             raise ValueError("select: say where from, with .from_(table)")
         comp = _SQLCompiler(self.db)
         dia = comp.dia
-        cols = [_ref(dia, c, True) for c in self._cols] or ([] if self._aggs else ["*"])
+        cols = [c._render(dia, comp.p) if isinstance(c, SQL) else _ref(dia, c, True) for c in self._cols] \
+            or ([] if self._aggs else ["*"])
         for name, a in self._aggs.items():
             comp.annotations[name] = comp.agg(a)
             cols.append("%s %s" % (comp.annotations[name], _name(dia, name)))
@@ -2877,14 +2969,14 @@ class CreateTables(Operation):
 
 class RunSQL(Operation):
     """RunSQL("UPDATE tickets SET status_id = :new WHERE status_id = :old", new="closed", old="legacy"), run
-    as db.execute(). Pass a dict for SQL that differs per database: RunSQL({"postgresql": "...", "*": "..."})"""
+    as db.sql(...).run(). Pass a dict for SQL that differs per database: RunSQL({"postgresql": "...", "*": "..."})"""
 
     def __init__(self, sql, **params):
         self.statements, self.params = sql, params
 
     def run(self, db):
         for stmt in self.sql(db):
-            db.execute(stmt, **self.params)
+            db.sql(stmt, **self.params).run()
 
     def sql(self, db):
         s = self.statements

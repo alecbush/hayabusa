@@ -11,6 +11,7 @@ import uuid
 from hayabusa.db import (
     _applied, _AppliedMigration, _Compiler, AlterColumn, apply_migrations, AutoField, Avg, BigInt, Bool, Bytes,
     ColumnExists, Count, create_table_sql, CreateTables, Database, DatabaseError, Date, DateTime, Decimal, diff,
+    DoesNotExist, ident, sql,
     downgrade, drop_tables, DropColumn, DropTable, F, Float, ForeignKey, Int, IntegrityError, JSON, make_migration,
     ManyToMany, Max, migrate, Migration, Min, Model, MSSQLDialect, MultipleObjectsReturned, MySQLDialect, Not,
     OracleDialect, PostgresDialect, PreconditionFailed, Q, QuerySet, RenameColumn, RenameTable, RunPython, RunSQL,
@@ -454,7 +455,7 @@ class Suite:
         db = self.db
         for tname in MIG_TABLES:
             if db._execute(db.dialect.columns_sql(), [tname]).rows:
-                db.execute("DROP TABLE %s" % db.dialect.quote(tname))
+                db.sql("DROP TABLE %s" % db.dialect.quote(tname)).run()
         steps = [Migration("0001_create", CreateTables(ParentV1, ChildV1))]
         self.assertEqual(apply_migrations(steps, db), ["0001_create"])
         p = ParentV1.create(title="first", qty=3)
@@ -474,7 +475,7 @@ class Suite:
         ParentV4.create(label="x" * 100)                                  # widened column
         ParentV4.create(label=None)                                       # now nullable
         q = db.dialect.quote
-        self.assertEqual(db.query_value("SELECT COUNT(*) FROM %s" % q("mig_kids")), 1)  # no cascade fired
+        self.assertEqual(db.sql("SELECT COUNT(*) FROM %s" % q("mig_kids")).scalar(), 1)  # no cascade fired
         self.assertEqual(diff([ParentV4], db), {"missing_tables": [], "missing_columns": {}, "extra_columns": {}})
         self.assertEqual(diff([ParentV1], db)["missing_columns"], {"mig_parents": ["title", "qty"]})
         self.assertEqual(diff([ParentV1], db)["extra_columns"], {"mig_parents": ["label"]})
@@ -486,7 +487,7 @@ class Suite:
         self.assertNotIn("0006_bad", QuerySet(_AppliedMigration, db).values_list("name", flat=True))
         for tname in MIG_TABLES:
             if db._execute(db.dialect.columns_sql(), [tname]).rows:
-                db.execute("DROP TABLE %s" % q(tname))
+                db.sql("DROP TABLE %s" % q(tname)).run()
 
     def test_migration_files(self):
         db, q = self.db, self.db.dialect.quote
@@ -495,7 +496,7 @@ class Suite:
         def clear():
             for tname in tables:
                 if db._execute(db.dialect.columns_sql(), [tname]).rows:
-                    db.execute("DROP TABLE %s" % q(tname))
+                    db.sql("DROP TABLE %s" % q(tname)).run()
 
         def names():
             return dict(StatusV1.order_by("code").values_list("code", "name"))
@@ -530,7 +531,7 @@ class Suite:
         path = make_migration(v1, "retire_old", d, empty=True)
         with open(path) as f:
             text = f.read()
-        with open(path, "w") as f:  # named parameters, as in db.execute()
+        with open(path, "w") as f:  # named parameters, as in db.sql()
             f.write(text.replace("up = [\n]", "up = [\n"
                     "    db.RunSQL('UPDATE mf_tickets SET status_id = :new WHERE status_id = :old', new='open', old='old'),\n"
                     "    db.RunSQL('DELETE FROM mf_statuses WHERE code = :old', old='old'),\n]"))
@@ -568,7 +569,7 @@ class Suite:
         db = self.db
         for tname in ("mf_ix", "orm_migrations"):
             if db._execute(db.dialect.columns_sql(), [tname]).rows:
-                db.execute("DROP TABLE %s" % db.dialect.quote(tname))
+                db.sql("DROP TABLE %s" % db.dialect.quote(tname)).run()
         d = os.path.join(tempfile.mkdtemp(), "migrations")
         make_migration([IxV1], path=d)
         upgrade(d, db)
@@ -597,38 +598,73 @@ class Suite:
         self.assertEqual(db._execute(db.dialect.columns_sql(), ["mf_ix"]).rows, [])
         self.assertEqual(upgrade(d, db), ["0001_initial", "0002_two"])
         for tname in ("mf_ix", "orm_migrations"):
-            db.execute("DROP TABLE %s" % db.dialect.quote(tname))
+            db.sql("DROP TABLE %s" % db.dialect.quote(tname)).run()
 
     def test_query_named_params(self):
         q = self.db.dialect.quote
         books = q("books")
         sql = "SELECT %s FROM %s WHERE author_id = :a AND title IN (:titles) AND title <> ':a' ORDER BY %s" % (
             q("title"), books, q("title"))
-        self.assertEqual(self.db.query(sql, a=self.ann, titles=["Go 100%", "Rust_book", "Zig"]),
+        self.assertEqual(self.db.sql(sql, a=self.ann, titles=["Go 100%", "Rust_book", "Zig"]).all(),
                          [{"title": "Go 100%"}, {"title": "Rust_book"}])   # instance -> its pk; list -> IN
-        self.assertEqual(self.db.query_value("SELECT COUNT(*) FROM %s WHERE title = :t" % books, t="x' OR '1'='1"),
+        self.assertEqual(self.db.sql("SELECT COUNT(*) FROM %s WHERE title = :t" % books, t="x' OR '1'='1").scalar(),
                          0)                                                # values are bound, never pasted
         with self.assertRaises(ValueError):
-            self.db.query(sql, a=1)                                            # :titles missing
+            self.db.sql(sql, a=1).all()                                            # :titles missing
         with self.assertRaises(ValueError):
-            self.db.query(sql, a=1, titles=["x"], typo=2)                      # :typo not in the SQL
+            self.db.sql(sql, a=1, titles=["x"], typo=2).all()                      # :typo not in the SQL
         with self.assertRaises(ValueError):
-            self.db.query(sql, a=1, titles=[])
+            self.db.sql(sql, a=1, titles=[]).all()
         one = "SELECT %s AS t, %s AS p FROM %s WHERE %s = :t" % (q("title"), q("pages"), books, q("title"))
-        self.assertEqual(self.db.query_one(one, t="Zig"), {"t": "Zig", "p": None})
-        self.assertIsNone(self.db.query_one(one, t="nope"))
-        self.assertIsNone(self.db.query_value("SELECT %s FROM %s WHERE %s = :t" % (q("pages"), books, q("title")), t="nope"))
+        self.assertEqual(self.db.sql(one, t="Zig").first(), {"t": "Zig", "p": None})
+        self.assertIsNone(self.db.sql(one, t="nope").first())
+        self.assertIsNone(self.db.sql("SELECT %s FROM %s WHERE %s = :t" % (q("pages"), books, q("title")), t="nope").scalar())
         with self.assertRaises(MultipleObjectsReturned):
-            self.db.query_one("SELECT %s FROM %s" % (q("title"), books))
-        with self.assertRaises(MultipleObjectsReturned):
-            self.db.query_value("SELECT %s FROM %s" % (q("title"), books))
+            self.db.sql("SELECT %s FROM %s" % (q("title"), books)).one()
+        with self.assertRaises(DoesNotExist):
+            self.db.sql(one, t="nope").one()
+        self.assertEqual(self.db.sql(one, t="Zig").one()["t"], "Zig")
         with self.assertRaises(ValueError):
-            self.db.query_value(one, t="Zig")                                  # two columns
+            self.db.sql(one, t="Zig").scalar()                                  # two columns
         with self.assertRaises(ValueError):                                # two columns both named "id"
-            self.db.query("SELECT b.%s, a.%s FROM %s b JOIN %s a ON a.%s = b.%s" % (
-                q("id"), q("id"), books, q("authors"), q("id"), q("author_id")))
-        self.assertEqual(self.db.execute("UPDATE %s SET %s = :p WHERE %s = :a" % (books, q("pages"), q("author_id")),
-                                         p=5, a=self.ann), 2)            # writes return the rows changed
+            self.db.sql("SELECT b.%s, a.%s FROM %s b JOIN %s a ON a.%s = b.%s" % (
+                q("id"), q("id"), books, q("authors"), q("id"), q("author_id"))).all()
+        self.assertEqual(self.db.sql("UPDATE %s SET %s = :p WHERE %s = :a" % (books, q("pages"), q("author_id")),
+                                         p=5, a=self.ann).run(), 2)            # writes return the rows changed
+
+    def test_native_sql(self):
+        db, q = self.db, self.db.dialect.quote
+        stmt = db.sql("SELECT * FROM :t WHERE :c = :title", t=ident("books"), c=ident("books.title"), title="Zig")
+        zig = stmt.as_(Book).one()                                         # rows as models, values converted
+        self.assertEqual((type(zig), zig.title, zig.active, zig.author_id), (Book, "Zig", True, self.bob.pk))
+        self.assertEqual(stmt.first()["title"], "Zig")                     # the statement can run again
+        zig.pages = 7
+        zig.save()                                                         # and the instance is a saved one
+        self.assertEqual(Book.get(title="Zig").pages, 7)
+        with self.assertRaises(ValueError):
+            db.sql("SELECT 1 AS nope FROM :t", t=ident("books")).as_(Book).all()   # not a column of Book
+        for bad in ("books; DROP TABLE books", 'a"b', "", 5):
+            with self.assertRaises(ValueError):
+                ident(bad)
+        with self.assertRaises(TypeError):
+            sql("SELECT 1").all()                                          # a fragment has no database
+        # fragments: inside another statement, a model query and the builder
+        lower = sql("lower(:c) = :v", c=ident("title"), v="zig")
+        self.assertEqual(db.sql("SELECT COUNT(*) FROM :t WHERE :w AND :c IS NULL", t=ident("books"), w=lower,
+                                c=ident("blurb")).scalar(), 1)
+        self.assertEqual([b.title for b in Book.filter(lower, active=True)], ["Zig"])
+        self.assertEqual([b.title for b in Book.filter(Q(lower) | Q(title="Go 100%")).order_by(sql("lower(title) DESC"))],
+                         ["Zig", "Go 100%"])
+        rows = db.select("title", sql("length(title) AS n")).from_("books").where(lower).all()
+        self.assertEqual(rows, [{"title": "Zig", "n": 3}])
+        self.assertEqual(db.sql({"nope": "SELECT 2", "*": "SELECT COUNT(*) FROM :t"}, t=ident("authors")).scalar(), 2)
+        with self.assertRaises(ValueError):
+            db.sql({"nope": "SELECT 2"}).scalar()                          # nothing for this database
+        with db.connection() as raw:                                       # the driver's own connection
+            cur = raw.cursor()
+            cur.execute("SELECT COUNT(*) FROM %s" % q("authors"))
+            self.assertEqual(cur.fetchone()[0], 2)
+            cur.close()
 
     def test_bind(self):
         class Loose(Model):
@@ -655,7 +691,7 @@ class Suite:
         db, q = self.db, self.db.dialect.quote
         for tname in ("mf_pre", "orm_migrations"):
             if db._execute(db.dialect.columns_sql(), [tname]).rows:
-                db.execute("DROP TABLE %s" % q(tname))
+                db.sql("DROP TABLE %s" % q(tname)).run()
         migrate([PRE], db)  # the database already has the table that 0001 creates
         count = "SELECT COUNT(*) FROM %s" % q("mf_pre")
         steps = [
@@ -670,19 +706,19 @@ class Suite:
         self.assertEqual(upgrade(steps[:3], db), ["0001_create", "0003_fill"])
         self.assertEqual(upgrade(steps[:3], db), [])                      # 0002 stays pending
         self.assertEqual(list(upgrade(steps[:3], db, dry_run=True)), ["0002_later"])
-        self.assertEqual(db.query_value(count), 1)
+        self.assertEqual(db.sql(count).scalar(), 1)
         with self.assertRaises(PreconditionFailed):
             upgrade(steps, db)
         self.assertNotIn("0004_halt", _applied(db))
         self.assertEqual(downgrade(steps, db, dry_run=True, to="base"),
                          {"0003_fill": ["DELETE FROM %s" % q("mf_pre")], "0001_create": []})
         self.assertEqual(downgrade(steps, db, to="base"), ["0003_fill", "0001_create"])
-        self.assertEqual(db.query_value(count), 0)                     # the table 0001 never made is kept
+        self.assertEqual(db.sql(count).scalar(), 0)                     # the table 0001 never made is kept
         self.assertEqual(_applied(db), {})
         with self.assertRaises(ValueError):
             Migration("x", on_fail="warn")
         for tname in ("mf_pre", "orm_migrations"):
-            db.execute("DROP TABLE %s" % q(tname))
+            db.sql("DROP TABLE %s" % q(tname)).run()
 
     def test_transactions(self):
         with self.assertRaises(RuntimeError):
@@ -708,8 +744,7 @@ class Suite:
         books = Book.bulk_create(Book(title="bulk%d" % i, author=self.bob) for i in range(3))          # auto_now fields
         self.assertTrue(all(b.updated and b.pk for b in books))
         q = self.db.dialect.quote
-        rows = Book.raw("SELECT * FROM %s WHERE %s = %s" % (q("books"), q("title"), self.db.dialect.param(1)),
-                        ["Zig"])
+        rows = self.db.sql("SELECT * FROM %s WHERE %s = :t" % (q("books"), q("title")), t="Zig").as_(Book)
         self.assertEqual([r.title for r in rows], ["Zig"])
 
     def test_injection_attempts(self):
@@ -864,8 +899,8 @@ class ConnectionLimitTests(unittest.TestCase):
 
     def check_limit(self, url, sep):
         db = Database(url + sep + "max_connections=3")
-        db.execute("DROP TABLE IF EXISTS lim_t")
-        db.execute("CREATE TABLE lim_t (n integer)")
+        db.sql("DROP TABLE IF EXISTS lim_t").run()
+        db.sql("CREATE TABLE lim_t (n integer)").run()
         seen, most = set(), [0]
 
         def fn(i):
@@ -874,15 +909,15 @@ class ConnectionLimitTests(unittest.TestCase):
                     c = db._tl.h.c
                     seen.add(id(c))
                     most[0] = max(most[0], len(db._held))
-                    db.execute("INSERT INTO lim_t (n) VALUES (:n)", n=i)
+                    db.sql("INSERT INTO lim_t (n) VALUES (:n)", n=i).run()
                     self.assertIs(db._tl.h.c, c)
-                db.query_value("SELECT COUNT(*) FROM lim_t")
+                db.sql("SELECT COUNT(*) FROM lim_t").scalar()
         self.assertEqual(self.run_threads(db, 12, fn), [])
-        self.assertEqual(db.query_value("SELECT COUNT(*) FROM lim_t"), 180)
+        self.assertEqual(db.sql("SELECT COUNT(*) FROM lim_t").scalar(), 180)
         self.assertLessEqual(most[0], 3)
         self.assertLessEqual(len(seen), 3)  # connections are reused, not reopened
         self.assertFalse([h for h in db._held if h.busy])
-        db.execute("DROP TABLE lim_t")
+        db.sql("DROP TABLE lim_t").run()
         return db
 
     def test_sqlite(self):
@@ -893,7 +928,7 @@ class ConnectionLimitTests(unittest.TestCase):
     def test_postgres(self):
         db = self.check_limit("postgresql://postgres@127.0.0.1:5433/postgres", "?")
         pids = set()
-        self.assertEqual(self.run_threads(db, 12, lambda i: pids.add(db.query_value("SELECT pg_backend_pid()"))), [])
+        self.assertEqual(self.run_threads(db, 12, lambda i: pids.add(db.sql("SELECT pg_backend_pid()").scalar())), [])
         self.assertLessEqual(len(pids), 3)  # counted by the server
 
     def test_waits_then_fails_when_every_connection_is_in_use(self):
@@ -911,11 +946,11 @@ class ConnectionLimitTests(unittest.TestCase):
         t.start()
         inside.wait(5)
         with self.assertRaises(DatabaseError):
-            db.query_value("SELECT 1")
+            db.sql("SELECT 1").scalar()
         threading.Timer(0.1, leave.set).start()  # freed while we wait: the query goes through
-        self.assertEqual(db.query_value("SELECT 1"), 1)
+        self.assertEqual(db.sql("SELECT 1").scalar(), 1)
         t.join()
-        self.assertEqual(db.query_value("SELECT 1"), 1)  # and a connection whose thread has ended is taken over
+        self.assertEqual(db.sql("SELECT 1").scalar(), 1)  # and a connection whose thread has ended is taken over
 
 
 @needs_pg
@@ -925,14 +960,14 @@ class MigrationLockTests(unittest.TestCase):
         url = "postgresql://postgres@127.0.0.1:5433/postgres"
         setup = Database(url)
         for tname in ("lock_t", "orm_migrations"):
-            setup.execute("DROP TABLE IF EXISTS %s" % tname)
+            setup.sql("DROP TABLE IF EXISTS %s" % tname).run()
         running, overlap = [0], [0]
 
         def slow(db):
             running[0] += 1
             overlap[0] = max(overlap[0], running[0])
             time.sleep(0.4)
-            db.execute("CREATE TABLE lock_t (n integer)")  # a second run would fail here
+            db.sql("CREATE TABLE lock_t (n integer)").run()  # a second run would fail here
             running[0] -= 1
         steps = [Migration("0001_slow", RunPython(slow))]
         applied, errors = [], []
@@ -949,10 +984,10 @@ class MigrationLockTests(unittest.TestCase):
         [t.start() for t in ts]
         [t.join() for t in ts]
         self.assertEqual((errors, applied, overlap[0]), ([], ["0001_slow"], 1))
-        self.assertTrue(setup.query_value("SELECT pg_try_advisory_lock(4841424142555341)"))  # released at the end
-        setup.execute("SELECT pg_advisory_unlock(4841424142555341)")
+        self.assertTrue(setup.sql("SELECT pg_try_advisory_lock(4841424142555341)").scalar())  # released at the end
+        setup.sql("SELECT pg_advisory_unlock(4841424142555341)").run()
         for tname in ("lock_t", "orm_migrations"):
-            setup.execute("DROP TABLE IF EXISTS %s" % tname)
+            setup.sql("DROP TABLE IF EXISTS %s" % tname).run()
         setup.close()
 
 

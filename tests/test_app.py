@@ -758,19 +758,19 @@ class DatabaseForkTests(unittest.TestCase):
     def test_child_does_not_reuse_the_parents_connection(self):
         path = os.path.join(tempfile.mkdtemp(), "t.db")
         db = Database("sqlite:///" + path)
-        db.execute("create table t (x integer)")
+        db.sql("create table t (x integer)").run()
         mine = db._conn()
         r, w = os.pipe()
         pid = os.fork()
         if pid == 0:
             ok = db._conn() is not mine and db._inherited is mine
-            db.execute("insert into t values (1)")
+            db.sql("insert into t values (1)").run()
             os.write(w, b"1" if ok else b"0")
             os._exit(0)
         os.waitpid(pid, 0)
         self.assertEqual(os.read(r, 1), b"1")
         self.assertIs(db._conn(), mine)
-        self.assertEqual(db.query_value("select count(*) from t"), 1)
+        self.assertEqual(db.sql("select count(*) from t").scalar(), 1)
 
     def test_fail_fast_while_the_database_is_down(self):
         try:
@@ -779,10 +779,10 @@ class DatabaseForkTests(unittest.TestCase):
             self.skipTest("psycopg not installed (pip install -r requirements-dev.txt)")
         db = Database("postgresql://u@127.0.0.1:1/x")  # nothing listens on port 1
         with self.assertRaises(psycopg.OperationalError):
-            db.execute("select 1")
+            db.sql("select 1").run()
         t0 = time.time()
         with self.assertRaises(DatabaseError):
-            db.execute("select 1")
+            db.sql("select 1").run()
         self.assertLess(time.time() - t0, 0.05)
 
 

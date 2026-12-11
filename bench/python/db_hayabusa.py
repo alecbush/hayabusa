@@ -15,14 +15,14 @@ app = Hayabusa(threaded=True)
 db = Database(PG_URL + "?sslmode=disable")
 
 if os.environ.get("RAW") == "1":
-    app.get("/db/one", lambda c: c.json(db.query_one("SELECT id, name, price FROM bench_items WHERE id = :id",
-                                                     id=randint(1, N_ITEMS))))
-    app.get("/db/many", lambda c: c.json(db.query("SELECT id, name, price FROM bench_items WHERE id >= :id ORDER BY id LIMIT 20",
-                                                  id=randint(1, N_ITEMS - 20))))
+    app.get("/db/one", lambda c: c.json(db.sql("SELECT id, name, price FROM bench_items WHERE id = :id",
+                                                     id=randint(1, N_ITEMS)).first()))
+    app.get("/db/many", lambda c: c.json(db.sql("SELECT id, name, price FROM bench_items WHERE id >= :id ORDER BY id LIMIT 20",
+                                                  id=randint(1, N_ITEMS - 20)).all()))
 
     @app.get("/db/update")
     def update(c):
-        db.execute("UPDATE bench_items SET price = :p WHERE id = :id", p=randint(1, 1000), id=randint(1, N_ITEMS))
+        db.sql("UPDATE bench_items SET price = :p WHERE id = :id", p=randint(1, 1000), id=randint(1, N_ITEMS)).run()
         return c.json({"updated": 1})
 else:
     class Item(Model):
