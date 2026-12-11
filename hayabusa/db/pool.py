@@ -1,0 +1,389 @@
+"""Database: connections (one per thread, or max_connections per process), execution, transactions"""
+import contextlib
+import os
+import re
+import threading
+import time
+import typing
+from urllib.parse import parse_qsl, unquote, urlsplit
+
+from .dialects import MSSQLDialect, MySQLDialect, OracleDialect, PostgresDialect, SQLiteDialect
+from .errors import Conflict, DbError, Unavailable
+
+FAIL_FAST_SECONDS = 2.0  # after a failed connect, fail at once for this long instead of waiting again
+
+
+class Result:
+    __slots__ = ("columns", "rows", "rowcount", "lastrowid")
+
+    def __init__(self, columns, rows, rowcount, lastrowid=None):
+        self.columns, self.rows, self.rowcount, self.lastrowid = columns, rows, rowcount, lastrowid
+
+
+class _Held:
+    """one thread's connection. busy counts the statements, transactions and pins using it right now."""
+    __slots__ = ("c", "busy", "thread")
+
+    def __init__(self):
+        self.c, self.busy, self.thread = None, 0, threading.current_thread()
+
+
+class Database:
+    """one database: a URL, a dialect, and one connection per thread"""
+
+    def __init__(self, url: str, **options: typing.Any) -> None:
+        u = urlsplit(url)
+        self.url = url
+        self.scheme = u.scheme.split("+")[0]
+        self.options = dict(parse_qsl(u.query), **options)
+        self._tl = threading.local()
+        self._max = int(self.options.get("max_connections", 0))  # per process; 0 = one per thread, no limit
+        self._wait = float(self.options.get("pool_timeout", 5))
+        self._cv = threading.Condition()
+        self._held = set()  # with max_connections: the threads that hold (or are opening) a connection
+        self.models = []  # the models bound to this database, in the order bind() got them
+        self._down_until = 0.0
+        if hasattr(os, "register_at_fork"):  # a forked worker must not talk on its parent's connection
+            os.register_at_fork(after_in_child=self._forget)
+        self._u = u
+        dialects = {"postgresql": PostgresDialect, "postgres": PostgresDialect, "sqlite": SQLiteDialect,
+                    "mysql": MySQLDialect, "mariadb": MySQLDialect, "mssql": MSSQLDialect,
+                    "sqlserver": MSSQLDialect, "oracle": OracleDialect}
+        if self.scheme not in dialects:
+            raise ValueError("unsupported database URL scheme %r: use %s" % (self.scheme, ", ".join(sorted(dialects))))
+        self.dialect = dialects[self.scheme]()
+
+    # -- connections ----------------------------------------------------------
+    def _open(self):
+        u, o = self._u, self.options
+        user, pw = unquote(u.username or ""), unquote(u.password or "") or None
+        dbname = unquote(u.path.lstrip("/"))
+        if self.scheme in ("postgresql", "postgres"):
+            import psycopg
+            ssl = o.get("sslmode", "disable")
+            qt = float(o.get("query_timeout", 10))
+            # RawCursor: PostgreSQL's own $1 placeholders, and a literal % in SQL needs no escaping.
+            # query_timeout: the server cancels a statement that runs longer, and TCP keepalives drop a
+            # connection whose server stopped answering, so a worker never waits forever.
+            return psycopg.connect(
+                host=u.hostname or "127.0.0.1", port=u.port or 5432, user=user or "postgres",
+                dbname=dbname or "postgres", password=pw, sslmode=ssl,
+                sslrootcert=o.get("sslrootcert", "system" if ssl == "verify-full" else None),
+                connect_timeout=max(2, round(float(o.get("connect_timeout", 5)))),  # libpq's minimum is 2 s
+                options="-c timezone=UTC -c statement_timeout=%d" % (qt * 1000),
+                keepalives_idle=max(1, round(qt)), keepalives_interval=1, keepalives_count=3,
+                client_encoding="utf8", autocommit=True, cursor_factory=psycopg.RawCursor)
+        if self.scheme == "sqlite":
+            import sqlite3
+            path = u.path[1:] if u.path.startswith("/") else u.path   # sqlite:///rel.db, sqlite:////abs.db
+            # with max_connections an idle connection moves between threads; only one uses it at a time
+            c = sqlite3.connect(path or ":memory:", timeout=float(o.get("timeout", 5)), isolation_level=None,
+                                check_same_thread=not self._max)
+            c.execute("PRAGMA foreign_keys = ON")
+            if o.get("journal_mode", "wal") and path not in ("", ":memory:"):
+                c.execute("PRAGMA journal_mode = %s" % ("WAL" if o.get("journal_mode", "wal") == "wal" else "DELETE"))
+            return c
+        if self.scheme in ("mysql", "mariadb"):
+            try:
+                import pymysql as mod
+            except ImportError:
+                import MySQLdb as mod  # mysqlclient
+            return mod.connect(host=u.hostname or "127.0.0.1", port=u.port or 3306, user=user, password=pw or "",
+                               database=dbname, charset="utf8mb4", autocommit=False,
+                               connect_timeout=int(o.get("connect_timeout", 5)))
+        if self.scheme in ("mssql", "sqlserver"):
+            import pyodbc
+            drv = o.get("driver", "ODBC Driver 18 for SQL Server")
+            cs = "DRIVER={%s};SERVER=%s,%d;DATABASE=%s;UID=%s;PWD=%s;Encrypt=%s;TrustServerCertificate=%s" % (
+                drv, u.hostname or "127.0.0.1", u.port or 1433, dbname, user, pw or "",
+                o.get("encrypt", "yes"), o.get("trust_server_certificate", "no"))
+            return pyodbc.connect(cs, autocommit=False, timeout=int(o.get("connect_timeout", 5)))
+        if self.scheme == "oracle":
+            import oracledb
+            return oracledb.connect(user=user, password=pw, dsn="%s:%d/%s" % (u.hostname or "127.0.0.1",
+                                                                              u.port or 1521, dbname))
+        raise ValueError("unsupported database URL scheme %r" % self.scheme)
+
+    def _forget(self):
+        # after fork, in the child: drop the inherited connection without closing it (closing would send
+        # a goodbye on the socket the parent still uses); the next query opens a fresh one
+        h = getattr(self._tl, "h", None)
+        self._inherited = h.c if h is not None else None
+        self._tl = threading.local()
+        self._cv = threading.Condition()  # the parent's may have been held by a thread that does not exist here
+        self._held = set()
+
+    def _connect(self):
+        if time.monotonic() < self._down_until:  # the server just refused or timed out: don't make
+            raise Unavailable("database unavailable (recent connect failure)")  # every request wait for it
+        try:
+            return self._open()
+        except (ImportError, ValueError):  # the driver is not installed, or the URL names no database we know
+            raise
+        except Exception as e:
+            self._down_until = time.monotonic() + FAIL_FAST_SECONDS
+            raise Unavailable("cannot connect to the database: %s" % (str(e).strip() or type(e).__name__)) from e
+
+    def _conn(self):
+        """-> this thread's connection, opened on first use. With max_connections the caller must call
+        _release() when done: between uses another thread may take the connection over."""
+        tl = self._tl
+        h = getattr(tl, "h", None)
+        if h is None:
+            h = tl.h = _Held()
+            tl.depth = 0
+        if not self._max:
+            c = h.c
+            if c is None or getattr(c, "broken", False):
+                if c is not None:
+                    with contextlib.suppress(Exception):
+                        c.close()
+                    h.c = None
+                c = h.c = self._connect()
+                tl.depth = 0
+            return c
+        with self._cv:
+            if h.c is not None and getattr(h.c, "broken", False):
+                with contextlib.suppress(Exception):
+                    h.c.close()
+                h.c = None
+                self._held.discard(h)
+            end = time.monotonic() + self._wait
+            while h.c is None:
+                if len(self._held) < self._max:
+                    self._held.add(h)  # reserves the place; the connection is opened below, outside the lock
+                    break
+                v = next((v for v in self._held if not v.busy or not v.thread.is_alive()), None)
+                if v is not None:  # an idle connection, or one whose thread ended: take it over
+                    self._held.discard(v)
+                    self._held.add(h)
+                    c, v.c = v.c, None
+                    if v.busy and c is not None:  # its thread died in mid-use: the session state is unknown
+                        with contextlib.suppress(Exception):
+                            c.close()
+                        c = None
+                    h.c = c
+                    break
+                left = end - time.monotonic()
+                if left <= 0:
+                    raise Unavailable("no free database connection after %g s (max_connections=%d)"
+                                        % (self._wait, self._max))
+                self._cv.wait(left)
+            h.busy += 1
+            if h.c is not None:
+                return h.c
+        try:
+            h.c = self._connect()
+        except BaseException:
+            with self._cv:
+                h.busy -= 1
+                self._held.discard(h)
+                self._cv.notify()
+            raise
+        tl.depth = 0
+        return h.c
+
+    def _release(self):
+        if self._max:
+            with self._cv:
+                h = self._tl.h
+                h.busy -= 1
+                if not h.busy:
+                    self._cv.notify()
+
+    @contextlib.contextmanager
+    def _pin(self):
+        """keep this thread on one connection for the block: session state (locks, PRAGMAs) lives on it"""
+        self._conn()
+        try:
+            yield
+        finally:
+            self._release()
+
+    def close(self) -> None:
+        h = getattr(self._tl, "h", None)
+        if h is not None and h.c is not None:
+            with self._cv:
+                with contextlib.suppress(Exception):
+                    h.c.close()
+                h.c = None
+                if not h.busy:  # in use: the place stays reserved for the reconnect
+                    self._held.discard(h)
+                    self._cv.notify()
+
+    # -- execution ------------------------------------------------------------
+    @property
+    def _explicit_tx(self):
+        """Postgres and SQLite run in autocommit mode and get explicit BEGIN/COMMIT; DB-API drivers
+        for MySQL, SQL Server and Oracle keep an implicit transaction that we commit per statement."""
+        return self.scheme in ("postgresql", "postgres", "sqlite")
+
+    def _execute(self, sql, params=()):
+        """run SQL with the database's own placeholders and a list of values -> Result"""
+        c = self._conn()
+        try:
+            cur = c.cursor()
+            try:
+                cur.execute(sql, list(params))
+                pr = getattr(cur, "pgresult", None)
+                if pr is not None:  # psycopg: its description builds a Column object per column on every access
+                    names = [pr.fname(i).decode() for i in range(pr.nfields)]
+                else:
+                    names = [d[0].lower() if self.scheme == "oracle" else d[0] for d in cur.description or ()]
+                rows = [list(r) for r in cur.fetchall()] if names else []
+                res = Result(names, rows, cur.rowcount, getattr(cur, "lastrowid", None))
+            except Exception as e:
+                if getattr(self._tl, "depth", 0) == 0 and not self._explicit_tx:
+                    with contextlib.suppress(Exception):
+                        c.rollback()
+                if _is_disconnect(e):
+                    self.close()  # reconnect on next use
+                    raise Unavailable(str(e)) from None
+                # psycopg appends DETAIL and CONTEXT lines to str(e): keep the server's one-line message
+                raise _classify(getattr(getattr(e, "diag", None), "message_primary", None) or str(e), e) from None
+            finally:
+                with contextlib.suppress(Exception):
+                    cur.close()
+            if getattr(self._tl, "depth", 0) == 0 and not self._explicit_tx:
+                c.commit()  # outside a transaction every statement commits by itself
+            return res
+        finally:
+            self._release()
+
+    @contextlib.contextmanager
+    def transaction(self):
+        """with db.transaction(): ... commit on success, roll back on exception. Nests via savepoints."""
+        c = self._conn()
+        try:
+            depth = self._tl.depth
+            explicit = self._explicit_tx
+            if depth == 0:
+                if explicit:
+                    self.execute_raw("BEGIN")
+            else:
+                self.execute_raw(self.dialect.savepoint("sp%d" % depth))
+            self._tl.depth = depth + 1
+            try:
+                yield self
+            except BaseException:
+                self._tl.depth = depth
+                if depth == 0:
+                    with contextlib.suppress(Exception):  # a dead connection has nothing to roll back
+                        self.execute_raw("ROLLBACK") if explicit else c.rollback()
+                else:
+                    self.execute_raw(self.dialect.rollback_to("sp%d" % depth))
+                raise
+            self._tl.depth = depth
+            if depth == 0:
+                self.execute_raw("COMMIT") if explicit else c.commit()
+            else:
+                rel = self.dialect.release("sp%d" % depth)
+                if rel:
+                    self.execute_raw(rel)
+        finally:
+            self._release()
+
+    def bind(self, *models: "type[Model]") -> None:
+        """make these models (and their many-to-many link tables) use this database: db.bind(Author, Book).
+        A model uses one database at a time: binding it again moves it. Bind at startup, before requests."""
+        for m in models:
+            if not (isinstance(m, type) and issubclass(m, Model)):
+                raise TypeError("bind() takes model classes: db.bind(Author, Book), not %r" % (m,))
+        for m in _with_links(models):
+            m._meta.db = self
+        self.models += [m for m in models if m not in self.models]
+
+    def sql(self, text: "str | dict[str, str]", **params: typing.Any) -> "SQL":
+        """native SQL with :name parameters -> a statement, run by .all(), .first(), .one(), .scalar() or .run():
+        db.sql("SELECT * FROM books WHERE author_id = :a AND price < :p", a=ann, p=20).all(). Every value is
+        sent bound, never pasted into the SQL. A model instance stands for its primary key; a list or tuple
+        expands to one parameter per item, for IN (:ids); ident("name") gives a checked, quoted table or
+        column name; a sql(...) fragment is put in as it is. Pass a dict for SQL that differs per database:
+        db.sql({"postgresql": "...", "*": "..."})."""
+        return SQL(text, params, self)
+
+    @contextlib.contextmanager
+    def connection(self):
+        """with db.connection() as raw: the driver's own connection, for what nothing here covers (COPY, LISTEN,
+        bulk loaders). It is this thread's connection, so it is inside the current transaction. Outside
+        db.transaction(), committing is yours on MySQL, SQL Server and Oracle."""
+        c = self._conn()
+        try:
+            yield c
+        finally:
+            self._release()
+
+    def table(self, name: str) -> "Query[dict[str, typing.Any]]":
+        """a query on a table by name, for what no model covers: db.table("books b").where(...).all() gives
+        dicts. The same Query as Book.where(...): where, order, limit, select, group, having, join; update,
+        delete, insert and upsert write."""
+        _ref(self.dialect, name, True)
+        return Query(None, self, name)
+
+    def execute_raw(self, sql):
+        c = self._conn()
+        try:
+            cur = c.cursor()
+            cur.execute(sql)
+            cur.close()
+        finally:
+            self._release()
+
+
+def _dicts(res):
+    if len(set(res.columns)) != len(res.columns):
+        raise ValueError("two result columns are named alike: give them aliases (AS ...)")
+    return [dict(zip(res.columns, r)) for r in res.rows]
+
+
+def _is_disconnect(e):
+    return isinstance(e, (OSError, ConnectionError)) or type(e).__name__ in ("OperationalError", "InterfaceError") and any(
+        w in str(e).lower() for w in ("lost connection", "gone away", "closed", "broken pipe", "not connected",
+                                      "communication link", "end-of-file"))
+
+
+def _classify(msg, orig=None):
+    m = msg.lower()
+    if orig is not None and type(orig).__name__ == "IntegrityError" or any(w in m for w in (
+            "unique", "duplicate", "foreign key", "violates", "not null", "not-null", "constraint", "cannot insert the value null")):
+        return Conflict(msg)
+    return DbError(msg)
+
+
+_QUOTED = re.compile(r"""('(?:[^']|'')*'|"(?:[^"]|"")*")""")
+_NAMED = re.compile(r"(?<![:\w]):([A-Za-z_]\w*)")  # :name, but not a PostgreSQL ::cast or Oracle's :1
+
+
+_parsed = {}  # SQL text -> its parts, shared by every database: the same few statements run again and again
+
+
+def _parse_named(sql):
+    """SQL with :name parameters -> [(text, name or None)]. Quoted strings and identifiers are kept as they are."""
+    out = []
+    for part in _QUOTED.split(sql):
+        if part[:1] in ("'", '"'):
+            out.append((part, None))
+            continue
+        pos = 0
+        for m in _NAMED.finditer(part):
+            out.append((part[pos:m.start()], m.group(1)))
+            pos = m.end()
+        out.append((part[pos:], None))
+    return out
+
+
+def _db(db, model=None):
+    """the database to use: the one given, else the one the model is bound to"""
+    db = db or (model._meta.db if model is not None else None)
+    if db is None:
+        if model is None:
+            raise RuntimeError("no database given")
+        raise RuntimeError("%s is not bound to a database: call db.bind(%s)" % (model.__name__, model.__name__))
+    return db
+
+
+# what Database hands out is defined in modules that need Database themselves: they load here, last.
+# model comes first: it pulls in expr and query once its own classes exist.
+from .model import Model, _with_links  # noqa: E402, I001
+from .expr import SQL, _ref  # noqa: E402
+from .query import Query  # noqa: E402

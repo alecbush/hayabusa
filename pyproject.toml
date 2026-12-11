@@ -28,10 +28,11 @@ oracle = ["oracledb"]
 hayabusa = "hayabusa.cli:main"
 
 [tool.setuptools]
-packages = ["hayabusa"]
+packages = ["hayabusa", "hayabusa.db"]
 
 [tool.setuptools.package-data]
 hayabusa = ["skill/*.md"]
+"hayabusa.db" = ["py.typed"]
 
 [tool.setuptools.dynamic]
 version = {attr = "hayabusa.__version__"}
