@@ -28,6 +28,7 @@
 
 ### Fixed
 
+- **`workers=2` or more crashed at startup on macOS** (`Protocol not supported`): macOS defines `SOCK_SEQPACKET` but refuses it on Unix sockets. The relay between workers now falls back to the stream version that Windows uses.
 - A worker whose handler blocks prints every thread's stack before the watchdog kills it, and workers exit when the master has died.
 
 ## 0.1.0
