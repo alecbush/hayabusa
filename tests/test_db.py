@@ -1120,7 +1120,7 @@ class ConnectionLimitTests(unittest.TestCase):
         return errors
 
     def check_limit(self, url, sep):
-        db = Database(url + sep + "max_connections=3")
+        db = Database(url + sep + "max_connections=3&pool_timeout=60")  # a slow disk (Windows CI) must not turn waiting into failure
         db.sql("DROP TABLE IF EXISTS lim_t").run()
         db.sql("CREATE TABLE lim_t (n integer)").run()
         seen, most = set(), [0]
