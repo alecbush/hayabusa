@@ -33,7 +33,7 @@
 
 ### Known issues
 
-- **Windows: a worker can stall in `accept()`.** With spawned workers sharing one listening socket, a worker's `accept()` sometimes blocks instead of raising `BlockingIOError`. Its loop then stops until the watchdog kills it, and the connections it held are reset. It shows up as an intermittent failure of `test_threaded_handlers_do_not_block_the_worker` in CI (about one run in three) and is not new in this release. Linux and macOS fork their workers and are not affected.
+- **Windows: a worker can stall in `accept()`.** With spawned workers sharing one listening socket, a worker's `accept()` sometimes blocks instead of raising `BlockingIOError`. Its loop then stops until the watchdog kills it, and the connections it held are reset. It shows up as an intermittent failure of `test_threaded_handlers_do_not_block_the_worker` in CI (about one run in two) and is not new in this release. Linux and macOS fork their workers and are not affected.
 
 ## 0.1.0
 
