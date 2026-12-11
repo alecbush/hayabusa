@@ -640,7 +640,12 @@ class ServerTests(unittest.TestCase):
 
     def test_threaded_handlers_do_not_block_the_worker(self):
         results, t0 = [], time.time()
-        ts = [threading.Thread(target=lambda: results.append(self.get("/slow?t=1"))) for _ in range(8)]
+        def one():
+            try:
+                results.append(self.get("/slow?t=1"))
+            except Exception as e:  # keep it: a lost request must say why
+                results.append(repr(e))
+        ts = [threading.Thread(target=one) for _ in range(8)]
         for t in ts:
             t.start()
         time.sleep(0.3)
