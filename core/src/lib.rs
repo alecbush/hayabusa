@@ -15,7 +15,7 @@
 //! Raises what recv()/send() would: BlockingIOError, InterruptedError, OSError.
 use pyo3::exceptions::{PyOSError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyBytes, PyInt, PyString};
 use std::io::{ErrorKind, Read, Write};
 use std::mem::ManuallyDrop;
 use std::net::TcpStream;
@@ -183,10 +183,47 @@ fn unmask<'py>(py: Python<'py>, mask: &[u8], data: &[u8]) -> PyResult<Bound<'py,
     })
 }
 
+/// Escape `v` for HTML text and quoted attributes: `str(v)` with & < > " ' replaced. An int skips the scan.
+/// The same text as hayabusa.templates._e, which stays the fallback.
+#[pyfunction]
+fn escape<'py>(v: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    let py = v.py();
+    let text = if v.is_exact_instance_of::<PyString>() { v.clone() } else { v.str()?.into_any() };
+    if v.is_exact_instance_of::<PyInt>() {
+        return Ok(text);
+    }
+    let s = text.cast::<PyString>()?;
+    let Ok(rs) = s.to_str() else {
+        // a lone surrogate: Python can hold it, Rust's str cannot, so do what the Python version does
+        let mut t = text.clone();
+        for (from, to) in [("&", "&amp;"), ("<", "&lt;"), (">", "&gt;"), ("\"", "&quot;"), ("'", "&#x27;")] {
+            t = t.call_method1("replace", (from, to))?;
+        }
+        return Ok(t);
+    };
+    let Some(first) = rs.bytes().position(|b| matches!(b, b'&' | b'<' | b'>' | b'"' | b'\'')) else {
+        return Ok(text);
+    };
+    let mut out = String::with_capacity(rs.len() + 16);
+    out.push_str(&rs[..first]);
+    for c in rs[first..].chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            c => out.push(c),
+        }
+    }
+    Ok(PyString::new(py, &out).into_any())
+}
+
 #[pymodule]
 fn hayabusa_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Fast>()?;
-    m.add_function(wrap_pyfunction!(unmask, m)?)
+    m.add_function(wrap_pyfunction!(unmask, m)?)?;
+    m.add_function(wrap_pyfunction!(escape, m)?)
 }
 
 #[cfg(test)]

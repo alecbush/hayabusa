@@ -43,11 +43,13 @@ So WebSocket upgrades, chunked uploads, pipelined requests, HTTP/1.0, large uplo
 
 The core also provides `unmask(key, data)`, the XOR that undoes the masking of a WebSocket frame. The Python loop calls it for every frame it reads. It is 7 times faster than the Python version at every size (32 bytes: 0.06 µs against 0.42 µs; 64 KB: 24 µs against 172 µs). Without the core the same function runs in Python.
 
+It also provides `escape(value)`, the HTML escaping that templates apply to every `{{ }}` value. It returns the same text as the Python version, 2 to 4 times faster per value, and takes the 20-row table of the template benchmark from 7.5 to 5.6 µs to render. Without the core the Python version runs.
+
 ## How it is checked
 
 - Every test suite runs twice, with the core and with `HAYABUSA_CORE=0`.
 - The parser fuzzer (`tests/fuzz_parser.py`) sends each generated input through the core and through the Python parser alone, and fails on any difference in the response, the requests seen by the app, or the decision to close.
-- The core's own rule for "plain" and `unmask` have unit tests: `cd core && cargo test`. `tests/test_ws.py` checks that the core's `unmask` and the Python one agree on random inputs.
+- The core's own rule for "plain" and `unmask` have unit tests: `cd core && cargo test`. `tests/test_ws.py` checks that the core's `unmask` and the Python one agree on random inputs, and `tests/test_app.py` does the same for `escape`, including lone surrogates and objects with their own `__str__`.
 
 ## Limits
 

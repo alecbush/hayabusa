@@ -54,7 +54,14 @@ def _json(v):
     return json.dumps(v).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
 
 
-_e.json = _json  # reached as _e.json: no extra name to set on every render
+
+try:  # the Rust core's escape() gives the same text faster; HAYABUSA_CORE=0 turns it off, as in the server
+    if os.environ.get("HAYABUSA_CORE") == "0":
+        raise ImportError
+    from hayabusa_core import escape as _e_native
+except ImportError:
+    _e_native = None
+_escape = _e_native or _e  # the one compiled templates call as _e
 
 
 def template(src, name="template"):
@@ -78,7 +85,7 @@ def template(src, name="template"):
             if raw:
                 x = x[1:]
             m = _PIPE.search(x)
-            run.append((True, "_e.json(%s)" % x[:m.start()] if m else ("str(%s)" if raw else "_e(%s)") % x))
+            run.append((True, "_ejson(%s)" % x[:m.start()] if m else ("str(%s)" if raw else "_e(%s)") % x))
         elif tok.startswith("{%"):
             flush()
             s = tok[2:-2].strip()
@@ -108,13 +115,13 @@ def template(src, name="template"):
         # of exec(); values with names a parameter cannot have fall back to exec()
         names = tuple(ctx)
         fn = fns.get(names)
-        if fn is None and len(fns) < 64 and all(n.isidentifier() and not keyword.iskeyword(n) and n != "_e" for n in names):
-            g = {"_e": _e, "__builtins__": builtins}
+        if fn is None and len(fns) < 64 and all(n.isidentifier() and not keyword.iskeyword(n) and n not in ("_e", "_ejson") for n in names):
+            g = {"_e": _escape, "_ejson": _json, "__builtins__": builtins}
             exec(compile("def _t(%s):%s" % (", ".join(names), body), "<%s>" % name, "exec"), g)
             fn = fns[names] = g["_t"]
         if fn is not None:
             return fn(**ctx)
-        ctx["_e"] = _e
+        ctx["_e"], ctx["_ejson"] = _escape, _json
         exec(code, ctx)
         return "".join(ctx["_o"])
     return render

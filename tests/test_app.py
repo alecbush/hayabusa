@@ -94,6 +94,38 @@ class TemplateTests(unittest.TestCase):
         self.assertIn("<title>Site</title>", self.t.render("base.html"))  # reload off: compiled once
 
 
+class EscapeTests(unittest.TestCase):
+    """the Rust core's escape() must give the same text as the Python _e for every value"""
+
+    def test_core_equals_python(self):
+        import enum
+        import random
+
+        from hayabusa import templates
+        if templates._e_native is None:
+            self.skipTest("hayabusa-core is not installed or HAYABUSA_CORE=0")
+
+        class Color(enum.IntEnum):
+            RED = 1
+
+        class Loud(str):
+            def __str__(self):
+                return "<LOUD>"
+
+        class Obj:
+            def __str__(self):
+                return "<obj & 'x'>"
+
+        values = [0, -5, 10 ** 30, True, None, 1.5, float("nan"), Color.RED, Loud("q"), Obj(), b"b<", [1, "<"],
+                  "", "plain", "a&b", "<>", '"', "'", "&amp;", "é<ü", "日本&語", "\U0001f600<", "a\ud800<", "\ud800",
+                  "x" * 10000 + "<", "&" * 1000]
+        rnd = random.Random(2)
+        alphabet = "ab&<>\"' é日\U0001f600"
+        values += ["".join(rnd.choice(alphabet) for _ in range(rnd.randrange(40))) for _ in range(500)]
+        for v in values:
+            self.assertEqual(templates._e_native(v), templates._e(v), repr(v))
+
+
 class AppTests(unittest.TestCase):
     """in-process, through app.request()"""
 
