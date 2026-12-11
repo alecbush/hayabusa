@@ -62,7 +62,7 @@ __all__ = ["Database", "Model", "col", "ref", "many", "fn", "sql", "ident", "Que
            "AlterColumn", "RenameTable", "DropTable", "AddIndex", "CreateTables", "RunSQL", "RebuildTable",
            "upgrade", "downgrade", "DropIndex", "RunPython", "table", "make_migration",
            "TableExists", "ColumnExists", "SQLCheck", "Not", "PreconditionFailed",
-           "ValidationError", "DoesNotExist", "MultipleObjectsReturned",
+           "ValidationError", "DoesNotExist", "MultipleObjectsReturned", "NotLoaded",
            "IntegrityError", "DatabaseError"]
 
 
@@ -72,6 +72,10 @@ class DatabaseError(Exception):
 
 class IntegrityError(DatabaseError):
     """unique, foreign key, not-null or check constraint violated"""
+
+
+class NotLoaded(DatabaseError):
+    """book.author was read, and the query that gave the book did not load it: add include(Book.author)"""
 
 
 class DoesNotExist(Exception):
@@ -1195,11 +1199,17 @@ class _ForwardDescriptor:
     def __get__(self, obj, owner):
         if obj is None:
             return self.f.col
-        cache = obj.__dict__.setdefault("_cache", {})
+        d = obj.__dict__
+        cache = d.setdefault("_cache", {})
         name = self.f.name
         if name not in cache:
-            fk = obj.__dict__.get(self.f.attr)
-            cache[name] = None if fk is None else Query(self.f.target, obj._db).get(fk)
+            fk = d.get(self.f.attr)
+            if fk is None:
+                return None
+            if not d.get("_lazy"):  # no query hides behind an attribute: a loop over books would run one each
+                raise NotLoaded("%s.%s is not loaded: add .include(%s.%s) to the query, or .lazy() to load on "
+                                "access" % (owner.__name__, name, owner.__name__, name))
+            cache[name] = Query(self.f.target, obj._db).lazy().get(fk)
         return cache[name]
 
     def __set__(self, obj, value):
@@ -1432,6 +1442,15 @@ class Model:
         if kw:
             raise TypeError("%s has no field(s) %s" % (type(self).__name__, ", ".join(sorted(kw))))
 
+    def __setattr__(self, name, value):
+        f = self._meta.by_name.get(name)
+        if f is not None:  # remembered, so that save() writes this column and no other
+            d = self.__dict__
+            d.setdefault("_dirty", set()).add(f.attr)
+            if name == f.attr and "_cache" in d:
+                d["_cache"].pop(f.name, None)  # book.author_id = 3: the author loaded before is not it
+        object.__setattr__(self, name, value)
+
     @property
     def pk(self):
         return self.__dict__.get(self._meta.pk.attr)
@@ -1451,10 +1470,11 @@ class Model:
 
     as_dict = to_dict
 
-    def full_clean(self):
+    def full_clean(self, fields=None):
+        """check and normalize the values (all, or these fields); ValidationError names every bad one"""
         errors = {}
         d = self.__dict__
-        for f in self._meta.fields:
+        for f in self._meta.fields if fields is None else fields:
             v = d.get(f.attr)
             if v is None:
                 if not f.null and not isinstance(f, AutoField):
@@ -1473,18 +1493,24 @@ class Model:
             if isinstance(f, DateTime) and (f.auto_now or (f.auto_now_add and not self._saved)):
                 self.__dict__[f.attr] = now if f.tz else now.replace(tzinfo=None)
 
-    def save(self, db=None, update_fields=None):
+    def save(self, db=None):
+        """insert a new row, or update the columns changed since the row was loaded: two requests that edit
+        different columns of one row both keep their change. (A JSON value may change in place, so it is always
+        written.) -> self"""
         db = _db(db or self._db, type(self))
         meta = self._meta
         d = self.__dict__
         self._fill_auto()
-        self.full_clean()
         if self._saved and self.pk is not None:
-            fields = [f for f in meta.fields if not f.primary_key and (update_fields is None or f.name in update_fields
-                                                                          or f.attr in update_fields)]
+            dirty = d.get("_dirty", ())
+            fields = [f for f in meta.fields if not f.primary_key and (
+                f.attr in dirty or f.kind == "json" and f.attr in d or isinstance(f, DateTime) and f.auto_now)]
+            self.full_clean(fields)
             Query(meta.model, db).where(meta.pk.col == self.pk)._update_values({f: d[f.attr] for f in fields})
         else:
+            self.full_clean()
             _insert(db, meta, [self])
+        d.pop("_dirty", None)
         d["_db"] = db
         d["_saved"] = True
         return self
@@ -1499,6 +1525,7 @@ class Model:
         fresh = Query(self._meta.model, self._db).get(self.pk)
         self.__dict__.update({k: v for k, v in fresh.__dict__.items() if not k.startswith("_")})
         self.__dict__.pop("_cache", None)
+        self.__dict__.pop("_dirty", None)
         return self
 
 
@@ -1573,6 +1600,7 @@ def _insert(db, meta, objs):
             if d.get(pk.attr) is None:
                 d[pk.attr] = pk.to_python(db._execute("SELECT %s FROM %s WHERE ROWID = :1" % (ret, table),
                                                      [res.lastrowid]).rows[0][0])
+        d.pop("_dirty", None)
         d["_db"] = db
         d["_saved"] = True
 
@@ -2178,7 +2206,7 @@ class Query:
     _select = None      # (columns, named columns) once select() was called
     _limit = None
     _offset = 0
-    _distinct = _every = False
+    _distinct = _every = _lazy = False
     _cache = None       # rows loaded ahead by include(), for author.books
     _related = None     # (foreign key, parent) of author.books: create() fills the key in
 
@@ -2270,6 +2298,11 @@ class Query:
 
     def left_join(self, table, on):
         return self.join(table, on, "LEFT JOIN")
+
+    def lazy(self):
+        """let the rows of this query load a related row when it is first read (book.author): one query each,
+        which is fine for one row and slow in a loop over many"""
+        return self._clone(_lazy=True)
 
     def include(self, *relations):
         """load related rows with the query: include(Book.author) joins the author in; include(Author.books)
@@ -2502,6 +2535,9 @@ class Query:
                 out.append(obj)
         if after and out:
             self._load_many(out, after)
+        if self._lazy:
+            for o in out:
+                o.__dict__["_lazy"] = True
         return out
 
     def _load_many(self, objs, names):
@@ -2635,7 +2671,8 @@ class Query:
     def upsert(self, values, /, *, conflict, update=None):
         """one statement: insert the row, or update the row that is already there. conflict names the columns
         of a unique key that decide "already there"; update names the columns a match changes (default: those
-        given, except the conflict columns; () changes none).
+        given, except the conflict columns; () changes none). A model checks that the conflict columns are a
+        unique key of it: the primary key, a unique column, or a __unique_together__ group.
         Author.upsert({"email": e, "name": n}, conflict=[Author.email]) -> the row as it is now.
         db.table("tags").upsert({"name": "a"}, conflict=["name"]) -> the number of rows written."""
         db = self.db
@@ -2652,6 +2689,11 @@ class Query:
         model = self.model
         meta = model._meta
         on = [self._field(c) for c in conflict]
+        key = {f.attr for f in on}
+        if not (key == {meta.pk.attr} or len(on) == 1 and on[0].unique
+                or any(key == {meta.by_name[n].attr for n in g} for g in meta.unique_together)):
+            raise ValueError("upsert: %s has no unique key on (%s): the database could not tell which row is "
+                             "already there" % (model.__name__, ", ".join(f.name for f in on)))
         obj = model(**values)
         obj._fill_auto()
         obj.full_clean()

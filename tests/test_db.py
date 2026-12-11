@@ -13,7 +13,7 @@ from hayabusa.db import (
     _applied, _AppliedMigration, _Compiler, AlterColumn, apply_migrations, AutoField, col, ColumnExists,
     create_table_sql, CreateTables, Database, DatabaseError, diff, DoesNotExist, downgrade, drop_tables, DropColumn,
     DropTable, fn, ident, Int, IntegrityError, make_migration, many, migrate, Migration, Model, MSSQLDialect,
-    MultipleObjectsReturned, MySQLDialect, Not, OracleDialect, PostgresDialect, PreconditionFailed, Query, ref,
+    MultipleObjectsReturned, MySQLDialect, Not, NotLoaded, OracleDialect, PostgresDialect, PreconditionFailed, Query, ref,
     RenameColumn, RenameTable, RunPython, RunSQL, sql, SQLCheck, SQLiteDialect, table, TableExists, upgrade,
     ValidationError,
 )
@@ -281,6 +281,38 @@ class Suite:
         with self.assertRaises(Book.DoesNotExist):
             Book.get(b.id)
 
+    def test_save_writes_only_what_changed(self):
+        mine, theirs = Book.get(self.b1.id), Book.get(self.b1.id)          # two requests load the same row
+        mine.title = "Mine"
+        theirs.pages = 555
+        theirs.tags.append("y")                        # changed in place: a JSON value is always written
+        mine.save()
+        theirs.save()
+        got = Book.get(self.b1.id)
+        self.assertEqual((got.title, got.pages, got.tags), ("Mine", 555, ["x", "y"]))   # neither overwrote the other
+        self.assertGreater(got.updated, self.b1.updated)                   # auto_now still moves
+        sent = []
+        run, self.db._execute = self.db._execute, lambda sql, params=(): sent.append(sql) or run(sql, params)
+        try:
+            got.author = self.bob
+            got.save()
+            Author.get(self.ann.id).save()             # nothing changed, nothing to keep current: no UPDATE
+        finally:
+            del self.db._execute
+        updates = [x for x in sent if x.startswith("UPDATE")]
+        self.assertEqual(len(updates), 1)
+        self.assertIn("author_id", updates[0])
+        self.assertNotIn("title", updates[0])
+        part = self.db.sql("SELECT id, pages FROM books WHERE id = :id", id=self.b1.id).as_(Book).one()
+        part.pages = 9
+        part.save()                                    # a row loaded in part saves what it changed
+        with self.assertRaises(AttributeError):
+            part.title
+        self.assertEqual((Book.get(self.b1.id).pages, Book.get(self.b1.id).title), (9, "Mine"))
+        with self.assertRaises(ValidationError):
+            got.pages = "many"
+            got.save()
+
     def test_validation(self):
         with self.assertRaises(ValidationError) as e:
             Book(title="x" * 201, price="abc", author=self.ann).save()
@@ -442,8 +474,18 @@ class Suite:
 
     def test_relations(self):
         b = Book.get(self.b1.id)
-        self.assertEqual(b.author.name, "Ann")         # lazy load
         self.assertEqual(b.author_id, self.ann.id)
+        with self.assertRaisesRegex(NotLoaded, r"add \.include\(Book\.author\)"):
+            b.author                                   # no query hides behind an attribute
+        self.assertFalse(hasattr(b, "nope"))
+        self.assertEqual(Book.where().include(Book.author).get(self.b1.id).author.name, "Ann")
+        b = Book.where().lazy().get(self.b1.id)        # asked for: loads on access, and so do the rows it loads
+        self.assertEqual((b.author.name, b.author.publisher.name), ("Ann", "Acme"))
+        self.assertIsNone(Author.get(self.bob.id).publisher)               # no key: None without a query
+        b.author_id = self.bob.id
+        self.assertEqual(b.author.name, "Bob")         # the key changed: not the author loaded before
+        new = Book(title="n", author=self.ann)
+        self.assertIs(new.author, self.ann)            # what was assigned is there
         self.assertEqual(titles(self.ann.books), ["Go 100%", "Rust_book"])
         self.assertEqual(titles(self.ann.books.where(Book.pages > 100)), ["Rust_book"])
         self.ann.books.create(title="New", price=1)
@@ -914,6 +956,9 @@ class Suite:
             A.upsert({"email": "d@x.io", "name": "D"}, conflict=["nope"])
         with self.assertRaises(ValueError):
             A.upsert({"email": "d@x.io", "name": "D"}, conflict=[Book.title])
+        with self.assertRaisesRegex(ValueError, "no unique key"):
+            A.upsert({"email": "d@x.io", "name": "D"}, conflict=[A.name])               # name is not unique
+        self.assertEqual(A.upsert({"id": c.pk, "email": "cy@x.io", "name": "Cy 2"}, conflict=[A.id]).name, "Cy 2")
         lab = Label.upsert({"name": "py"}, conflict=[Label.name])
         self.assertEqual(Label.upsert({"name": "py"}, conflict=[Label.name]).pk, lab.pk)   # nothing to update
 
