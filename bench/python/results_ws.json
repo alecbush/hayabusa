@@ -6,19 +6,19 @@
    "framework": "hayabusa",
    "server": "built in",
    "echo": {
-    "rate": 200977,
-    "p99": 0.659,
+    "rate": 219410,
+    "p99": 0.672,
     "late": 0
    },
    "room": {
     "1": {
-     "rate": 1166888,
-     "p99": 1.803,
+     "rate": 1213012,
+     "p99": 1.716,
      "late": 0
     },
     "2": {
-     "rate": 1491556,
-     "p99": 1.499,
+     "rate": 1565764,
+     "p99": 1.572,
      "late": 0
     }
    }
@@ -27,14 +27,14 @@
    "framework": "django channels",
    "server": "uvicorn",
    "echo": {
-    "rate": 25212,
-    "p99": 5.438,
+    "rate": 20489,
+    "p99": 8.323,
     "late": 0
    },
    "room": {
     "1": {
-     "rate": 5966,
-     "p99": 243.504,
+     "rate": 7182,
+     "p99": 200.893,
      "late": 0
     }
    }
@@ -43,14 +43,14 @@
    "framework": "fastapi",
    "server": "uvicorn",
    "echo": {
-    "rate": 96724,
-    "p99": 1.739,
+    "rate": 86082,
+    "p99": 1.913,
     "late": 0
    },
    "room": {
     "1": {
-     "rate": 297720,
-     "p99": 6.499,
+     "rate": 298693,
+     "p99": 6.405,
      "late": 0
     }
    }
@@ -59,14 +59,14 @@
    "framework": "starlette",
    "server": "uvicorn",
    "echo": {
-    "rate": 107476,
-    "p99": 1.5,
+    "rate": 89669,
+    "p99": 1.944,
     "late": 0
    },
    "room": {
     "1": {
-     "rate": 289107,
-     "p99": 6.794,
+     "rate": 299594,
+     "p99": 6.43,
      "late": 0
     }
    }
@@ -75,14 +75,14 @@
    "framework": "litestar",
    "server": "uvicorn",
    "echo": {
-    "rate": 88326,
-    "p99": 1.976,
+    "rate": 107452,
+    "p99": 1.55,
     "late": 0
    },
    "room": {
     "1": {
-     "rate": 285744,
-     "p99": 6.995,
+     "rate": 294144,
+     "p99": 6.55,
      "late": 0
     }
    }
@@ -91,14 +91,14 @@
    "framework": "blacksheep",
    "server": "uvicorn",
    "echo": {
-    "rate": 110538,
-    "p99": 1.508,
+    "rate": 91320,
+    "p99": 1.801,
     "late": 0
    },
    "room": {
     "1": {
-     "rate": 321068,
-     "p99": 6.035,
+     "rate": 325691,
+     "p99": 5.878,
      "late": 0
     }
    }
@@ -107,14 +107,14 @@
    "framework": "sanic",
    "server": "built in",
    "echo": {
-    "rate": 50236,
-    "p99": 2.527,
+    "rate": 52835,
+    "p99": 2.695,
     "late": 0
    },
    "room": {
     "1": {
-     "rate": 162154,
-     "p99": 9.656,
+     "rate": 169401,
+     "p99": 10.241,
      "late": 0
     }
    }
@@ -123,14 +123,14 @@
    "framework": "aiohttp",
    "server": "gunicorn uvloop worker",
    "echo": {
-    "rate": 187893,
-    "p99": 0.953,
+    "rate": 192954,
+    "p99": 0.938,
     "late": 0
    },
    "room": {
     "1": {
-     "rate": 742099,
-     "p99": 2.66,
+     "rate": 738012,
+     "p99": 2.87,
      "late": 0
     }
    }
@@ -139,15 +139,15 @@
    "framework": "tornado",
    "server": "built in",
    "echo": {
-    "rate": 35953,
-    "p99": 32.733,
+    "rate": 38187,
+    "p99": 41.255,
     "late": 0
    },
    "room": {
     "1": {
-     "rate": 24592,
-     "p99": 3.162,
-     "late": 276
+     "rate": 25826,
+     "p99": 3.078,
+     "late": 212
     }
    }
   },
@@ -155,14 +155,14 @@
    "framework": "socketify",
    "server": "built in (C++)",
    "echo": {
-    "rate": 120512,
-    "p99": 0.993,
+    "rate": 121210,
+    "p99": 1.18,
     "late": 0
    },
    "room": {
     "1": {
-     "rate": 1342832,
-     "p99": 1.572,
+     "rate": 1340998,
+     "p99": 1.685,
      "late": 0
     }
    }
