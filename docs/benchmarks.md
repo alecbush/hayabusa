@@ -1,16 +1,16 @@
 # Benchmarks
 
-Three benchmarks compare Hayabusa with other Python web frameworks: small HTTP routes, routes that query PostgreSQL, and WebSockets. The numbers come from one run of each, all three on the same shared virtual machine within a few hours. Its speed changes from hour to hour, and machines of the same kind differ: between two runs of the HTTP benchmark most rows moved by less than 15% and a few by far more (Flask on granian went from 17,478 to 27,980 requests per second on plain text), and on another machine of this kind most other frameworks were 20 to 35% faster on plain text than in the table below. Compare rows within a table, not across tables and not with numbers from elsewhere. Treat them as a ranking for these workloads, not as a promise for yours, and rerun them on your own hardware.
+Three benchmarks compare Hayabusa with other Python web frameworks: small HTTP routes, routes that query PostgreSQL, and WebSockets. The numbers come from one run of each, all three on the same shared virtual machine within a few hours (the HTTP table last). Its speed changes from hour to hour, and machines of the same kind differ: between two runs of the HTTP benchmark on this machine most rows moved by less than 15% and a few by far more (Falcon on granian went from 60,612 to 91,467 requests per second on plain text, Bottle on granian from 75,219 to 58,772), so compare rows within one table, and small gaps between frameworks mean nothing. Compare rows within a table, not across tables and not with numbers from elsewhere. Treat them as a ranking for these workloads, not as a promise for yours, and rerun them on your own hardware.
 
 ## Summary
 
-- **HTTP, with the [Rust core](rust-core.md):** Hayabusa is the fastest framework measured on all three routes: 225,721 requests per second on plain text, 202,652 on JSON and 64,435 on the template route. The next best are socketify (128,319 text, 86,252 JSON) and Falcon on granian (32,810 template).
-- **HTTP, pure Python, no dependencies:** Hayabusa is first on JSON (99,945) and on the template route (49,480). On plain text (104,997) it is second to socketify, a binding to the C++ uWebSockets server. `orjson` no longer changes its numbers.
-- **Against Django** (which ran without any middleware): about 7 times faster on text and JSON and 14 times faster on templates in pure Python; about 14 to 16 times and 18 times with the Rust core.
-- **`@threaded` handlers**, the kind that talk to a database, do 51,000 to 73,000 requests per second before the database's own time.
+- **HTTP, with the [Rust core](rust-core.md):** Hayabusa is the fastest framework measured on all three routes: 225,228 requests per second on plain text, 193,274 on JSON and 77,657 on the template route. The next best are socketify (140,332 text, 102,513 JSON and 29,559 template).
+- **HTTP, pure Python, no dependencies:** Hayabusa is first on the template route (51,105) and level with socketify, a binding to the C++ uWebSockets server, on JSON (103,297 against 102,513). On plain text (108,912) it is second to socketify (140,332). `orjson` does not change its numbers.
+- **Against Django** (which ran without any middleware, on its faster server, granian): 5 to 8 times faster on text and JSON and 12 times faster on templates in pure Python; 9 to 17 times and 18 times with the Rust core.
+- **`@threaded` handlers**, the kind that talk to a database, do 53,000 to 74,000 requests per second before the database's own time.
 - **PostgreSQL:** Hayabusa running raw SQL on psycopg is first on all three query routes (18,785 single-row reads per second against 15,249 for the fastest other framework). Its ORM does 4 to 5 times the work of Django's ORM and is ahead of the stacks that use asyncpg or psycopg directly, with no ORM.
 - **WebSockets:** Hayabusa echoes the most messages (219,410 per second against 192,954 for aiohttp). Broadcasting to rooms of 16 it delivers 1,213,012 messages per second with one worker, second to socketify (1,340,998), and 1,565,764 with two workers.
-- **The Rust core matters for small HTTP responses only.** It doubles the text and JSON routes and adds 30% on the template route, no consistent gain on the PostgreSQL routes and nothing on WebSockets.
+- **The Rust core matters for small HTTP responses only.** It roughly doubles the text and JSON routes and adds 50% on the template route, no consistent gain on the PostgreSQL routes and nothing on WebSockets.
 
 ## HTTP routes
 
@@ -20,32 +20,32 @@ Requests per second (median of three runs) and 99th-percentile latency in millis
 
 | Framework | Server | text | json | html (template) | p99 ms |
 |---|---|---:|---:|---:|---|
-| **hayabusa + Rust core + orjson** | built in | 229,687 | 206,394 | 64,446 | 0.7 / 0.9 / 2.0 |
-| **hayabusa + Rust core** | built in | 225,721 | 202,652 | 64,435 | 0.8 / 0.7 / 1.9 |
-| **hayabusa, `@threaded` handlers** | built in | 72,615 | 63,672 | 51,448 | 2.9 / 3.5 / 2.6 |
-| **hayabusa** | built in | 104,997 | 99,945 | 49,480 | 1.5 / 1.9 / 2.3 |
-| **hayabusa + orjson** | built in | 103,014 | 97,624 | 47,183 | 1.4 / 1.4 / 2.6 |
-| falcon | granian | 60,612 | 59,497 | 32,810 | 9.9 / 11.9 / 3.7 |
-| blacksheep | uvicorn | 73,931 | 56,548 | 28,189 | 3.0 / 3.3 / 5.1 |
-| socketify | built in (C++) | 128,319 | 86,252 | 27,420 | 1.7 / 1.7 / 3.9 |
-| blacksheep | granian | 48,018 | 45,290 | 25,900 | 2.7 / 3.1 / 5.7 |
-| aiohttp | gunicorn uvloop worker | 63,082 | 55,316 | 25,097 | 2.5 / 2.5 / 4.8 |
-| starlette | uvicorn | 66,221 | 55,987 | 25,026 | 2.0 / 2.3 / 5.2 |
-| sanic | built in | 58,178 | 54,429 | 24,259 | 2.3 / 2.4 / 5.1 |
-| starlette | granian | 44,040 | 41,808 | 22,715 | 3.0 / 3.2 / 6.8 |
-| bottle | granian | 75,219 | 71,576 | 20,007 | 6.7 / 7.8 / 22.2 |
-| litestar | uvicorn | 35,457 | 34,739 | 19,425 | 4.0 / 3.9 / 6.2 |
-| litestar | granian | 32,212 | 34,787 | 16,725 | 4.6 / 4.3 / 8.0 |
-| fastapi | uvicorn | 24,948 | 22,241 | 15,728 | 5.1 / 6.0 / 8.2 |
-| robyn | built in (Rust) | 33,774 | 32,268 | 14,327 | 3.9 / 4.3 / 8.4 |
-| fastapi | granian | 23,300 | 20,149 | 13,682 | 6.4 / 7.6 / 9.5 |
-| falcon | gunicorn gthread | 14,481 | 13,997 | 10,655 | 34.6 / 29.4 / 47.0 |
-| bottle | gunicorn gthread | 13,784 | 13,549 | 10,031 | 31.2 / 30.7 / 41.6 |
-| flask | granian | 12,914 | 11,961 | 8,972 | 25.7 / 25.3 / 33.8 |
-| tornado | built in | 11,494 | 11,076 | 8,765 | 8.5 / 8.9 / 16.3 |
-| flask | gunicorn gthread | 9,229 | 8,249 | 6,891 | 44.9 / 53.9 / 60.1 |
-| django | granian | 13,880 | 14,914 | 3,519 | 27.3 / 26.1 / 92.2 |
-| django | gunicorn gthread | 8,593 | 8,291 | 3,074 | 46.8 / 45.8 / 105.0 |
+| **hayabusa + Rust core + orjson** | built in | 232,827 | 217,568 | 78,565 | 0.8 / 0.9 / 1.6 |
+| **hayabusa + Rust core** | built in | 225,228 | 193,274 | 77,657 | 1.0 / 1.3 / 2.3 |
+| **hayabusa, `@threaded` handlers** | built in | 66,860 | 74,249 | 52,539 | 3.5 / 2.5 / 2.6 |
+| **hayabusa + orjson** | built in | 105,638 | 104,622 | 51,355 | 1.5 / 1.7 / 2.6 |
+| **hayabusa** | built in | 108,912 | 103,297 | 51,105 | 1.6 / 1.4 / 2.7 |
+| socketify | built in (C++) | 140,332 | 102,513 | 29,559 | 1.1 / 1.4 / 3.9 |
+| blacksheep | uvicorn | 80,182 | 66,946 | 28,490 | 2.0 / 2.5 / 5.0 |
+| aiohttp | gunicorn uvloop worker | 64,936 | 59,099 | 27,524 | 2.7 / 2.5 / 4.8 |
+| blacksheep | granian | 51,134 | 48,254 | 26,388 | 3.2 / 3.6 / 5.6 |
+| starlette | uvicorn | 69,494 | 51,472 | 26,304 | 2.2 / 5.7 / 5.7 |
+| sanic | built in | 61,117 | 56,870 | 25,999 | 2.7 / 2.5 / 5.0 |
+| starlette | granian | 46,410 | 41,439 | 23,714 | 3.1 / 3.8 / 6.6 |
+| robyn | built in (Rust) | 38,373 | 37,749 | 20,260 | 3.0 / 3.3 / 5.1 |
+| litestar | uvicorn | 37,932 | 33,638 | 20,256 | 3.9 / 3.8 / 6.5 |
+| falcon | granian | 91,467 | 74,465 | 19,757 | 5.0 / 9.1 / 22.7 |
+| bottle | granian | 58,772 | 67,900 | 16,323 | 12.3 / 9.9 / 19.4 |
+| litestar | granian | 34,642 | 32,969 | 16,038 | 4.5 / 4.9 / 8.5 |
+| fastapi | uvicorn | 24,768 | 23,129 | 15,937 | 6.3 / 6.4 / 7.9 |
+| fastapi | granian | 24,233 | 21,412 | 14,344 | 5.7 / 7.0 / 9.6 |
+| flask | granian | 18,342 | 13,682 | 12,422 | 21.4 / 24.2 / 27.7 |
+| falcon | gunicorn gthread | 15,921 | 14,310 | 10,959 | 28.5 / 33.8 / 43.0 |
+| bottle | gunicorn gthread | 12,572 | 13,859 | 9,397 | 38.4 / 34.4 / 45.7 |
+| tornado | built in | 12,733 | 11,909 | 9,380 | 7.2 / 8.9 / 17.3 |
+| flask | gunicorn gthread | 8,667 | 9,145 | 7,579 | 48.7 / 43.7 / 52.9 |
+| django | granian | 13,559 | 21,824 | 4,246 | 23.5 / 7.8 / 42.3 |
+| django | gunicorn gthread | 9,252 | 8,706 | 2,826 | 47.0 / 49.7 / 103.5 |
 
 For scale, Node.js 22 with its built-in `http` module and two `cluster` workers did about 132,000 / 125,000 / 74,000 in an earlier run of this harness on another virtual machine of the same kind (`bench/xlang/node-cluster.js`).
 
@@ -53,19 +53,19 @@ The `@threaded` row beats the inline pure-Python row on the template route. Rend
 
 ### How close to the limit
 
-`bench/python/limit.py` measures the most requests per second this harness can count, and how close Hayabusa with the Rust core comes to it. It serves the exact bytes Hayabusa sends from `bench/python/ceiling.c`, a C server that does no HTTP or framework work at all, under the same pinning and `wrk` settings. One run, on the machine of the table above, earlier the same day:
+`bench/python/limit.py` measures the most requests per second this harness can count, and how close Hayabusa with the Rust core comes to it. It serves the exact bytes Hayabusa sends from `bench/python/ceiling.c`, a C server that does no HTTP or framework work at all, under the same pinning and `wrk` settings. One run, on the machine of the table above, right after it:
 
 | Route | hayabusa + Rust core | ceiling | hayabusa / ceiling | CPU busy at the ceiling, server / `wrk` | Python per request | C server busy for as long as that Python | 5 × hayabusa |
 |---|---:|---:|---:|---|---:|---:|---:|
-| `/text` | 224,796 | 298,353 | 75% | 97% 98% / 97% 97% | 1.2 µs | 298,353 | 1,123,980 |
-| `/json` | 197,943 | 296,768 | 66% | 94% 94% / 98% 98% | 1.6 µs | 281,789 | 989,715 |
-| `/html` | 65,646 | 283,736 | 23% | 90% 92% / 99% 97% | 9.6 µs | 104,794 | 328,230 |
+| `/text` | 230,012 | 315,806 | 72% | 98% 97% / 98% 97% | 1.1 µs | 315,806 | 1,150,060 |
+| `/json` | 216,955 | 307,346 | 70% | 96% 96% / 97% 97% | 1.3 µs | 307,346 | 1,084,775 |
+| `/html` | 81,012 | 296,580 | 27% | 88% 92% / 97% 99% | 7.2 µs | 131,514 | 405,060 |
 
-- **The ceiling is the load generator.** At about 290,000 requests per second the two CPUs that run `wrk` are fully busy, whatever the server does. No server can show more than that here, so on `/text` and `/json` Hayabusa can still gain at most 33% and 50%.
-- **On `/html` the limit is Python.** Rendering the 20-row template takes 9.6 µs of Python per request. A C server that only waits that long per request does 104,794, so no server that runs this template in Python can do more on two cores. Below that, the gap is the event loop and the cold caches of a busy server.
+- **The ceiling is the load generator.** At about 300,000 requests per second the two CPUs that run `wrk` are fully busy, whatever the server does. No server can show more than that here, so on `/text` and `/json` Hayabusa can still gain at most 37% and 42%.
+- **On `/html` the limit is Python.** Rendering the 20-row template takes 7.2 µs of Python per request. A C server that only waits that long per request does 131,514, so no server that runs this template in Python can do more on two cores. Below that, the gap is the event loop and the cold caches of a busy server.
 - **Five times the throughput is out of reach on every route.** It is above the ceiling on all three.
 
-The same session measured the Rust-core rows before and after the changes that made the request path shorter (fewer calls per request, a JSON encoder built once, templates compiled to functions): 163,377 → 223,543 on `/text`, 127,816 → 194,838 on `/json`, and 54,793 → 64,224 on `/html`. Without the core: 96,498 → 105,664, 78,817 → 94,501, and 45,498 → 49,059.
+The same session measured the Rust-core rows before and after the changes that made the request path shorter (fewer calls per request, a JSON encoder built once, templates compiled to functions): 163,377 → 225,228 on `/text`, 127,816 → 193,274 on `/json`, and 54,793 → 77,657 on `/html`; the last step on `/html`, 64,435 → 77,657, is the Rust core's `escape()` for template values. Without the core: 96,498 → 108,912, 78,817 → 103,297, and 45,498 → 51,105.
 
 ### What was measured
 
