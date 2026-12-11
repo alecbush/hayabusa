@@ -1009,6 +1009,10 @@ class Suite:
         self.assertEqual((zig["title"], zig["price"], zig["isbn"], zig["active"]),
                          ("Zig", decimal.Decimal("7.99"), self.b3.isbn, True))
         self.assertEqual(db.table("books").distinct().where(id=self.b3.pk).all()[0]["title"], "Zig")
+        typed = db.table("books b")                                          # and values go in as the model's would
+        self.assertEqual(typed.where(typed["price"] == decimal.Decimal("7.99"), isbn=self.b3.isbn).count(), 1)
+        self.assertEqual(typed.where(typed["price"].in_([decimal.Decimal("7.99")])).select("b.price").scalar(),
+                         decimal.Decimal("7.99"))
         for bad in ("title; DROP TABLE books", "a.b.c", "(SELECT 1)", "* x"):
             with self.assertRaises(ValueError):
                 db.table("books").select(bad).all()
@@ -1040,6 +1044,12 @@ class Suite:
         self.assertEqual(n, 2)
         self.assertEqual(Book.get(self.b1.pk).pages, 200)
         self.assertEqual(books.where(ident("title").in_(["Zig", "nope"])).update({"blurb": "x"}), 1)
+        self.assertEqual(books.where(title="Go 100%").update(price=decimal.Decimal("1.25"), tags=["a", "b"]), 1)
+        self.assertEqual(books.insert(title="raw", price=decimal.Decimal("2.5"), author_id=self.bob, active=True,
+                                      tags={"k": 1}, isbn=uuid.uuid4(), updated=dt.datetime.now(UTC)), 1)
+        got = Book.get(title="raw")                                            # a model reads what the table wrote
+        self.assertEqual((got.price, got.tags, Book.get(self.b1.pk).tags), (decimal.Decimal("2.50"), {"k": 1}, ["a", "b"]))
+        self.assertEqual(books.where(title="raw").delete(), 1)
         self.assertEqual(books.where(blurb="x").delete(), 1)
         self.assertEqual(Book.where().count(), 2)
         with self.assertRaises(ValueError):

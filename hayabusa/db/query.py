@@ -194,8 +194,10 @@ class Query(typing.Generic[T]):
             node = self._item(comp, x)
             if node is None:
                 cols.append(_ref(dia, x, True))
-                convs.append(None)
-                plain.append(_REF.fullmatch(x).group(1))
+                name = _REF.fullmatch(x).group(1)
+                f = comp.names.get(name.rpartition(".")[2])
+                convs.append(f and f.to_python)
+                plain.append(name)
             elif type(node) is Col:
                 sql, f = comp.resolve(node)
                 cols.append(sql if f.attr == f.column else "%s %s" % (sql, dia.quote(f.attr)))
@@ -275,9 +277,27 @@ class Query(typing.Generic[T]):
             sql += " ORDER BY " + ", ".join(order)
         return dia.limit(sql, self._limit, self._offset, bool(order)), convs
 
+    def _comp(self):
+        """the compiler for this query. A table query learns its column types from the models bound on its tables,
+        so values go in and come back as those models' would."""
+        if self.model is not None:
+            return _Compiler(self.model, self.db)
+        comp = _Compiler(None, self.db, None)
+        by_table = {m._meta.table: m for m in comp.db.models}
+        seen = set()
+        for t in [self._table] + [t for _, t, _ in self._joins]:
+            m = by_table.get(_REF.fullmatch(t).group(1)) if isinstance(t, str) and _REF.fullmatch(t) else None
+            for f in m._meta.fields if m is not None else ():
+                if f.column in seen:  # two tables of the join have it: no telling which one a bare name means
+                    comp.names.pop(f.column, None)
+                else:
+                    seen.add(f.column)
+                    comp.names[f.column] = f
+        return comp
+
     def sql(self) -> tuple[str, list[Any]]:
         """-> (SQL, params) this query would run, for debugging and tests"""
-        comp = _Compiler(self.model, self.db, "t0" if self.model is not None else None)
+        comp = self._comp()
         return self._compile(comp)[0], comp.params
 
     def _plain(self):
@@ -288,12 +308,11 @@ class Query(typing.Generic[T]):
     def _rows(self):
         """run a query whose rows are dicts -> (column names, rows as lists, converted)"""
         db = self.db
-        comp = _Compiler(self.model, db, "t0" if self.model is not None else None)
+        comp = self._comp()
         sql, convs = self._compile(comp)
         res = db._execute(sql, comp.params)
         if convs is None:  # a table query without select(): the types of a model on that table, where there is one
-            by_col = _table_fields(db, [self._table] + [t for _, t, _ in self._joins])
-            convs = [by_col.get(c) for c in res.columns]
+            convs = [f and f.to_python for f in map(comp.names.get, res.columns)]
         if any(convs):
             for r in res.rows:
                 for i, c in enumerate(convs):
@@ -430,7 +449,7 @@ class Query(typing.Generic[T]):
         if self._cache is not None:
             return len(self._cache)
         db = self.db
-        comp = _Compiler(self.model, db, "t0" if self.model is not None else None)
+        comp = self._comp()
         if not self._plain() or self._limit is not None or self._offset or self._distinct:
             q = self._clone(_include=())
             if self._limit is None and not self._offset:
@@ -454,7 +473,7 @@ class Query(typing.Generic[T]):
             return bool(self._cache)
         if not self._plain():
             return bool(self.limit(1)._rows().rows)
-        comp = _Compiler(self.model, self.db, "t0" if self.model is not None else None)
+        comp = self._comp()
         sql, _ = self._clone(_limit=1, _order=(), _include=())._compile(comp, ["1"])
         return bool(self.db._execute(sql, comp.params).rows)
 
@@ -493,8 +512,7 @@ class Query(typing.Generic[T]):
                 raise ValueError("insert: an empty row")
             cols = [_name(dia, c) for c in r]
             ph = [dia.param(i + 1) for i in range(len(cols))]
-            stmts.append(("INSERT INTO %s (%s) VALUES (%s)" % (table, ", ".join(cols), ", ".join(ph)),
-                          [v.pk if isinstance(v, Model) else v for v in r.values()]))
+            stmts.append(("INSERT INTO %s (%s) VALUES (%s)" % (table, ", ".join(cols), ", ".join(ph)), self._stored(r)))
         if len(stmts) == 1:
             return db._execute(*stmts[0]).rowcount
         with db.transaction():
@@ -517,7 +535,7 @@ class Query(typing.Generic[T]):
             cols = [_name(dia, c) for c in values]
             return db._execute(dia.upsert(_ref(dia, self._table), cols, [dia.param(i + 1) for i in range(len(cols))],
                                           [_name(dia, c) for c in conflict], [_name(dia, c) for c in upd]),
-                               [v.pk if isinstance(v, Model) else v for v in values.values()]).rowcount
+                               self._stored(values)).rowcount
         model = self.model
         meta = model._meta
         on = [self._field(c) for c in conflict]
@@ -542,6 +560,12 @@ class Query(typing.Generic[T]):
                     [dia.to_db(f, d.get(f.attr)) for f in fields])
         # read it back: only this is the same on every database (RETURNING, OUTPUT and lastrowid all differ)
         return Query(model, self._dbobj).where(*(Cmp("=", f.col, d[f.attr]) for f in on)).one()
+
+    def _stored(self, row):
+        """a table row's values, each as its column stores it"""
+        names, dia = self._comp().names, self.db.dialect
+        return [dia.to_db(names[k], v) if k in names and not isinstance(v, Model) else v.pk if isinstance(v, Model) else v
+                for k, v in row.items()]
 
     def _needs_model(self, what):
         if self.model is None:
@@ -593,9 +617,9 @@ class Query(typing.Generic[T]):
         if not values:
             raise ValueError("update: nothing to set")
         if self.model is None:
-            comp = _Compiler(None, self.db, None)
+            comp = self._comp()
             dia = comp.dia
-            sets = ", ".join("%s = %s" % (_name(dia, k), comp.value(v, None)) for k, v in values.items())
+            sets = ", ".join("%s = %s" % (_name(dia, k), comp.value(v, comp.names.get(k))) for k, v in values.items())
             sql = "UPDATE %s SET %s" % (_ref(dia, self._table), sets)
             where = comp.where(self._where)
             return self.db._execute(sql + (" WHERE " + where if where else ""), comp.params).rowcount
@@ -630,7 +654,7 @@ class Query(typing.Generic[T]):
         db = self.db
         dia = db.dialect
         if self.model is None:
-            comp = _Compiler(None, db, None)
+            comp = self._comp()
             where = comp.where(self._where)
             return db._execute("DELETE FROM %s%s" % (_ref(dia, self._table), " WHERE " + where if where else ""),
                                comp.params).rowcount
@@ -639,22 +663,6 @@ class Query(typing.Generic[T]):
         sql = "DELETE FROM %s WHERE %s IN (%s)" % (dia.quote(meta.table), dia.quote(meta.pk.column),
                                                    self._pk_subquery(comp))
         return db._execute(sql, comp.params).rowcount
-
-
-def _table_fields(db, tables):
-    """column name -> its converter, from the models bound to db on these tables; a name two of them share
-    is left alone"""
-    by_table = {m._meta.table: m for m in db.models}
-    out, seen = {}, set()
-    for t in tables:
-        m = by_table.get(_REF.fullmatch(t).group(1)) if isinstance(t, str) and _REF.fullmatch(t) else None
-        for f in m._meta.fields if m is not None else ():
-            if f.column in seen:
-                out.pop(f.column, None)
-            else:
-                seen.add(f.column)
-                out[f.column] = f.to_python
-    return out
 
 
 class M2MQuery(Query[T]):

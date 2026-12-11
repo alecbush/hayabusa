@@ -175,7 +175,7 @@ class Cmp(Node):
         self.op, self.lhs, self.rhs = op, lhs, rhs
 
     def _sql(self, c):
-        left, f = c.resolve(self.lhs) if type(self.lhs) is Col else (c.sql(self.lhs), None)
+        left, f = c.side(self.lhs)
         if self.rhs is None:
             if self.op not in ("=", "<>"):
                 raise ValueError("None compares with == and != only")
@@ -227,7 +227,7 @@ class In(Node):
         self.lhs, self.values = lhs, values
 
     def _sql(self, c):
-        left, f = c.resolve(self.lhs) if type(self.lhs) is Col else (c.sql(self.lhs), None)
+        left, f = c.side(self.lhs)
         if not self.values:
             return c.dia.empty_false()
         return "%s IN (%s)" % (left, ", ".join(c.value(v, f) for v in self.values))
@@ -240,7 +240,7 @@ class Between(Node):
         self.lhs, self.low, self.high = lhs, low, high
 
     def _sql(self, c):
-        left, f = c.resolve(self.lhs) if type(self.lhs) is Col else (c.sql(self.lhs), None)
+        left, f = c.side(self.lhs)
         return "%s BETWEEN %s AND %s" % (left, c.value(self.low, f), c.value(self.high, f))
 
 
@@ -494,6 +494,7 @@ class _Compiler:
         self.joins = {}   # path tuple -> (alias, model)
         self.join_sql = []
         self.multi = False  # a join to a "many" side happened: rows may repeat
+        self.names = {}     # in a table query: column name -> the field of a bound model, where one describes it
 
     def p(self, v):
         self.params.append(v)
@@ -512,6 +513,12 @@ class _Compiler:
         if isinstance(v, Model):
             v = v.pk
         return self.p(self.dia.to_db(field, v) if field is not None else v)
+
+    def side(self, x):
+        """the left side of a comparison -> (its SQL, the field whose type the other side takes, or None)"""
+        if type(x) is Col:
+            return self.resolve(x)
+        return self.sql(x), self.names.get(x.name.rpartition(".")[2]) if type(x) is Ident else None
 
     def cond(self, x):
         if not isinstance(x, Node):
