@@ -31,12 +31,13 @@ fn connect(port: u16, path: &str) -> (TcpStream, Vec<u8>) {
     let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
     s.set_nodelay(true).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    write!(
-        s,
+    // one write: write! on the socket sends each formatted piece as its own segment, and some servers
+    // (uWebSockets) answer a request head split that way with 505
+    let req = format!(
         "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
          Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
-    )
-    .unwrap();
+    );
+    s.write_all(req.as_bytes()).unwrap();
     let (mut head, mut chunk) = (Vec::new(), [0u8; 4096]);
     let end = loop {
         let n = s.read(&mut chunk).expect("handshake read");

@@ -8,7 +8,7 @@ Three benchmarks compare Hayabusa with other Python web frameworks: small HTTP r
 - **HTTP, pure Python, no dependencies:** Hayabusa is first on JSON (99,945) and on the template route (49,480). On plain text (104,997) it is second to socketify, a binding to the C++ uWebSockets server. `orjson` no longer changes its numbers.
 - **Against Django** (which ran without any middleware): about 7 times faster on text and JSON and 14 times faster on templates in pure Python; about 14 to 16 times and 18 times with the Rust core.
 - **`@threaded` handlers**, the kind that talk to a database, do 51,000 to 73,000 requests per second before the database's own time.
-- **PostgreSQL:** Hayabusa running raw SQL on psycopg is first on all three query routes (19,427 single-row reads per second against 15,179 for the fastest other framework). Its ORM does 4 to 5 times the work of Django's ORM and is level with the stacks that use asyncpg or psycopg directly, with no ORM.
+- **PostgreSQL:** Hayabusa running raw SQL on psycopg is first on all three query routes (18,785 single-row reads per second against 15,249 for the fastest other framework). Its ORM does 4 to 5 times the work of Django's ORM and is ahead of the stacks that use asyncpg or psycopg directly, with no ORM.
 - **WebSockets:** Hayabusa echoes the most messages (262,385 per second against 216,818 for aiohttp). Broadcasting to rooms of 16 it delivers 1,408,635 messages per second with one worker, second to socketify (1,494,028), and 2,022,428 with two workers.
 - **The Rust core matters for small HTTP responses only.** It doubles the text and JSON routes and adds 30% on the template route, no consistent gain on the PostgreSQL routes and nothing on WebSockets.
 
@@ -98,29 +98,29 @@ Requests per second (median of three runs) and 99th-percentile latency in millis
 
 | Stack | Server | /db/one | /db/many | /db/update | p99 ms |
 |---|---|---:|---:|---:|---|
-| **hayabusa, raw SQL** | built in | 19,427 | 13,844 | 18,483 | 10.0 / 10.7 / 11.3 |
-| **hayabusa ORM + Rust core** | built in | 17,134 | 10,881 | 17,116 | 9.6 / 12.2 / 12.6 |
-| blacksheep + asyncpg | uvicorn | 15,179 | 11,068 | 13,838 | 8.3 / 10.8 / 12.0 |
-| **hayabusa ORM** | built in | 14,810 | 10,435 | 13,455 | 11.6 / 15.6 / 12.2 |
-| sanic + asyncpg | built in | 14,107 | 11,801 | 13,992 | 9.4 / 10.4 / 11.3 |
-| aiohttp + asyncpg | gunicorn uvloop worker | 14,018 | 10,807 | 15,009 | 9.9 / 12.6 / 11.2 |
-| falcon + psycopg | granian | 13,761 | 10,997 | 15,474 | 21.0 / 20.8 / 18.2 |
-| **hayabusa ORM, default 64 threads** | built in | 13,687 | 8,837 | 8,899 | 14.0 / 20.2 / 20.6 |
-| starlette + asyncpg | uvicorn | 12,596 | 10,471 | 12,513 | 11.1 / 10.8 / 10.9 |
-| fastapi + asyncpg | uvicorn | 7,825 | 4,717 | 7,764 | 16.1 / 25.3 / 19.0 |
-| falcon + psycopg | gunicorn gthread | 3,381 | 3,191 | 2,950 | 73.0 / 71.9 / 65.7 |
-| django ORM | granian | 3,165 | 2,102 | 3,333 | 67.3 / 75.3 / 58.0 |
-| flask + SQLAlchemy ORM | granian | 2,137 | 1,668 | 1,714 | 86.5 / 87.0 / 95.9 |
-| fastapi + SQLAlchemy async ORM | uvicorn | 1,924 | 1,624 | 1,654 | 81.0 / 75.7 / 93.8 |
-| django ORM | gunicorn gthread | 1,551 | 1,201 | 1,279 | 140.9 / 163.3 / 141.2 |
-| flask + SQLAlchemy ORM | gunicorn gthread | 818 | 1,149 | 451 | 197.8 / 135.7 / 227.5 |
+| **hayabusa, raw SQL** | built in | 18,785 | 15,637 | 19,004 | 8.6 / 9.8 / 11.8 |
+| **hayabusa ORM + Rust core** | built in | 18,552 | 13,702 | 17,071 | 8.8 / 8.8 / 12.9 |
+| **hayabusa ORM** | built in | 17,192 | 13,698 | 17,042 | 10.7 / 9.6 / 10.7 |
+| aiohttp + asyncpg | gunicorn uvloop worker | 15,249 | 9,167 | 15,221 | 6.9 / 13.3 / 9.2 |
+| sanic + asyncpg | built in | 15,130 | 12,666 | 14,967 | 6.9 / 9.2 / 8.7 |
+| blacksheep + asyncpg | uvicorn | 14,822 | 11,894 | 14,875 | 8.7 / 8.9 / 9.3 |
+| starlette + asyncpg | uvicorn | 14,741 | 11,585 | 14,737 | 7.5 / 9.1 / 9.7 |
+| falcon + psycopg | granian | 14,468 | 11,965 | 15,487 | 17.9 / 19.3 / 16.5 |
+| **hayabusa ORM, default 64 threads** | built in | 13,061 | 10,734 | 8,013 | 17.4 / 17.5 / 19.6 |
+| fastapi + asyncpg | uvicorn | 9,284 | 5,674 | 8,763 | 10.8 / 18.2 / 19.3 |
+| falcon + psycopg | gunicorn gthread | 5,242 | 2,674 | 7,173 | 42.4 / 73.3 / 24.4 |
+| django ORM | granian | 3,545 | 2,678 | 4,298 | 56.0 / 61.2 / 41.0 |
+| fastapi + SQLAlchemy async ORM | uvicorn | 2,478 | 1,744 | 1,758 | 52.2 / 79.5 / 98.1 |
+| flask + SQLAlchemy ORM | granian | 2,468 | 1,990 | 2,036 | 50.5 / 67.7 / 74.1 |
+| django ORM | gunicorn gthread | 2,313 | 1,285 | 2,824 | 77.2 / 151.5 / 77.0 |
+| flask + SQLAlchemy ORM | gunicorn gthread | 1,621 | 942 | 922 | 120.0 / 189.5 / 202.3 |
 
 Hayabusa's handlers are `@threaded` here, as every handler that queries a database should be.
 
-- **Hayabusa's ORM** is level with the fastest stacks that use a driver directly, with no ORM, on all three routes: 14,810 single-row reads against 12,596 to 15,179 for the five of them. Repeated queries of one shape reuse their SQL text, so the ORM adds little to a read. In three further rounds that alternated the two, the ORM's medians were 16,229 single-row and 12,091 20-row reads against 14,274 and 11,797 for BlackSheep on asyncpg.
-- **Against the other ORMs** it is 4 to 5 times faster than Django's ORM on granian, and 6 to 8 times faster than SQLAlchemy's ORM under Flask on granian or under FastAPI.
+- **Hayabusa's ORM** is ahead of every stack that uses a driver directly, with no ORM, on all three routes: 17,192 single-row reads against 14,468 to 15,249 for the five fastest of them. Repeated queries of one shape reuse their SQL text, so the ORM adds little to a read.
+- **Against the other ORMs** it is 4 to 5 times faster than Django's ORM on granian, and 7 to 10 times faster than SQLAlchemy's ORM under Flask on granian or under FastAPI.
 - **Hayabusa running raw SQL without the ORM** is first on all three routes. It uses psycopg, as the Falcon rows do.
-- **The Rust core** row is 16% ahead of the plain ORM row on single-row reads here and was 2% ahead in the run before. That is the noise of this machine, not the core: the same code moved by as much between runs. The core only removes HTTP parsing, which is a small part of a request that runs a query.
+- **The Rust core** row is 8% ahead of the plain ORM row on single-row reads here and level on the other two routes; in earlier runs it was 16% and 2% ahead. That is the noise of this machine, not the core: the same code moved by as much between runs. The core only removes HTTP parsing, which is a small part of a request that runs a query.
 
 ### What was measured
 
@@ -149,11 +149,11 @@ The stacks:
 The harness is the one used for the HTTP routes: 2 workers on CPUs 0 and 1, `wrk` with 64 connections, one warm-up and three 4-second runs per route, every response checked before the measurement. In addition:
 
 - PostgreSQL 16.15 runs on the same machine, pinned to CPUs 2 and 3, which it shares with `wrk`. Connections use TCP on the loopback interface without TLS. `fsync` is off, so the update route measures the stacks and not the disk.
-- In Hayabusa's runs the web workers were the limit, not the database: CPUs 0 and 1 were fully used while the two that PostgreSQL shares with `wrk` were about half idle.
+- In Hayabusa's runs in an earlier round the web workers were the limit, not the database: CPUs 0 and 1 were fully used while the two that PostgreSQL shares with `wrk` were about half idle.
 - The table is vacuumed before each stack, so the updates of one stack do not slow the next one down.
-- **Connections.** Every other stack may open 32 database connections per worker, and gunicorn and granian run 32 threads per worker. Hayabusa runs 8 pool threads per worker, each with one connection. Both settings were chosen from short trial runs. In the run before this one the others did the same or better with 32 than with 8 (Starlette on asyncpg: 20,000 against 16,700 requests per second on `/db/one`); that trial was not repeated. Hayabusa does better with 8 than with 32 (raw SQL: 20,925 against 17,740 on `/db/one`, and 21,164 against 12,835 on `/db/update`). The row "default 64 threads" shows Hayabusa without that tuning. [Concurrency](concurrency.md#how-many-threads) explains the effect.
+- **Connections.** Every other stack may open 32 database connections per worker, and gunicorn and granian run 32 threads per worker. Hayabusa runs 8 pool threads per worker, each with one connection. Both settings were chosen from short trial runs. In an earlier run the others did the same or better with 32 than with 8 (Starlette on asyncpg: 20,000 against 16,700 requests per second on `/db/one`); that trial was not repeated. Hayabusa does better with 8 than with 32 (raw SQL: 20,925 against 17,740 on `/db/one`, and 21,164 against 12,835 on `/db/update`). The row "default 64 threads" shows Hayabusa without that tuning. [Concurrency](concurrency.md#how-many-threads) explains the effect.
 
-Versions: asyncpg 0.32.0, psycopg 3.3.9 (binary) with psycopg-pool 3.3.3, SQLAlchemy 2.1.10.
+Versions: asyncpg 0.32.0, psycopg 3.3.10 (binary) with psycopg-pool 3.3.4, SQLAlchemy 2.1.10.
 
 ## WebSockets
 

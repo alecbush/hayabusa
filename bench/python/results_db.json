@@ -5,162 +5,162 @@
   {
    "framework": "hayabusa ORM",
    "server": "built in",
-   "/db/one": 14810,
-   "/db/one p99 ms": 11.57,
-   "/db/many": 10435,
-   "/db/many p99 ms": 15.59,
-   "/db/update": 13455,
-   "/db/update p99 ms": 12.23
+   "/db/one": 17192,
+   "/db/one p99 ms": 10.69,
+   "/db/many": 13698,
+   "/db/many p99 ms": 9.61,
+   "/db/update": 17042,
+   "/db/update p99 ms": 10.65
   },
   {
    "framework": "hayabusa ORM + Rust core",
    "server": "built in",
-   "/db/one": 17134,
-   "/db/one p99 ms": 9.62,
-   "/db/many": 10881,
-   "/db/many p99 ms": 12.2,
-   "/db/update": 17116,
-   "/db/update p99 ms": 12.61
+   "/db/one": 18552,
+   "/db/one p99 ms": 8.8,
+   "/db/many": 13702,
+   "/db/many p99 ms": 8.8,
+   "/db/update": 17071,
+   "/db/update p99 ms": 12.91
   },
   {
    "framework": "hayabusa, raw SQL",
    "server": "built in",
-   "/db/one": 19427,
-   "/db/one p99 ms": 10.03,
-   "/db/many": 13844,
-   "/db/many p99 ms": 10.66,
-   "/db/update": 18483,
-   "/db/update p99 ms": 11.35
+   "/db/one": 18785,
+   "/db/one p99 ms": 8.55,
+   "/db/many": 15637,
+   "/db/many p99 ms": 9.79,
+   "/db/update": 19004,
+   "/db/update p99 ms": 11.8
   },
   {
    "framework": "hayabusa ORM, default 64 threads",
    "server": "built in",
-   "/db/one": 13687,
-   "/db/one p99 ms": 13.99,
-   "/db/many": 8837,
-   "/db/many p99 ms": 20.16,
-   "/db/update": 8899,
-   "/db/update p99 ms": 20.59
+   "/db/one": 13061,
+   "/db/one p99 ms": 17.43,
+   "/db/many": 10734,
+   "/db/many p99 ms": 17.52,
+   "/db/update": 8013,
+   "/db/update p99 ms": 19.6
   },
   {
    "framework": "django ORM",
    "server": "gunicorn gthread",
-   "/db/one": 1551,
-   "/db/one p99 ms": 140.93,
-   "/db/many": 1201,
-   "/db/many p99 ms": 163.35,
-   "/db/update": 1279,
-   "/db/update p99 ms": 141.25
+   "/db/one": 2313,
+   "/db/one p99 ms": 77.17,
+   "/db/many": 1285,
+   "/db/many p99 ms": 151.49,
+   "/db/update": 2824,
+   "/db/update p99 ms": 76.97
   },
   {
    "framework": "django ORM",
    "server": "granian",
-   "/db/one": 3165,
-   "/db/one p99 ms": 67.3,
-   "/db/many": 2102,
-   "/db/many p99 ms": 75.33,
-   "/db/update": 3333,
-   "/db/update p99 ms": 58.01
+   "/db/one": 3545,
+   "/db/one p99 ms": 55.95,
+   "/db/many": 2678,
+   "/db/many p99 ms": 61.21,
+   "/db/update": 4298,
+   "/db/update p99 ms": 40.96
   },
   {
    "framework": "flask + SQLAlchemy ORM",
    "server": "gunicorn gthread",
-   "/db/one": 818,
-   "/db/one p99 ms": 197.82,
-   "/db/many": 1149,
-   "/db/many p99 ms": 135.74,
-   "/db/update": 451,
-   "/db/update p99 ms": 227.49
+   "/db/one": 1621,
+   "/db/one p99 ms": 120.0,
+   "/db/many": 942,
+   "/db/many p99 ms": 189.51,
+   "/db/update": 922,
+   "/db/update p99 ms": 202.26
   },
   {
    "framework": "flask + SQLAlchemy ORM",
    "server": "granian",
-   "/db/one": 2137,
-   "/db/one p99 ms": 86.47,
-   "/db/many": 1668,
-   "/db/many p99 ms": 87.02,
-   "/db/update": 1714,
-   "/db/update p99 ms": 95.9
+   "/db/one": 2468,
+   "/db/one p99 ms": 50.47,
+   "/db/many": 1990,
+   "/db/many p99 ms": 67.69,
+   "/db/update": 2036,
+   "/db/update p99 ms": 74.07
   },
   {
    "framework": "fastapi + SQLAlchemy async ORM",
    "server": "uvicorn",
-   "/db/one": 1924,
-   "/db/one p99 ms": 81.03,
-   "/db/many": 1624,
-   "/db/many p99 ms": 75.71,
-   "/db/update": 1654,
-   "/db/update p99 ms": 93.82
+   "/db/one": 2478,
+   "/db/one p99 ms": 52.25,
+   "/db/many": 1744,
+   "/db/many p99 ms": 79.49,
+   "/db/update": 1758,
+   "/db/update p99 ms": 98.06
   },
   {
    "framework": "fastapi + asyncpg",
    "server": "uvicorn",
-   "/db/one": 7825,
-   "/db/one p99 ms": 16.13,
-   "/db/many": 4717,
-   "/db/many p99 ms": 25.27,
-   "/db/update": 7764,
-   "/db/update p99 ms": 19.0
+   "/db/one": 9284,
+   "/db/one p99 ms": 10.76,
+   "/db/many": 5674,
+   "/db/many p99 ms": 18.17,
+   "/db/update": 8763,
+   "/db/update p99 ms": 19.27
   },
   {
    "framework": "falcon + psycopg",
    "server": "gunicorn gthread",
-   "/db/one": 3381,
-   "/db/one p99 ms": 73.0,
-   "/db/many": 3191,
-   "/db/many p99 ms": 71.87,
-   "/db/update": 2950,
-   "/db/update p99 ms": 65.68
+   "/db/one": 5242,
+   "/db/one p99 ms": 42.38,
+   "/db/many": 2674,
+   "/db/many p99 ms": 73.34,
+   "/db/update": 7173,
+   "/db/update p99 ms": 24.41
   },
   {
    "framework": "falcon + psycopg",
    "server": "granian",
-   "/db/one": 13761,
-   "/db/one p99 ms": 20.98,
-   "/db/many": 10997,
-   "/db/many p99 ms": 20.81,
-   "/db/update": 15474,
-   "/db/update p99 ms": 18.24
+   "/db/one": 14468,
+   "/db/one p99 ms": 17.89,
+   "/db/many": 11965,
+   "/db/many p99 ms": 19.34,
+   "/db/update": 15487,
+   "/db/update p99 ms": 16.48
   },
   {
    "framework": "starlette + asyncpg",
    "server": "uvicorn",
-   "/db/one": 12596,
-   "/db/one p99 ms": 11.1,
-   "/db/many": 10471,
-   "/db/many p99 ms": 10.85,
-   "/db/update": 12513,
-   "/db/update p99 ms": 10.91
+   "/db/one": 14741,
+   "/db/one p99 ms": 7.49,
+   "/db/many": 11585,
+   "/db/many p99 ms": 9.09,
+   "/db/update": 14737,
+   "/db/update p99 ms": 9.7
   },
   {
    "framework": "blacksheep + asyncpg",
    "server": "uvicorn",
-   "/db/one": 15179,
-   "/db/one p99 ms": 8.31,
-   "/db/many": 11068,
-   "/db/many p99 ms": 10.82,
-   "/db/update": 13838,
-   "/db/update p99 ms": 11.98
+   "/db/one": 14822,
+   "/db/one p99 ms": 8.73,
+   "/db/many": 11894,
+   "/db/many p99 ms": 8.95,
+   "/db/update": 14875,
+   "/db/update p99 ms": 9.29
   },
   {
    "framework": "sanic + asyncpg",
    "server": "built in",
-   "/db/one": 14107,
-   "/db/one p99 ms": 9.43,
-   "/db/many": 11801,
-   "/db/many p99 ms": 10.45,
-   "/db/update": 13992,
-   "/db/update p99 ms": 11.32
+   "/db/one": 15130,
+   "/db/one p99 ms": 6.88,
+   "/db/many": 12666,
+   "/db/many p99 ms": 9.18,
+   "/db/update": 14967,
+   "/db/update p99 ms": 8.69
   },
   {
    "framework": "aiohttp + asyncpg",
    "server": "gunicorn uvloop worker",
-   "/db/one": 14018,
-   "/db/one p99 ms": 9.89,
-   "/db/many": 10807,
-   "/db/many p99 ms": 12.59,
-   "/db/update": 15009,
-   "/db/update p99 ms": 11.2
+   "/db/one": 15249,
+   "/db/one p99 ms": 6.93,
+   "/db/many": 9167,
+   "/db/many p99 ms": 13.28,
+   "/db/update": 15221,
+   "/db/update p99 ms": 9.22
   }
  ]
 }
