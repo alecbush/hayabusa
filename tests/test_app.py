@@ -14,7 +14,7 @@ import time
 import unittest
 
 from hayabusa import Hayabusa, HTTPException, cli, threaded
-from hayabusa.db import Database, DatabaseError
+from hayabusa.db import Database, DbError
 from hayabusa import middleware as mw
 from hayabusa.templates import TemplateError, Templates, template
 
@@ -781,7 +781,7 @@ class DatabaseForkTests(unittest.TestCase):
         with self.assertRaises(psycopg.OperationalError):
             db.sql("select 1").run()
         t0 = time.time()
-        with self.assertRaises(DatabaseError):
+        with self.assertRaises(DbError):
             db.sql("select 1").run()
         self.assertLess(time.time() - t0, 0.05)
 

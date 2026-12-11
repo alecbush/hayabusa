@@ -271,7 +271,7 @@ def main(argv=None):
                 makemigrations(args[1:])
             else:
                 sys.exit(__doc__.strip())
-        except (ValueError, hdb.DatabaseError, hdb.PreconditionFailed) as e:  # a clear refusal, not a traceback
+        except (ValueError, hdb.DbError, hdb.PreconditionFailed) as e:  # a clear refusal, not a traceback
             sys.exit("hayabusa %s: %s" % (args[0], e))
     else:
         sys.exit(__doc__.strip())

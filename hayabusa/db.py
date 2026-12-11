@@ -62,35 +62,41 @@ __all__ = ["Database", "Model", "col", "ref", "many", "fn", "sql", "ident", "Que
            "AlterColumn", "RenameTable", "DropTable", "AddIndex", "CreateTables", "RunSQL", "RebuildTable",
            "upgrade", "downgrade", "DropIndex", "RunPython", "table", "make_migration",
            "TableExists", "ColumnExists", "SQLCheck", "Not", "PreconditionFailed",
-           "ValidationError", "DoesNotExist", "MultipleObjectsReturned", "NotLoaded",
-           "IntegrityError", "DatabaseError"]
+           "DbError", "NotFound", "MultipleFound", "Conflict", "Unavailable", "NotLoaded", "ValidationError"]
 
 
-class DatabaseError(Exception):
-    pass
+class DbError(Exception):
+    """every error this module raises is one of these: catch DbError for all of them"""
 
 
-class IntegrityError(DatabaseError):
-    """unique, foreign key, not-null or check constraint violated"""
+class NotFound(DbError):
+    """get() or one() matched no row. Each model has its own: except Book.NotFound"""
 
 
-class NotLoaded(DatabaseError):
+class MultipleFound(DbError):
+    """get() or one() matched more than one row"""
+
+
+class Conflict(DbError):
+    """the database refused a write: a unique, foreign key, not-null or check constraint"""
+
+
+class Unavailable(DbError):
+    """the database cannot be reached: the connect failed, the connection was lost, or every connection
+    stayed in use for pool_timeout seconds"""
+
+
+class NotLoaded(DbError):
     """book.author was read, and the query that gave the book did not load it: add include(Book.author)"""
 
 
-class DoesNotExist(Exception):
-    pass
-
-
-class MultipleObjectsReturned(Exception):
-    pass
-
-
-class PreconditionFailed(Exception):
+class PreconditionFailed(DbError):
     """a migration's precondition is false and its on_fail is halt"""
 
 
-class ValidationError(ValueError):
+class ValidationError(DbError, ValueError):
+    """values a model refuses, before anything is sent: .errors maps each field to its message"""
+
     def __init__(self, errors):
         super().__init__("; ".join("%s: %s" % kv for kv in errors.items()))
         self.errors = errors
@@ -473,9 +479,12 @@ class Database:
         if hasattr(os, "register_at_fork"):  # a forked worker must not talk on its parent's connection
             os.register_at_fork(after_in_child=self._forget)
         self._u = u
-        self.dialect = {"postgresql": PostgresDialect, "postgres": PostgresDialect, "sqlite": SQLiteDialect,
-                        "mysql": MySQLDialect, "mariadb": MySQLDialect, "mssql": MSSQLDialect,
-                        "sqlserver": MSSQLDialect, "oracle": OracleDialect}[self.scheme]()
+        dialects = {"postgresql": PostgresDialect, "postgres": PostgresDialect, "sqlite": SQLiteDialect,
+                    "mysql": MySQLDialect, "mariadb": MySQLDialect, "mssql": MSSQLDialect,
+                    "sqlserver": MSSQLDialect, "oracle": OracleDialect}
+        if self.scheme not in dialects:
+            raise ValueError("unsupported database URL scheme %r: use %s" % (self.scheme, ", ".join(sorted(dialects))))
+        self.dialect = dialects[self.scheme]()
 
     # -- connections ----------------------------------------------------------
     def _open(self):
@@ -539,12 +548,14 @@ class Database:
 
     def _connect(self):
         if time.monotonic() < self._down_until:  # the server just refused or timed out: don't make
-            raise DatabaseError("database unavailable (recent connect failure)")  # every request wait for it
+            raise Unavailable("database unavailable (recent connect failure)")  # every request wait for it
         try:
             return self._open()
-        except Exception:
-            self._down_until = time.monotonic() + FAIL_FAST_SECONDS
+        except (ImportError, ValueError):  # the driver is not installed, or the URL names no database we know
             raise
+        except Exception as e:
+            self._down_until = time.monotonic() + FAIL_FAST_SECONDS
+            raise Unavailable("cannot connect to the database: %s" % (str(e).strip() or type(e).__name__)) from e
 
     def _conn(self):
         """-> this thread's connection, opened on first use. With max_connections the caller must call
@@ -588,7 +599,7 @@ class Database:
                     break
                 left = end - time.monotonic()
                 if left <= 0:
-                    raise DatabaseError("no free database connection after %g s (max_connections=%d)"
+                    raise Unavailable("no free database connection after %g s (max_connections=%d)"
                                         % (self._wait, self._max))
                 self._cv.wait(left)
             h.busy += 1
@@ -660,6 +671,7 @@ class Database:
                         c.rollback()
                 if _is_disconnect(e):
                     self.close()  # reconnect on next use
+                    raise Unavailable(str(e)) from None
                 # psycopg appends DETAIL and CONTEXT lines to str(e): keep the server's one-line message
                 raise _classify(getattr(getattr(e, "diag", None), "message_primary", None) or str(e), e) from None
             finally:
@@ -767,8 +779,8 @@ def _classify(msg, orig=None):
     m = msg.lower()
     if orig is not None and type(orig).__name__ == "IntegrityError" or any(w in m for w in (
             "unique", "duplicate", "foreign key", "violates", "not null", "not-null", "constraint", "cannot insert the value null")):
-        return IntegrityError(msg)
-    return DatabaseError(msg)
+        return Conflict(msg)
+    return DbError(msg)
 
 
 _QUOTED = re.compile(r"""('(?:[^']|'')*'|"(?:[^"]|"")*")""")
@@ -1407,8 +1419,8 @@ class Model:
             meta.by_name[f.attr] = f
         meta.columns = [f.column for f in meta.fields]
         meta.attrs = [f.attr for f in meta.fields]
-        cls.DoesNotExist = type("DoesNotExist", (DoesNotExist,), {"__qualname__": cls.__name__ + ".DoesNotExist"})
-        cls.MultipleObjectsReturned = type("MultipleObjectsReturned", (MultipleObjectsReturned,), {})
+        cls.NotFound = type("NotFound", (NotFound,), {"__qualname__": cls.__name__ + ".NotFound"})
+        cls.MultipleFound = type("MultipleFound", (MultipleFound,), {"__qualname__": cls.__name__ + ".MultipleFound"})
         Model._registry[cls.__name__] = cls
         for name, m in m2ms:
             m.bind(cls, name)
@@ -2115,10 +2127,10 @@ class SQL(Node):
         return rows[0] if rows else None
 
     def one(self):
-        """-> the only row. No row raises DoesNotExist, more than one MultipleObjectsReturned."""
+        """-> the only row. No row raises NotFound, more than one MultipleFound."""
         rows = self.all()
         if len(rows) != 1:
-            raise (MultipleObjectsReturned if rows else DoesNotExist)("one(): the query returned %d rows" % len(rows))
+            raise (MultipleFound if rows else NotFound)("one(): the query returned %d rows" % len(rows))
         return rows[0]
 
     def scalar(self):
@@ -2568,18 +2580,18 @@ class Query:
         return rows[0] if rows else None
 
     def one(self):
-        """-> the only row. No row raises DoesNotExist, more than one MultipleObjectsReturned."""
+        """-> the only row. No row raises NotFound, more than one MultipleFound."""
         rows = self._clone(_limit=2).all()
         if len(rows) == 1:
             return rows[0]
         what = self.model.__name__ if self.model is not None else "row"
         if rows:
-            raise (self.model or _Errors).MultipleObjectsReturned("more than one %s matches" % what)
-        raise (self.model or _Errors).DoesNotExist("no %s matches" % what)
+            raise getattr(self.model, "MultipleFound", MultipleFound)("more than one %s matches" % what)
+        raise getattr(self.model, "NotFound", NotFound)("no %s matches" % what)
 
     def get(self, *conds, **equal):
         """Book.get(7): the row with this primary key. Book.get(email=e) or Book.get(Book.email == e): the only
-        row that matches. No row raises DoesNotExist, more than one MultipleObjectsReturned."""
+        row that matches. No row raises NotFound, more than one MultipleFound."""
         if len(conds) == 1 and not isinstance(conds[0], Node):
             if self.model is None:
                 raise TypeError("a table query does not know its key: get(id=...)")
@@ -2807,10 +2819,6 @@ class Query:
         sql = "DELETE FROM %s WHERE %s IN (%s)" % (dia.quote(meta.table), dia.quote(meta.pk.column),
                                                    self._pk_subquery(comp))
         return db._execute(sql, comp.params).rowcount
-
-
-class _Errors:
-    DoesNotExist, MultipleObjectsReturned = DoesNotExist, MultipleObjectsReturned
 
 
 def _table_fields(db, tables):
@@ -3400,7 +3408,7 @@ def _run(db, name, ops, up):
             if d.name == "sqlite":
                 bad = db._execute("PRAGMA foreign_key_check").rows
                 if bad:
-                    raise IntegrityError("migration %s breaks foreign keys: %r" % (name, bad[:5]))
+                    raise Conflict("migration %s breaks foreign keys: %r" % (name, bad[:5]))
             if up:
                 _AppliedMigration(name=name).save(db)
             else:
@@ -3426,7 +3434,7 @@ def _migration_lock(db):
         end = time.monotonic() + MIGRATION_LOCK_WAIT
         while not db._execute(d.try_lock).rows[0][0]:  # polled: a blocking wait would hit query_timeout
             if time.monotonic() > end:
-                raise DatabaseError("another migration run still holds the lock after %g s" % MIGRATION_LOCK_WAIT)
+                raise DbError("another migration run still holds the lock after %g s" % MIGRATION_LOCK_WAIT)
             time.sleep(0.5)
         try:
             yield

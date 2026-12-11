@@ -10,12 +10,11 @@ import uuid
 from typing import Any
 
 from hayabusa.db import (
-    _applied, _AppliedMigration, _Compiler, AlterColumn, apply_migrations, AutoField, col, ColumnExists,
-    create_table_sql, CreateTables, Database, DatabaseError, diff, DoesNotExist, downgrade, drop_tables, DropColumn,
-    DropTable, fn, ident, Int, IntegrityError, make_migration, many, migrate, Migration, Model, MSSQLDialect,
-    MultipleObjectsReturned, MySQLDialect, Not, NotLoaded, OracleDialect, PostgresDialect, PreconditionFailed, Query, ref,
-    RenameColumn, RenameTable, RunPython, RunSQL, sql, SQLCheck, SQLiteDialect, table, TableExists, upgrade,
-    ValidationError,
+    _applied, _AppliedMigration, _Compiler, AlterColumn, apply_migrations, AutoField, col, ColumnExists, Conflict,
+    create_table_sql, CreateTables, Database, DbError, diff, downgrade, drop_tables, DropColumn, DropTable, fn,
+    ident, Int, make_migration, many, migrate, Migration, Model, MSSQLDialect, MultipleFound, MySQLDialect, Not,
+    NotFound, NotLoaded, OracleDialect, PostgresDialect, PreconditionFailed, Query, ref, RenameColumn, RenameTable,
+    RunPython, RunSQL, sql, SQLCheck, SQLiteDialect, table, TableExists, Unavailable, upgrade, ValidationError,
 )
 
 UTC = dt.timezone.utc
@@ -278,7 +277,7 @@ class Suite:
         self.assertEqual(b.refresh().title, "Go 3")
         b.delete()
         self.assertFalse(Book.where(id=b.id).exists())
-        with self.assertRaises(Book.DoesNotExist):
+        with self.assertRaises(Book.NotFound):
             Book.get(b.id)
 
     def test_save_writes_only_what_changed(self):
@@ -329,7 +328,7 @@ class Suite:
             Book(title="big", price=decimal.Decimal("123456789012"), author=self.ann).save()  # > 10 digits
 
     def test_integrity(self):
-        with self.assertRaises(IntegrityError):
+        with self.assertRaises(Conflict):
             Author.create(name="Dup", email="ann@x.io")
         self.assertEqual(Author.where().count(), 2)          # nothing half-written
 
@@ -447,11 +446,11 @@ class Suite:
         self.assertEqual(B.where().first().pk, self.b1.pk)                 # by primary key when unordered
         self.assertIsNone(B.where(title="none").first())
         self.assertEqual(B.where(title="Zig").one().pk, self.b3.pk)
-        with self.assertRaises(B.MultipleObjectsReturned):
+        with self.assertRaises(B.MultipleFound):
             B.get(author=self.ann)
-        with self.assertRaises(B.DoesNotExist):
+        with self.assertRaises(B.NotFound):
             B.where(title="none").one()
-        with self.assertRaises(B.DoesNotExist):
+        with self.assertRaises(B.NotFound):
             B.get(0)
         self.assertEqual(B.get(B.title == "Zig", active=True).pk, self.b3.pk)
 
@@ -638,7 +637,7 @@ class Suite:
         self.assertEqual(diff([ParentV1], db)["extra_columns"], {"mig_parents": ["label"]})
         # a failing migration leaves nothing behind
         bad = steps + [Migration("0006_bad", RenameColumn(ParentV4, "label", "name"), RunSQL("SELECT nope"))]
-        with self.assertRaises(DatabaseError):
+        with self.assertRaises(DbError):
             apply_migrations(bad, db)
         self.assertEqual(ParentV4.get(p.id).label, "first")           # rename rolled back
         self.assertNotIn("0006_bad", [m.name for m in Query(_AppliedMigration, db)])
@@ -681,7 +680,7 @@ class Suite:
         t = TicketV1.create(title="t1", legacy=7, status_id="old")
         # retire "old": without moving the tickets first, the foreign key refuses the delete and nothing changes
         write("retire_old", ["DELETE FROM mf_statuses WHERE code = 'old'"])
-        with self.assertRaises(IntegrityError):
+        with self.assertRaises(Conflict):
             upgrade(d, db)
         self.assertEqual(names(), {"old": "Old", "open": "Open"})
         os.remove(os.path.join(d, "0003_retire_old.py"))
@@ -776,9 +775,9 @@ class Suite:
         self.assertEqual(self.db.sql(one, t="Zig").first(), {"t": "Zig", "p": None})
         self.assertIsNone(self.db.sql(one, t="nope").first())
         self.assertIsNone(self.db.sql("SELECT %s FROM %s WHERE %s = :t" % (q("pages"), books, q("title")), t="nope").scalar())
-        with self.assertRaises(MultipleObjectsReturned):
+        with self.assertRaises(MultipleFound):
             self.db.sql("SELECT %s FROM %s" % (q("title"), books)).one()
-        with self.assertRaises(DoesNotExist):
+        with self.assertRaises(NotFound):
             self.db.sql(one, t="nope").one()
         self.assertEqual(self.db.sql(one, t="Zig").one()["t"], "Zig")
         with self.assertRaises(ValueError):
@@ -882,6 +881,26 @@ class Suite:
             Migration("x", on_fail="warn")
         for tname in ("mf_pre", "orm_migrations"):
             db.sql("DROP TABLE %s" % q(tname)).run()
+
+    def test_errors_are_one_tree(self):
+        for e in (NotFound, MultipleFound, Conflict, Unavailable, NotLoaded, PreconditionFailed, ValidationError,
+                  Book.NotFound, Book.MultipleFound):
+            self.assertTrue(issubclass(e, DbError), e)
+        self.assertTrue(issubclass(Book.NotFound, NotFound) and not issubclass(Book.NotFound, Author.NotFound))
+        self.assertEqual(Book.NotFound.__qualname__, "Book.NotFound")
+        with self.assertRaises(NotFound):
+            self.db.table("books").where(id=0).one()
+        with self.assertRaises(MultipleFound):
+            self.db.table("books").one()
+        with self.assertRaises(ValueError):
+            Book(author=self.ann).save()                                   # still a ValueError to old handlers
+        gone = Database("sqlite:///" + os.path.join(tempfile.mkdtemp(), "no", "such", "dir", "x.db"))
+        with self.assertRaisesRegex(Unavailable, "cannot connect"):       # the driver's own error does not leak
+            gone.sql("SELECT 1").scalar()
+        with self.assertRaisesRegex(Unavailable, "recent connect failure"):
+            gone.sql("SELECT 1").scalar()
+        with self.assertRaises(ValueError):
+            Database("nosuchdb://h/d")
 
     def test_transactions(self):
         with self.assertRaises(RuntimeError):
@@ -1011,7 +1030,7 @@ class Suite:
         self.assertEqual([l.name for l in Label.where().order(Label.name)], ["a", "b", "c"])
         labels.upsert({"name": "a"}, conflict=["name"], update=())             # already there: kept
         self.assertEqual(Label.where().count(), 3)
-        with self.assertRaises(IntegrityError):
+        with self.assertRaises(Conflict):
             labels.insert(name="a")
         db.table("publishers").upsert({"name": "Acme", "id": self.pub.pk}, conflict=["name"])   # sets id, same
         db.table("publishers").upsert({"name": "New"}, conflict=["name"])
@@ -1136,7 +1155,7 @@ class ConnectionLimitTests(unittest.TestCase):
         t = threading.Thread(target=hold)
         t.start()
         inside.wait(5)
-        with self.assertRaises(DatabaseError):
+        with self.assertRaises(DbError):
             db.sql("SELECT 1").scalar()
         threading.Timer(0.1, leave.set).start()  # freed while we wait: the query goes through
         self.assertEqual(db.sql("SELECT 1").scalar(), 1)

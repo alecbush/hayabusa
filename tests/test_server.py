@@ -5,7 +5,7 @@ import socket
 import time
 import unittest
 
-from hayabusa.db import Database, DatabaseError
+from hayabusa.db import Database, DbError
 from hayabusa import Hayabusa, HTTPException, serve, threaded
 
 PORT = 8020
@@ -601,7 +601,7 @@ class Database(unittest.TestCase):
     def test_query_timeout_cancels_the_statement(self):
         db = Database("postgresql://postgres@127.0.0.1:5433/postgres?query_timeout=0.5")
         t0 = time.time()
-        with self.assertRaises(DatabaseError):
+        with self.assertRaises(DbError):
             db.sql("select pg_sleep(3)").run()
         self.assertLess(time.time() - t0, 1.5)
         self.assertEqual(db.sql("select 1").scalar(), 1)  # the connection survives the cancel

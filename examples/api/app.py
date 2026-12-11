@@ -8,7 +8,7 @@ from datetime import date, datetime
 from decimal import Decimal
 
 from hayabusa import Hayabusa, HTTPException, schema
-from hayabusa.db import Database, DoesNotExist, IntegrityError, Model, ValidationError, col, fn, migrate, ref
+from hayabusa.db import Database, NotFound, Conflict, Model, ValidationError, col, fn, migrate, ref
 
 db = Database(os.environ.get("DATABASE_URL", "sqlite:///app.db"))
 
@@ -59,9 +59,9 @@ app = Hayabusa(threaded=True)   # every handler queries the database: run them o
 def errors(err, c):
     if isinstance(err, ValidationError):
         return c.json({"errors": err.errors}, 422)
-    if isinstance(err, DoesNotExist):
+    if isinstance(err, NotFound):
         return c.json({"error": "not found"}, 404)
-    if isinstance(err, IntegrityError):
+    if isinstance(err, Conflict):
         return c.json({"error": "conflicts with existing data"}, 409)
     raise err
 
