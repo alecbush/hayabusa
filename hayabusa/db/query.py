@@ -6,7 +6,7 @@ import typing
 from typing import Any, Iterator
 
 from .dialects import _UTC
-from .errors import MultipleFound, NotFound, ValidationError
+from .errors import Conflict, MultipleFound, NotFound, ValidationError
 from .expr import _ON, _REF, Bin, Cmp, Col, Func, Ident, Node, Order, _agg_conv, _Compiler, _count, _is_agg, _name, _reach, _ref
 from .expr import _col
 from .model import AutoField, DateTime, ForeignKey, Model, _converters, _hydrate, _insert
@@ -714,10 +714,19 @@ class M2MQuery(Query[T]):
             return
         with self.db.transaction():
             have = {l.__dict__[far.attr] for l in links.where(far.col.in_(ids))}
-            new = [th(**{near.attr: obj.pk, far.attr: i}) for i in ids if i not in have]
-            if new:
-                _insert(self.db, th._meta, new)
+            self._insert_links(th, near, far, obj, [i for i in ids if i not in have])
         obj.__dict__.get("_prefetch", {}).clear()
+
+    def _insert_links(self, th, near, far, obj, ids):
+        if not ids:
+            return
+        try:
+            with self.db.transaction():  # a savepoint: on PostgreSQL a failed INSERT would end the whole block
+                _insert(self.db, th._meta, [th(**{near.attr: obj.pk, far.attr: i}) for i in ids])
+        except Conflict:  # another request linked some of them since we looked: insert only what is missing
+            for i in ids:  # (a target that does not exist still raises Conflict here)
+                Query(th, self._dbobj).upsert({near.attr: obj.pk, far.attr: i}, conflict=[near.attr, far.attr],
+                                              update=())
 
     def remove(self, *objs: Any) -> None:
         th, near, far, obj, links = self._ends()
@@ -738,9 +747,7 @@ class M2MQuery(Query[T]):
             gone = [i for i in have if i not in set(want)]
             if gone:
                 links.where(far.col.in_(gone)).delete()
-            new = [th(**{near.attr: obj.pk, far.attr: i}) for i in want if i not in have]
-            if new:
-                _insert(self.db, th._meta, new)
+            self._insert_links(th, near, far, obj, [i for i in want if i not in have])
         obj.__dict__.get("_prefetch", {}).clear()
 
     def create(self, **values: Any) -> T:

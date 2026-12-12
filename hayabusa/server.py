@@ -37,6 +37,7 @@ import json as _jsonlib
 import logging
 import os
 import re
+import select
 import selectors
 import signal
 import socket
@@ -98,7 +99,6 @@ except ImportError:
     _Fast = _unmask_native = None
 
 log = logging.getLogger("hayabusa")
-_WIN = os.name == "nt"
 if not log.handlers:
     _h = logging.StreamHandler(sys.stderr)
     _h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s [%(process)d] %(message)s"))
@@ -466,7 +466,9 @@ class Context:
         return Push(status or self._status, _ctype(content_type))
 
     def redirect(self, location, status=302):
-        self.header("Location", location)
+        # non-ASCII (a path or query from the request) percent-encoded as UTF-8: it was a 500, or a raw Latin-1 byte.
+        # Everything a URL may hold stays as given, % too, so an already encoded URL is unchanged
+        self.header("Location", quote(location, safe="!#$%&'()*+,/:;=?@[]~"))
         return (status, b"", None)
 
     def notFound(self):
@@ -1239,7 +1241,7 @@ class Hayabusa:
     def _loop(self, ls, idle_timeout=15.0, request_timeout=30.0, write_timeout=30.0,
               max_conn=None, grace=10.0, stop_event=None, access_log=False, threads=64,
               max_buffered=16 * 1024 * 1024, ws_ping=20.0, ws_max_pending=4 * 1024 * 1024, pubsub=None,
-              heartbeat=None, orphaned=None):
+              heartbeat=None, orphaned=None, accept_lock=None):
         """one worker: serve until told to stop, then drain in-flight requests (up to `grace` seconds).
         max_buffered caps the request-body bytes one worker holds at once (large bodies beyond it get 503),
         and the unsent response bytes (beyond it, readers stalled for a second are dropped, largest first);
@@ -1269,6 +1271,7 @@ class Hayabusa:
             signal.signal(signal.SIGTERM, on_signal)
             signal.signal(signal.SIGINT, on_signal)
         sel = selectors.DefaultSelector()
+        accept_box = [accept_lock] if accept_lock is not None else None
         ls.setblocking(False)
         sel.register(ls, selectors.EVENT_READ, None)
         R, W = selectors.EVENT_READ, selectors.EVENT_WRITE
@@ -1524,9 +1527,7 @@ class Hayabusa:
                 if st is None:
                     while True:
                         try:
-                            if _WIN:  # the shared socket was seen back in blocking mode: accept() then hung the
-                                ls.setblocking(False)  # loop when another worker took the connection first
-                            s, _ = ls.accept()
+                            s = _accept(ls, accept_box)
                         except OSError as e:  # BlockingIOError: another worker took it
                             if e.errno in (errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM):
                                 # out of descriptors: the backlog stays readable, so select() would spin.
@@ -1534,6 +1535,8 @@ class Hayabusa:
                                 log.error("cannot accept connections: %s", e.strerror)
                                 sel.unregister(ls)
                                 accepting = False
+                            break
+                        if s is None:
                             break
                         if len(conns) >= max_conn:
                             s.close()
@@ -2212,6 +2215,24 @@ class _Conn:
         self.push = None       # the Push this connection's response is, once its head is out
 
 
+def _accept(ls, lock=None):
+    """-> a new connection from the listening socket, or None when there is none to take now.
+    lock: [a multiprocessing Lock] for spawned workers (Windows), where accept() on the shared socket was seen
+    to block although the socket is non-blocking, after another worker took the connection first. Under the lock
+    no other worker can take it between the readiness check and the accept. A worker killed while holding it
+    would leave it held: after 0.5 s it counts as broken, and this worker accepts without it from then on."""
+    if lock is None or lock[0] is None:
+        return ls.accept()[0]
+    if not lock[0].acquire(timeout=0.5):  # held only around one accept: busy this long, its holder died
+        log.error("the accept lock was not released (a worker died holding it): accepting without it")
+        lock[0] = None
+        return ls.accept()[0]
+    try:
+        return ls.accept()[0] if select.select([ls], [], [], 0)[0] else None
+    finally:
+        lock[0].release()
+
+
 def _peer_closed(s):
     """True once the client has closed or reset its end (a socket we are not reading from)"""
     try:
@@ -2309,7 +2330,7 @@ def _app_name(app):
     raise RuntimeError("app must be a module-level variable to run on Windows")
 
 
-def _spawn_target(modname, attr, ls, opts, ev, pubsub=None, heartbeat=None):
+def _spawn_target(modname, attr, ls, opts, ev, pubsub=None, heartbeat=None, accept_lock=None):
     signal.signal(signal.SIGINT, signal.SIG_IGN)  # console Ctrl-C hits every process; only the master reacts
     if hasattr(signal, "SIGBREAK"):
         signal.signal(signal.SIGBREAK, signal.SIG_IGN)
@@ -2321,7 +2342,7 @@ def _spawn_target(modname, attr, ls, opts, ev, pubsub=None, heartbeat=None):
     import multiprocessing
     master = multiprocessing.parent_process()
     getattr(mod, attr)._loop(ls, stop_event=ev, pubsub=pubsub, heartbeat=heartbeat,
-                             orphaned=lambda: not master.is_alive(), **opts)
+                             orphaned=lambda: not master.is_alive(), accept_lock=accept_lock, **opts)
     os._exit(0)  # don't wait for stream threads still inside a generator
 
 
@@ -2532,6 +2553,7 @@ def _serve_spawn(app, ls, workers, opts, relay=None, worker_timeout=0):
     import multiprocessing as mp
     ctx = mp.get_context("spawn")
     ev = ctx.Event()
+    accept_lock = ctx.Lock() if workers > 1 else None  # see _accept
     modname, attr = _app_name(app)
     beats = ctx.RawArray("d", workers)
     boot_mark, boot_fails = [0.0] * workers, [0] * workers
@@ -2539,7 +2561,8 @@ def _serve_spawn(app, ls, workers, opts, relay=None, worker_timeout=0):
     def start(i):
         pubsub = ([relay[0][i][j] for j in range(workers) if j != i], relay[1]) if relay else None
         boot_mark[i] = beats[i] = time.monotonic() + 30  # a spawned worker imports the app first: allow for a slow start
-        p = ctx.Process(target=_spawn_target, args=(modname, attr, ls, opts, ev, pubsub, (beats, i, worker_timeout)), daemon=True)
+        p = ctx.Process(target=_spawn_target, args=(modname, attr, ls, opts, ev, pubsub, (beats, i, worker_timeout), accept_lock),
+                        daemon=True)
         p.start()
         return p
     def on_stop(*_):

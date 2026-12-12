@@ -758,7 +758,7 @@ def _migration_lock(db):
     migrate on start take turns, and the later ones find nothing left to do. PostgreSQL, MySQL and SQL
     Server only; the lock is the session's, so a run that dies releases it."""
     d = db.dialect
-    with db._pin():
+    with db._pin(), db._no_query_timeout():  # a migration may run for minutes
         if d.try_lock is None:
             yield
             return

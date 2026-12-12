@@ -33,7 +33,11 @@
 - PostgreSQL `AlterColumn`: a shorter `max_length` is refused when values are longer, not cut down.
 - `AlterColumn` of a foreign key makes its `on_delete` what the model says, on every database (it was ignored on MySQL, SQL Server and Oracle).
 - SQLite: `migrate()` adds a unique column (as a column plus a unique index; `ADD COLUMN ... UNIQUE` is refused by SQLite), and `DropColumn` drops a unique, foreign key or indexed column (by rebuilding the table where SQLite refuses). Table rebuilds keep the `AUTOINCREMENT` counter, so keys of deleted rows are not handed out again.
-- **Windows: a worker could freeze inside `accept()`** when another worker took the connection first, until the master killed it and its clients were reset. The listening socket is made non-blocking again before each accept.
+- **Windows: a worker could freeze inside `accept()`** when another worker took the connection first, until the master killed it and its clients were reset. Spawned workers (Windows) now accept under a shared lock, after checking that a connection is waiting; a lock left held by a killed worker is given up after 0.5 s.
+- **Migrations run without `query_timeout`.** On MySQL a migration over 10 s (an index on a large table) was cut off by the client while the server finished it unrecorded, so every re-run failed; on the other databases it could never succeed.
+- `c.redirect()` percent-encodes non-ASCII characters (a path or query from the request gave a 500, or a raw Latin-1 byte).
+- `add()` and `set()` of a many-to-many relation no longer raise `Conflict` when another request linked the same pair at the same moment.
+- SQL Server: a `query_timeout` under 1 s is rounded up to 1 s; it used to turn the limit off.
 - `query_timeout` (default 10 s) now applies to MySQL, SQL Server and Oracle too, so a stuck query or a connection a firewall dropped no longer holds a thread forever. Set `query_timeout=0` for the old behaviour.
 - `diff()` and `hayabusa migrate check` report foreign key columns that have no constraint, as `"missing_foreign_keys"`.
 - `publish()` with a topic over 65,535 bytes raises `ValueError` at once, not `OverflowError` later on the loop. `ws.close()` no longer cuts a long reason inside a UTF-8 character.

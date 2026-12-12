@@ -3,6 +3,7 @@ handlers, the worker watchdog, fork-safe database connections, the project scaff
 Runs on Linux, macOS and Windows:   python tests/test_app.py"""
 import html
 import http.client
+import logging
 import os
 import signal
 import socket
@@ -128,6 +129,14 @@ class EscapeTests(unittest.TestCase):
 
 class AppTests(unittest.TestCase):
     """in-process, through app.request()"""
+
+    def test_redirect_encodes_non_ascii(self):
+        app = Hayabusa()
+        app.get("/old/*", lambda c: c.redirect("/new/" + c.req.path[5:]))
+        st, h, _ = app.request("/old/%F0%9F%98%80/caf%C3%A9")  # a 500 (UnicodeEncodeError) before
+        self.assertEqual((st, h["location"]), (302, "/new/%F0%9F%98%80/caf%C3%A9"))
+        app.get("/r", lambda c: c.redirect("https://example.com/a%20b?q=1&r=%2F#top"))
+        self.assertEqual(app.request("/r")[1]["location"], "https://example.com/a%20b?q=1&r=%2F#top")  # unchanged
 
     def setUp(self):
         self.dir = tempfile.mkdtemp()
@@ -806,6 +815,42 @@ class ServerTests(unittest.TestCase):
             except OSError:
                 return
         self.fail("orphaned workers still serve the port")
+
+
+class AcceptLockTests(unittest.TestCase):
+    """spawned workers accept under a shared lock (see server._accept)"""
+
+    def test_accept_under_the_lock(self):
+        import multiprocessing
+        import socket
+        from hayabusa.server import _accept
+        ls = socket.socket()
+        ls.bind(("127.0.0.1", 0))
+        ls.listen(8)
+        ls.setblocking(False)
+        box = [multiprocessing.get_context("spawn").Lock()]
+        try:
+            self.assertIsNone(_accept(ls, box))  # nothing waiting: None at once, never a blocking accept()
+            c = socket.create_connection(ls.getsockname())
+            time.sleep(0.1)
+            s = _accept(ls, box)
+            self.assertIsNotNone(s)
+            s.close()
+            box[0].acquire()  # as if a worker died holding it
+            c2 = socket.create_connection(ls.getsockname())
+            time.sleep(0.1)
+            logging.getLogger("hayabusa").disabled = True
+            try:
+                s = _accept(ls, box)  # waits 0.5 s, then accepts without the lock from now on
+            finally:
+                logging.getLogger("hayabusa").disabled = False
+            self.assertIsNotNone(s)
+            self.assertIsNone(box[0])
+            s.close()
+            c.close()
+            c2.close()
+        finally:
+            ls.close()
 
 
 @unittest.skipIf(WIN, "Windows always runs this way")

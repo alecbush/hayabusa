@@ -28,6 +28,10 @@ jobs:
       - run: python tests/test_app.py
       - run: python tests/test_db.py
       - run: python tests/test_schema.py
+      - name: Workers sharing one socket on Windows, 15 times (a freeze in accept() showed up only now and then)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: for i in $(seq 15); do python -m unittest tests.test_app.ServerTests.test_threaded_handlers_do_not_block_the_worker || exit 1; done
       # these two drive the server with fork(), so they are POSIX-only; test_app.py covers Windows
       - if: runner.os != 'Windows'
         run: python tests/test_server.py

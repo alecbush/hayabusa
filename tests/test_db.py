@@ -1,5 +1,6 @@
 """Database and model tests. Runs the same suite against SQLite and PostgreSQL (local :5433), and checks the
 SQL generated for MySQL, SQL Server and Oracle.   python3 test_db.py"""
+import contextlib
 import datetime as dt
 import decimal
 import os
@@ -360,6 +361,26 @@ class Suite:
         finally:
             db.close()
 
+    def test_migrations_run_without_query_timeout(self):
+        sleep = {"postgresql": "SELECT pg_sleep(2)", "mysql": "SELECT SLEEP(2)", "mssql": "WAITFOR DELAY '00:00:02'",
+                 "oracle": "BEGIN DBMS_SESSION.SLEEP(2); END;"}
+        name = self.db.dialect.name
+        if name not in sleep:
+            self.skipTest("SQLite has no query_timeout")
+        db = Database(self.url + ("&" if "?" in self.url else "?") + "query_timeout=1")
+        q = db.dialect.quote
+        try:
+            if db._execute(db.dialect.columns_sql(), ["orm_migrations"]).rows:
+                db.sql("DELETE FROM %s WHERE %s = 'qt_slow'" % (q("orm_migrations"), q("name"))).run()
+            # an index on a big table takes minutes: on MySQL the client gave up, the server built it, unrecorded
+            self.assertEqual(upgrade([Migration("qt_slow", RunSQL(sleep[name]))], db), ["qt_slow"])
+            with self.assertRaises(DbError):  # and the limit is back for everything else
+                db.sql({"mssql": "WAITFOR DELAY '00:00:02'; SELECT 1"}.get(name, sleep[name]))._execute()
+        finally:
+            with contextlib.suppress(Exception):
+                db.sql("DELETE FROM %s WHERE %s = 'qt_slow'" % (q("orm_migrations"), q("name"))).run()
+            db.close()
+
     def test_diff_reports_a_foreign_key_without_its_constraint(self):
         from hayabusa.db.migrate import _FK_NAMES
 
@@ -695,6 +716,18 @@ class Suite:
         self.assertIsNone(Author.get(self.ann.id).publisher_id)
         self.ann.delete()
         self.assertEqual([b.title for b in Book.all()], ["Zig"])
+
+    def test_linking_what_another_request_just_linked_is_not_an_error(self):
+        go, rust = Label.create(name="go"), Label.create(name="rust")
+        self.b1.labels.add(go)
+        m = self.b1.labels
+        th, near, far, obj, _ = m._ends()
+        # as add() does after a concurrent add() linked `go` between its check and its insert (was a Conflict, a 500)
+        with self.db.transaction():
+            m._insert_links(th, near, far, obj, [go.id, rust.id])
+            self.assertEqual(self.b1.labels.count(), 2)  # the transaction is still usable (PostgreSQL)
+        with self.assertRaises(Conflict):  # a label that does not exist is still refused
+            m._insert_links(th, near, far, obj, [rust.id + 1000])
 
     def test_many_to_many(self):
         if self.db.dialect.name == "oracle":

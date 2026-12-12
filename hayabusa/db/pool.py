@@ -122,7 +122,7 @@ class Database:
                 o.get("encrypt", "yes"), o.get("trust_server_certificate", "no"))
             c = pyodbc.connect(cs, autocommit=False, timeout=int(o.get("connect_timeout", 5)))
             c.add_output_converter(-155, _datetimeoffset)  # pyodbc cannot read DATETIMEOFFSET by itself
-            c.timeout = int(qt)  # per statement: the driver cancels one that runs longer (0 = no limit)
+            c.timeout = max(1, round(qt)) if qt else 0  # per statement, whole seconds (0 = no limit)
             return c
         if self.scheme == "oracle":
             import oracledb
@@ -242,6 +242,35 @@ class Database:
             yield
         finally:
             self._release()
+
+    @contextlib.contextmanager
+    def _no_query_timeout(self):
+        """run the block without query_timeout, on this thread's pinned connection. For migrations: building an
+        index or rewriting a large table takes minutes, and on MySQL and Oracle a statement the client gives up
+        on still finishes on the server, so the change would be made but not recorded."""
+        qt = float(self.options.get("query_timeout", 10))
+        if not qt or self.scheme == "sqlite" or getattr(self._tl, "unlimited", False):  # (nested: the outer one restores)
+            yield
+            return
+        self._tl.unlimited = True
+        try:
+            with self._unlimited(qt):
+                yield
+        finally:
+            self._tl.unlimited = False
+
+    @contextlib.contextmanager
+    def _unlimited(self, qt):
+        with self._pin():
+            c = self._conn()
+            self._release()  # (_pin holds it)
+            _set_query_timeout(self.scheme, c, 0)
+            try:
+                yield
+            finally:
+                if getattr(self._tl.h, "c", None) is c:  # (a lost connection was replaced by a fresh, limited one)
+                    with contextlib.suppress(Exception):
+                        _set_query_timeout(self.scheme, c, qt)
 
     def close(self) -> None:
         h = getattr(self._tl, "h", None)
@@ -418,6 +447,18 @@ def _dicts(res):
     if len(set(res.columns)) != len(res.columns):
         raise ValueError("two result columns are named alike: give them aliases (AS ...)")
     return [dict(zip(res.columns, r)) for r in res.rows]
+
+
+def _set_query_timeout(scheme, c, qt):
+    """change query_timeout (seconds, 0 = none) on an open connection, as _open() set it"""
+    if scheme in ("postgresql", "postgres"):
+        c.execute("SET statement_timeout = %d" % (qt * 1000))
+    elif scheme in ("mysql", "mariadb"):  # pymysql reads these before each socket read and write
+        c._read_timeout = c._write_timeout = max(1, round(qt)) if qt else None
+    elif scheme in ("mssql", "sqlserver"):
+        c.timeout = max(1, round(qt)) if qt else 0
+    elif scheme == "oracle":
+        c.call_timeout = int(qt * 1000)
 
 
 def _healthy(c):
