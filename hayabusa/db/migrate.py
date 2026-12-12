@@ -945,7 +945,7 @@ def _ops(a, b, defs, suffix="", strict=True):
 def _write(path, name, defs, up, down, dry_run=False):
     body = "".join("%s = %s\n\n" % kv for kv in defs.items()) + "up = [\n%s]\n\n" % "".join("    %s\n" % x for x in up)
     body += "down = [\n%s]\n" % "".join("    %s\n" % x for x in down)
-    text = '"""%s"""\nfrom hayabusa import db\n\n' % name.replace('"', "'") + body
+    text = '"""%s"""\nfrom hayabusa import db\n\n' % name.replace("\\", "/").replace('"', "'") + body  # (a \ could end the docstring)
     if dry_run:
         return text
     os.makedirs(path, exist_ok=True)

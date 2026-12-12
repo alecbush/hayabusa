@@ -1764,6 +1764,16 @@ class GeneratedSQL(unittest.TestCase):
     def sql(self, url, qs):
         return qs.using(Database(url)).sql()
 
+    def test_bad_date_text_on_oracle_is_a_db_error(self):
+        f = Book._meta.by_name["published"]
+        with self.assertRaises(DbError):  # was a bare ValueError
+            OracleDialect().to_db(f, "garbage")
+
+    def test_migration_name_with_a_backslash_writes_valid_python(self):
+        path = make_migration([], "fix\\", tempfile.mkdtemp(), empty=True)
+        with open(path) as fh:
+            compile(fh.read(), path, "exec")  # a trailing \ ended the docstring
+
     def test_sqlite_table_definitions_split_without_comments(self):
         from hayabusa.db.migrate import _split_defs
         self.assertEqual(_split_defs('a INT, -- x, y\n b TEXT /* c, d */ NOT NULL, "q,--" TEXT, CHECK (a IN (1,2))'),

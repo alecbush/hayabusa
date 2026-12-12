@@ -1271,7 +1271,7 @@ class Hayabusa:
             signal.signal(signal.SIGTERM, on_signal)
             signal.signal(signal.SIGINT, on_signal)
         sel = selectors.DefaultSelector()
-        accept_box = [accept_lock] if accept_lock is not None else None
+        accept_box = [accept_lock, 0.0] if accept_lock is not None else None
         ls.setblocking(False)
         sel.register(ls, selectors.EVENT_READ, None)
         R, W = selectors.EVENT_READ, selectors.EVENT_WRITE
@@ -1317,21 +1317,29 @@ class Hayabusa:
                     if name != "onClose":
                         ws.close(1011, "internal error")
 
+        def ws_fail(st, code, reason):
+            """close a WebSocket we refuse to read on: send the close frame, then hang up"""
+            ws = st.ws
+            ws._close_code = code
+            if not ws._close_sent:
+                ws._close_sent = True
+                hub.write(st, _ws_frame(8, code.to_bytes(2, "big") + reason.encode()[:123]))
+                hub.drain()
+            ws.readyState = 3
+            st.close = True
+            if not st.pend:
+                hub.dead.append(st)
+
         def ws_input(st):
             ws = st.ws
+            before = len(st.buf)
             try:
                 evts = ws._feed(st)
             except _WSError as e:
-                ws._close_code = e.code
-                if not ws._close_sent:
-                    ws._close_sent = True
-                    hub.write(st, _ws_frame(8, e.code.to_bytes(2, "big") + e.reason.encode()[:123]))
-                    hub.drain()
-                ws.readyState = 3
-                st.close = True
-                if not st.pend:
-                    hub.dead.append(st)
+                ws_fail(st, e.code, e.reason)
                 return
+            finally:  # a partial frame counts against max_buffered, as an upload does
+                held[0] += len(st.buf) - before
             for ev in evts:
                 if ev[0] == "close":
                     _, code, reason = ev
@@ -1624,7 +1632,11 @@ class Hayabusa:
                         continue  # a client has nothing to say during a push response
                     if st.ws is not None:
                         st.buf += data
+                        held[0] += len(data)
                         st.ws._rx, st.ws._ping_sent = now, 0.0
+                        if held[0] > max_buffered and len(st.buf) > 65536 and st.ws.readyState == 1:
+                            ws_fail(st, 1013, "server busy")  # partial messages past this worker's memory budget
+                            continue
                         ws_input(st)
                         continue
                     if not st.buf:
@@ -1715,6 +1727,9 @@ class Hayabusa:
                             drop(st)
                         elif ws.readyState == 2 and now - ws._closing_since > 5:
                             drop(st)  # we said goodbye; the client never answered
+                        elif ws.readyState == 1 and any(t and now - t > request_timeout
+                                                         for t in (ws._frame_since, ws._msg_since)):
+                            ws_fail(st, 1008, "message took too long")  # a trickle kept it "alive" and held its buffer
                         elif ws._ping_sent and now - ws._ping_sent > ws_ping:
                             drop(st)  # no pong, no data: the connection is dead
                         elif not ws._ping_sent and now - ws._rx > ws_ping:
@@ -1887,6 +1902,7 @@ class WebSocket:
         self._close_code, self._close_reason = 1006, ""
         self._close_sent = False
         self._ping_sent = 0.0
+        self._frame_since = self._msg_since = 0.0  # when the frame / fragmented message still arriving began
 
     def send(self, data):
         if self.readyState != 1:
@@ -1995,6 +2011,15 @@ class WebSocket:
             else:
                 raise _WSError(1002, "unknown opcode")
         st.buf = buf[p:] if p else buf
+        now = time.monotonic()  # (the loop's sweep closes what has been arriving for longer than request_timeout)
+        if not st.buf:
+            self._frame_since = 0.0
+        elif p or not self._frame_since:  # a frame completed: the bytes left are the start of the next
+            self._frame_since = now
+        if not self._fragop:
+            self._msg_since = 0.0
+        elif not self._msg_since:
+            self._msg_since = now
         return out
 
     @staticmethod
@@ -2217,15 +2242,15 @@ class _Conn:
 
 def _accept(ls, lock=None):
     """-> a new connection from the listening socket, or None when there is none to take now.
-    lock: [a multiprocessing Lock] for spawned workers (Windows), where accept() on the shared socket was seen
-    to block although the socket is non-blocking, after another worker took the connection first. Under the lock
-    no other worker can take it between the readiness check and the accept. A worker killed while holding it
-    would leave it held: after 0.5 s it counts as broken, and this worker accepts without it from then on."""
-    if lock is None or lock[0] is None:
+    lock: [a multiprocessing Lock, monotonic time until which to skip it] for spawned workers (Windows), where
+    accept() on the shared socket was seen to block although the socket is non-blocking, after another worker
+    took the connection first. Under the lock no other worker can take it between the readiness check and the
+    accept. Busy for 0.5 s: its holder died holding it (or was paused that long), so skip it for a minute."""
+    if lock is None or time.monotonic() < lock[1]:
         return ls.accept()[0]
-    if not lock[0].acquire(timeout=0.5):  # held only around one accept: busy this long, its holder died
-        log.error("the accept lock was not released (a worker died holding it): accepting without it")
-        lock[0] = None
+    if not lock[0].acquire(timeout=0.5):  # held only around one accept
+        log.error("the accept lock stayed busy for 0.5 s: accepting without it for a minute")
+        lock[1] = time.monotonic() + 60
         return ls.accept()[0]
     try:
         return ls.accept()[0] if select.select([ls], [], [], 0)[0] else None

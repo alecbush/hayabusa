@@ -107,7 +107,9 @@ class Database:
                     raise ImportError("TLS to MySQL (ssl=, sslca=) needs pymysql: pip install pymysql") from None
             # read_timeout: a connection a firewall dropped, or a query stuck on a lock, fails instead of
             # holding its thread forever
-            kw = {"read_timeout": max(1, round(qt)), "write_timeout": max(1, round(qt))} if qt else {}  # (int: mysqlclient)
+            # pymysql only: mysqlclient fixes them at connect, so migrations could not lift them (see _no_query_timeout)
+            # and a long migration would be cut off by the client while the server finished it, unrecorded
+            kw = {"read_timeout": max(1, round(qt)), "write_timeout": max(1, round(qt))} if qt and mod.__name__ == "pymysql" else {}
             ssl = _mysql_ssl(o)
             if ssl is not None:
                 kw["ssl"] = ssl

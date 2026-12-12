@@ -325,7 +325,11 @@ class OracleDialect(Dialect):
         if k == "time":
             return v.isoformat()
         if k in ("date", "datetime") and isinstance(v, str):  # Oracle reads no ISO text as a date by itself
-            v = _dt.datetime.fromisoformat(v)
+            try:
+                v = _dt.datetime.fromisoformat(v)
+            except ValueError:  # what the other databases raise for such text, not a bare ValueError
+                from .errors import DbError
+                raise DbError("invalid %s for %s: %r" % (k, f.name, v)) from None
         if k == "datetime" and v.tzinfo is not None:  # the driver drops the zone: send UTC
             v = v.astimezone(_UTC)
         return v

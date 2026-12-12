@@ -828,7 +828,7 @@ class AcceptLockTests(unittest.TestCase):
         ls.bind(("127.0.0.1", 0))
         ls.listen(8)
         ls.setblocking(False)
-        box = [multiprocessing.get_context("spawn").Lock()]
+        box = [multiprocessing.get_context("spawn").Lock(), 0.0]
         try:
             self.assertIsNone(_accept(ls, box))  # nothing waiting: None at once, never a blocking accept()
             c = socket.create_connection(ls.getsockname())
@@ -841,11 +841,11 @@ class AcceptLockTests(unittest.TestCase):
             time.sleep(0.1)
             logging.getLogger("hayabusa").disabled = True
             try:
-                s = _accept(ls, box)  # waits 0.5 s, then accepts without the lock from now on
+                s = _accept(ls, box)  # waits 0.5 s, then accepts without the lock for a minute
             finally:
                 logging.getLogger("hayabusa").disabled = False
             self.assertIsNotNone(s)
-            self.assertIsNone(box[0])
+            self.assertGreater(box[1], time.monotonic() + 50)
             s.close()
             c.close()
             c2.close()

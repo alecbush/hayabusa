@@ -424,6 +424,50 @@ class WebSockets(unittest.TestCase):
         self.assertEqual(r["code"], 1000)
 
 
+class PartialMessages(unittest.TestCase):
+    """a message still arriving counts against max_buffered and gets request_timeout, as an upload does"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.pid = start_server(PORT + 2, workers=1, request_timeout=1, ws_ping=0.5, max_buffered=300_000)
+
+    @classmethod
+    def tearDownClass(cls):
+        os.kill(cls.pid, signal.SIGTERM)
+        os.waitpid(cls.pid, 0)
+
+    def ws(self):
+        c = Client("/echo", port=PORT + 2)
+        self.assertEqual(c.status, 101, c.head)
+        c.text()  # the greeting
+        c.s.settimeout(5)  # fail, not hang, if the server keeps the connection
+        return c
+
+    def start_frame(self, c, size, sent):
+        c.s.sendall(bytes([0x82, 0x80 | 127]) + size.to_bytes(8, "big") + b"\0" * 4 + b"x" * sent)
+
+    def test_a_trickled_message_is_closed_after_request_timeout(self):
+        c = self.ws()
+        self.start_frame(c, 95_000, 50_000)
+        for _ in range(6):  # one byte at a time kept it "alive" past every ping: its buffer was held forever
+            time.sleep(0.4)
+            try:
+                c.s.sendall(b"x")
+            except OSError:
+                break
+        self.assertEqual(c.close_code(), 1008)
+
+    def test_partial_messages_past_max_buffered_are_closed(self):
+        held = [self.ws() for _ in range(4)]
+        for c in held:
+            self.start_frame(c, 95_000, 90_000)  # 360 KB held in all: over the 300 KB budget
+        time.sleep(0.3)
+        self.assertIn(1013, [c.close_code() for c in held])
+        fresh = self.ws()  # the worker serves on
+        fresh.send("hi")
+        self.assertEqual(fresh.text(), "hi")
+
+
 class Shutdown(unittest.TestCase):
     def test_sigterm_sends_1001(self):
         pid = start_server(PORT + 1, workers=1, grace=3)

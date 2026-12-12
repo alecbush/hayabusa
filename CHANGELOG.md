@@ -17,6 +17,7 @@
 - The GitHub Actions in the workflows are pinned to commit SHAs.
 - Chunked trailers are capped at 8 KB in total. Many small trailer lines sent slowly used to cost 30 s of CPU on one worker, because each read parsed them all again.
 - A multipart part with an unknown `charset` no longer answers 500.
+- **A WebSocket message still arriving counts against `max_buffered` and gets `request_timeout`**, as an upload does. A client sending the start of a large frame and then one byte now and then kept about 1 MB per connection forever, outside the budget. Over the budget it is closed with 1013, past the time limit with 1008. The count is also no longer pushed below zero when such a connection drops.
 - A WebSocket message split into more than 1,024 fragments is refused (close code 1009). Empty fragments never counted toward `max_message`, so one client could make a worker's memory grow without end.
 - Database connections are encrypted when the server offers TLS: PostgreSQL's `sslmode` now defaults to `prefer` (was `disable`). MySQL takes `ssl=1`, `sslca=` or `ssl=insecure`; Oracle takes `ssl=1` (TCPS).
 - `examples/chat`: sign-in hashes the password for unknown user names too, as its comment promised (the reply time told which names exist), and runs on the thread pool, so scrypt no longer stalls the worker.
@@ -33,11 +34,13 @@
 - PostgreSQL `AlterColumn`: a shorter `max_length` is refused when values are longer, not cut down.
 - `AlterColumn` of a foreign key makes its `on_delete` what the model says, on every database (it was ignored on MySQL, SQL Server and Oracle).
 - SQLite: `migrate()` adds a unique column (as a column plus a unique index; `ADD COLUMN ... UNIQUE` is refused by SQLite), and `DropColumn` drops a unique, foreign key or indexed column (by rebuilding the table where SQLite refuses). Table rebuilds keep the `AUTOINCREMENT` counter, so keys of deleted rows are not handed out again.
-- **Windows: a worker could freeze inside `accept()`** when another worker took the connection first, until the master killed it and its clients were reset. Spawned workers (Windows) now accept under a shared lock, after checking that a connection is waiting; a lock left held by a killed worker is given up after 0.5 s.
+- **Windows: a worker could freeze inside `accept()`** when another worker took the connection first, until the master killed it and its clients were reset. Spawned workers (Windows) now accept under a shared lock, after checking that a connection is waiting; a lock that stays busy for 0.5 s (a worker killed holding it) is skipped for a minute, then tried again.
 - **Migrations run without `query_timeout`.** On MySQL a migration over 10 s (an index on a large table) was cut off by the client while the server finished it unrecorded, so every re-run failed; on the other databases it could never succeed.
 - `c.redirect()` percent-encodes non-ASCII characters (a path or query from the request gave a 500, or a raw Latin-1 byte).
 - `add()` and `set()` of a many-to-many relation no longer raise `Conflict` when another request linked the same pair at the same moment.
 - SQL Server: a `query_timeout` under 1 s is rounded up to 1 s; it used to turn the limit off.
+- MySQL with mysqlclient (not pymysql) gets no `query_timeout`: it could not be lifted for migrations, so a long one was again cut off and left unrecorded.
+- Oracle: date text that is not ISO 8601 raises `DbError`, not `ValueError`. A migration name ending in `\` no longer writes a file that does not compile.
 - `query_timeout` (default 10 s) now applies to MySQL, SQL Server and Oracle too, so a stuck query or a connection a firewall dropped no longer holds a thread forever. Set `query_timeout=0` for the old behaviour.
 - `diff()` and `hayabusa migrate check` report foreign key columns that have no constraint, as `"missing_foreign_keys"`.
 - `publish()` with a topic over 65,535 bytes raises `ValueError` at once, not `OverflowError` later on the loop. `ws.close()` no longer cuts a long reason inside a UTF-8 character.
