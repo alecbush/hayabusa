@@ -8,7 +8,7 @@ import json
 import os
 import secrets
 
-from hayabusa import Hayabusa, HTTPException, upgradeWebSocket
+from hayabusa import Hayabusa, HTTPException, threaded, upgradeWebSocket
 from hayabusa import middleware as mw
 
 app = Hayabusa()
@@ -72,11 +72,13 @@ def index(c):
 
 
 @app.post("/login")
+@threaded  # scrypt takes tens of milliseconds: off the event loop, so other connections keep moving
 def login(c):
     form = c.req.parseBody()
     name, password = str(form.get("user", "")), str(form.get("password", ""))
     salt, want = USERS.get(name, _DUMMY)
-    if not want or not hmac.compare_digest(_hash(password, salt), want):
+    ok = hmac.compare_digest(_hash(password, salt), want)  # hashed for unknown names too: same time
+    if not want or not ok:
         return c.html(LOGIN.replace("ERROR", "Wrong user or password."), 401)
     c.get("session")["user"] = name
     return c.redirect("/")

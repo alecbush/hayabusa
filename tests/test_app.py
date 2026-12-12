@@ -948,7 +948,7 @@ class ChatExampleTests(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("chat_example", path)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        cls.app = mod.app
+        cls.app, cls.mod = mod.app, mod
 
     def login(self, user, password, headers=None):
         return self.app.request("/login", "POST", dict(self.FORM, **(headers or {})),
@@ -965,6 +965,15 @@ class ChatExampleTests(unittest.TestCase):
         self.assertEqual(self.login("nobody", "x")[0], 401)
         self.assertEqual(self.login("bob", "bob-demo-pw", {"Origin": "https://evil.example"})[0], 403)
         self.assertIn(b"Sign out", self.app.request("/", headers={"Cookie": self.cookie("bob", "bob-demo-pw")})[2])
+
+    def test_unknown_user_costs_the_same_hash(self):
+        calls, real = [], self.mod._hash
+        self.mod._hash = lambda pw, salt: calls.append(pw) or real(pw, salt)
+        try:
+            self.assertEqual(self.login("nobody", "x")[0], 401)
+        finally:
+            self.mod._hash = real
+        self.assertEqual(calls, ["x"])  # skipped once, so the reply time told which names exist
 
     def test_room_access(self):
         ws = lambda room, **h: self.app.request("/ws/" + room, headers=dict(self.WS, **h))[0]

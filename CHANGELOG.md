@@ -17,6 +17,7 @@
 - The GitHub Actions in the workflows are pinned to commit SHAs.
 - Chunked trailers are capped at 8 KB in total. Many small trailer lines sent slowly used to cost 30 s of CPU on one worker, because each read parsed them all again.
 - A multipart part with an unknown `charset` no longer answers 500.
+- `examples/chat`: sign-in hashes the password for unknown user names too, as its comment promised (the reply time told which names exist), and runs on the thread pool, so scrypt no longer stalls the worker.
 - `Schema.parse()` and `Schema.partial()` answer 422, not 500 with a traceback, when a schema that contains itself is sent nested very deep.
 
 ### Fixed
