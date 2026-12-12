@@ -127,6 +127,8 @@ class Decimal(Field):
             raise ValueError("must be a decimal number") from None
         if not d.is_finite():
             raise ValueError("must be finite")
+        if d.adjusted() >= self.max_digits - self.places:  # (quantize would raise InvalidOperation on 1e30)
+            raise ValueError("more than %d digits" % self.max_digits)
         q = d.quantize(_decimal.Decimal(1).scaleb(-self.places), rounding=_decimal.ROUND_HALF_EVEN)
         if len(q.as_tuple().digits) > self.max_digits:
             raise ValueError("more than %d digits" % self.max_digits)
@@ -391,6 +393,8 @@ class _M2MDescriptor:
         m = self.m
         m.through  # build the link model so src/dst exist
         other = m.target if self.forward else m.owner
+        if obj.pk is None:  # its links would compare with NULL: every unlinked row
+            raise ValueError("save the %s before using its %s" % (type(obj).__name__, m.name if self.forward else m.reverse_name))
         q = M2MQuery(other, obj._db)
         q._where = (Cmp("=", Col(other, (m.reverse_name if self.forward else m.name,)), obj.pk),)
         q._link = (m, self.forward, obj)
@@ -442,6 +446,8 @@ class _ReverseDescriptor:
     def __get__(self, obj, owner):
         if obj is None:
             return self.col
+        if obj.pk is None:  # "author_id IS NULL" would be every row without an author
+            raise ValueError("save the %s before using its %s" % (type(obj).__name__, self.f.related_name or "related rows"))
         q = Query(self.f.model, obj._db).where(self.f.col == obj.pk)
         q._related = (self.f, obj)
         q._cache = obj.__dict__.get("_prefetch", {}).get(self.f.related_name or self.f.model.__name__.lower() + "_set")
@@ -681,6 +687,8 @@ class Model:
         f = self._meta.by_name.get(name)
         if f is not None:  # remembered, so that save() writes this column and no other
             d = self.__dict__
+            if f.primary_key and d.get("_saved") and value != d.get(f.attr):  # save() would write another row
+                raise AttributeError("the primary key of a saved %s cannot change" % type(self).__name__)
             d.setdefault("_dirty", set()).add(f.attr)
             if name == f.attr and "_cache" in d:
                 d["_cache"].pop(f.name, None)  # book.author_id = 3: the author loaded before is not it

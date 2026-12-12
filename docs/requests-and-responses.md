@@ -79,7 +79,7 @@ Cookies are `HttpOnly` and `SameSite=Lax` by default. Pass `secure=True` on HTTP
 
 ### Streaming and server-sent events
 
-Pass a generator to `c.stream()`. Each piece is sent as soon as it is produced. The generator runs on the worker's thread pool, so it may wait between pieces.
+Pass a generator to `c.stream()`. Each piece is sent as soon as it is produced. The generator runs on the worker's thread pool, so it may wait between pieces. While it waits it holds one pool thread: each open stream takes one of the worker's `threads` (64 by default), which `@threaded` handlers share. For hundreds of long-lived connections per worker, raise `threads` or use [WebSockets](websockets.md).
 
 ```python
 @app.get("/events")

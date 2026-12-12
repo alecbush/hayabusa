@@ -180,9 +180,10 @@ class AppTests(unittest.TestCase):
         self.assertEqual((st, h.get("transfer-encoding"), h["content-length"]), (200, None, str(5 << 20)))
         self.assertEqual(b, b"x" * (5 << 20))
         for bad in ("/static/", "/static/nope", "/static/sub", "/static/.env", "/static/../secret.txt",
-                    "/static/%2e%2e/secret.txt", "/static/sub/../../secret.txt", "/static/a%00b",
+                    "/static/%2e%2e/secret.txt", "/static/sub/../../secret.txt",
                     "/static//etc/passwd", "/static/..%5csecret.txt"):
             self.assertEqual(self.app.request(bad)[0], 404, bad)
+        self.assertEqual(self.app.request("/static/a%00b")[0], 400)  # a decoded control character
 
     def test_static_last_modified(self):
         path = os.path.join(self.dir, "static", "app.css")
@@ -446,6 +447,25 @@ class AppTests(unittest.TestCase):
         self.assertEqual(self.app.request("/p", headers={"Sec-Fetch-Site": "cross-site"})[0], 200)  # GET is safe
         self.app.query("/p", lambda c: c.text("found"))
         self.assertEqual(self.app.request("/p", method="QUERY", headers={"Sec-Fetch-Site": "cross-site"})[0], 200)
+
+    def test_one_origin_given_as_a_string_is_matched_whole(self):
+        self.app.use(mw.csrf(origins="https://admin.example.com"))
+        self.app.use("/api/*", mw.cors(origins="https://app.example.com", credentials=True))
+        self.app.post("/p", lambda c: c.text("done"))
+        self.app.get("/api/x", lambda c: c.text("x"))
+        cross = {"Sec-Fetch-Site": "cross-site"}
+        self.assertEqual(self.app.request("/p", "POST", {"Origin": "https://admin.example", **cross})[0], 403)
+        self.assertEqual(self.app.request("/p", "POST", {"Origin": "https://admin.example.com", **cross})[0], 200)
+        h = self.app.request("/api/x", headers={"Origin": "https://app.example"})[1]
+        self.assertNotIn("access-control-allow-origin", h)
+        h = self.app.request("/api/x", headers={"Origin": "https://app.example.com"})[1]
+        self.assertEqual(h["access-control-allow-origin"], "https://app.example.com")
+        from hayabusa import upgradeWebSocket
+        self.app.get("/ws", upgradeWebSocket(lambda c: {}, origins="https://app.example.com"))
+        ws = {"Upgrade": "websocket", "Connection": "Upgrade", "Sec-WebSocket-Version": "13",
+              "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ=="}
+        self.assertEqual(self.app.request("/ws", headers={"Origin": "https://app.example", **ws})[0], 403)
+        self.assertEqual(self.app.request("/ws", headers={"Origin": "https://app.example.com", **ws})[0], 101)
 
     def test_query_method(self):
         self.app.query("/search", lambda c: c.json({"got": c.req.json()}))

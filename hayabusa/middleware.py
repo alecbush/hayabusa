@@ -41,6 +41,7 @@ def cors(origins="*", methods="GET, POST, PUT, PATCH, DELETE, OPTIONS, QUERY", h
     (cookies, Authorization) list the origins: browsers refuse "*" there, and so does this function."""
     if credentials and origins == "*":
         raise ValueError("cors(credentials=True) needs an explicit list of origins")
+    origins = _origin_list(origins)
 
     def mw(c, next):
         origin = c.req.header("origin")
@@ -65,6 +66,8 @@ def csrf(origins=()):
     site. Uses the Sec-Fetch-Site and Origin headers, so forms need no token. Requests without either
     header (curl, server-to-server) pass: they carry no browser cookies to abuse.
     origins: other origins allowed to post here, e.g. ["https://admin.example.com"]."""
+    origins = _origin_list(origins)
+
     def mw(c, next):
         if c.req.method not in ("GET", "HEAD", "OPTIONS", "QUERY"):
             h = c.req.header
@@ -78,6 +81,11 @@ def csrf(origins=()):
                 raise HTTPException(403, "cross-site request blocked")
         return next()
     return mw
+
+
+def _origin_list(origins):
+    """one origin given as a string -> a list of it: `origin in "https://a.example.com"` would be a substring test"""
+    return [origins] if isinstance(origins, str) and origins != "*" else origins
 
 
 def _b64(raw):

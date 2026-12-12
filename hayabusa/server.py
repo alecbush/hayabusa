@@ -186,6 +186,7 @@ _BAD_TARGET = re.compile(rb"[\x00-\x20\x7f-\xff]").search  # request targets are
 _HEX = re.compile(rb"[0-9a-fA-F]{1,16}").fullmatch
 _BAD_HEADER_LINE = re.compile(rb"\r\n(?![!#$%&'*+.^_`|~0-9A-Za-z-]+:)").search  # name must be a token, then ':' at once
 _CTL = re.compile(rb"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]").search  # NUL and other controls (CR/LF are checked separately)
+_CTL_ANY = re.compile(rb"[\x00-\x1f\x7f]").search
 _TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+").fullmatch  # header names (RFC 9110 token)
 _BAD_VALUE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]").search    # CR/LF/controls: header injection
 _COOKIE_VALUE = re.compile(r"[!#-+\--:<-\[\]-~]*").fullmatch    # RFC 6265 cookie-octet
@@ -304,7 +305,7 @@ class Req:
     def json(self):
         try:
             return _jsonlib.loads(self.body)
-        except ValueError:
+        except (ValueError, RecursionError):  # RecursionError: nested deeper than the parser goes
             raise HTTPException(400, "invalid JSON body") from None
 
     def parseBody(self):
@@ -338,6 +339,10 @@ def _parse_multipart(ct, body, max_parts=1000):
     from email.parser import BytesParser
     if "boundary=" not in ct:
         raise HTTPException(400, "multipart body without boundary")
+    boundary = ct.split("boundary=", 1)[1].split(";", 1)[0].strip().strip('"')
+    # counted before parsing: the email parser costs seconds on a body of many tiny parts
+    if body.count(b"--" + boundary.encode("latin-1")) > max_parts + 1:  # + 1: the closing delimiter
+        raise HTTPException(413, "too many multipart parts")
     msg = BytesParser(policy=policy.HTTP).parsebytes(b"Content-Type: " + ct.encode("latin-1") + b"\r\n\r\n" + body)
     if not msg.is_multipart() or msg.defects:
         raise HTTPException(400, "malformed multipart body")
@@ -435,7 +440,7 @@ class Context:
         return (self._status, self.app.templates.render(name, **values).encode(), _HTML)
 
     def body(self, data, status=None, headers=None, content_type="application/octet-stream"):
-        return self._out(data, content_type.encode(), status, headers)
+        return self._out(data, _ctype(content_type), status, headers)
 
     def stream(self, iterable, content_type="text/plain; charset=UTF-8", status=None, headers=None, length=None):
         """stream a generator of str/bytes chunks (chunked transfer encoding; with length=, the exact byte count,
@@ -443,7 +448,7 @@ class Context:
         Chunks are pulled on the worker's thread pool (listen(threads=), default 64), so a generator may
         wait (sleep, poll, block on I/O) without stalling other requests. Code inside it runs on a
         thread: use thread-safe resources (the ORM gives each thread its own connection)."""
-        return self._out(iterable if length is None else _Sized(iterable, length), content_type.encode(), status, headers)
+        return self._out(iterable if length is None else _Sized(iterable, length), _ctype(content_type), status, headers)
 
     def redirect(self, location, status=302):
         self.header("Location", location)
@@ -456,6 +461,12 @@ class Context:
         if type(body) is str:
             body = body.encode()
         return self._out(body or b"", None if body == b"" else _BIN, status, headers)
+
+
+def _ctype(content_type):
+    if _BAD_VALUE(content_type):  # CR/LF would start a header of the client's choosing
+        raise ValueError("invalid content type %r" % content_type)
+    return content_type.encode("latin-1")
 
 
 class _Sized:
@@ -499,7 +510,7 @@ def _compile(path):
         else:
             out.append("(?P<%s>%s)" % (m.group(1), m.group(2)[1:-1] if m.group(2) else "[^/]+"))
         pos = m.end()
-    out.append(re.escape(path[pos:]) + "$")
+    out.append(re.escape(path[pos:]) + r"\Z")  # not "$": that also matches before a final newline
     return re.compile("".join(out))
 
 
@@ -855,6 +866,8 @@ class Hayabusa:
             raw, query = target, ""
         if b"%" in raw:
             raw = unquote_to_bytes(raw)
+            if _CTL_ANY(raw):  # a decoded control character: never a real path, and it would forge log lines
+                return _bad_path, (), raw.decode("latin-1"), query, {}
         hit = static.get((method, raw))
         if hit is not None:
             return hit[0], hit[1], raw.decode("utf-8", "replace"), query, {}
@@ -984,15 +997,20 @@ class Hayabusa:
                     return self._fail(st, out, 400)
                 if lh[te + 20:e if e >= 0 else None].strip() != b"chunked":
                     return self._fail(st, out, 501)
+                if st.chunk is None:
+                    st.chunk = []
                 try:
-                    r = _dechunk(buf, end, self.max_body)
+                    r = _dechunk(buf, end, self.max_body, st.chunk)
                 except OverflowError:
                     return self._fail(st, out, 413)
                 except ValueError:
                     return self._fail(st, out, 400)
                 if r is None:
+                    if len(buf) - end > 2 * self.max_body + 65536:  # framing many times the body: tiny chunks
+                        return self._fail(st, out, 413)
                     self._maybe_continue(st, out, lh)
                     break
+                st.chunk = None
                 body, end = r
             elif ncl:
                 if ncl > 1:
@@ -1252,14 +1270,22 @@ class Hayabusa:
         deadline = 0.0
         next_sweep = time.monotonic() + 1
 
+        # request bytes all connections hold now: kept as they change, and recounted exactly every second
+        held = [0]
+
+        def cost(st):
+            return st.size if st.parts else len(st.buf)
+
         def linger_close(st, data=b""):
             """send a final reply, stop writing, and read-and-discard input for up to 2 s before closing.
             Closing while the client is still uploading would reset the connection and lose the reply."""
+            held[0] -= cost(st)
             try:
                 if data:
                     st.s.send(data)
                 st.s.shutdown(socket.SHUT_WR)
             except OSError:
+                st.parts, st.buf = [], b""  # already subtracted above
                 drop(st)
                 return
             st.parts, st.need, st.size, st.buf, st.pend = [], 0, 0, b"", b""
@@ -1271,6 +1297,8 @@ class Hayabusa:
                     sel.register(st.s, R, st)
 
         def drop(st):
+            if st in conns:
+                held[0] -= cost(st)
             conns.discard(st)
             st.parts, st.need, st.size = [], 0, 0
             ws = st.ws
@@ -1409,6 +1437,7 @@ class Hayabusa:
                         sel.register(s, R, st)
                     continue
                 s = st.s
+                before = cost(st)
                 if ev & W:
                     try:
                         n = s.send(st.pend)
@@ -1480,7 +1509,9 @@ class Hayabusa:
                         st.parts.append(data)
                         st.size += len(data)
                         st.last = now
-                        if st.size > 1024 * 1024 and sum(c.size if c.need else len(c.buf) for c in conns) > max_buffered:
+                        held[0] += st.size - before
+                        before = st.size
+                        if st.size < st.need and st.size > self.max_header and held[0] > max_buffered:
                             st.close = True  # this worker holds too many request bodies: shed load, don't get OOM-killed
                             linger_close(st, _error(503))
                             continue
@@ -1493,6 +1524,7 @@ class Hayabusa:
                 st.last = now
                 try:
                     out, st.close = process(st, stopping)
+                    held[0] += cost(st) - before
                 except Exception:  # e.g. a handler returned a malformed response: lose this connection, not the worker
                     log.exception("request processing failed")
                     try:
@@ -1513,6 +1545,11 @@ class Hayabusa:
                     continue
                 if st.need > 1024 * 1024 and sum(c.need for c in conns) > max_buffered:
                     st.close = True  # declared bodies would exceed this worker's memory budget: refuse before reading
+                    linger_close(st, out + _error(503))
+                    continue
+                if (not st.close and st.stream is None and cost(st) > self.max_header
+                        and held[0] > max_buffered):  # incomplete requests, chunked ones too, past the budget
+                    st.close = True
                     linger_close(st, out + _error(503))
                     continue
                 if out:
@@ -1544,6 +1581,7 @@ class Hayabusa:
                 hub.dead.clear()
             if now >= next_sweep:
                 next_sweep = now + 1
+                held[0] = sum(cost(c) for c in conns)
                 for st in tuple(conns):
                     ws = st.ws
                     if ws is not None:
@@ -1639,6 +1677,9 @@ def upgradeWebSocket(factory=None, *, origins=None, protocols=None, max_message=
     ws.send() from there (thread-safe).
     origins: None = browsers must be same-origin (blocks cross-site WebSocket hijacking); a list of allowed
     origins such as ["https://app.example.com"]; or "*" to allow any (only for public, cookie-less endpoints)."""
+    if isinstance(origins, str) and origins != "*":
+        origins = [origins]  # "x" in "https://x.example" would be a substring test
+
     def wrap(make):
         def handler(c):
             h = c.req.header
@@ -1844,7 +1885,7 @@ class _Peer:
 
 class _Hub:
     """per-worker WebSocket state: topic subscriptions, output queue for other threads, relay to other workers"""
-    RELAY_MAX = 512 * 1024          # largest message published across workers
+    RELAY_MAX = 200 * 1024          # largest message published across workers: one datagram fits a stock socket buffer
     RELAY_QUEUE_MAX = 64 << 20      # per peer; beyond this the peer is hopelessly behind and messages are dropped
 
     def __init__(self, sel, wake_w, pubsub, max_pending):
@@ -1923,7 +1964,7 @@ class _Hub:
         t = topic.encode()
         # refused here, in the caller's thread: raised later on the loop it would take the worker down
         if relay and self.peers and 3 + len(t) + len(payload) > self.RELAY_MAX:
-            raise ValueError("published message too large to relay between workers (max 512 KB)")
+            raise ValueError("published message too large to relay between workers (max %d KB)" % (self.RELAY_MAX >> 10))
         if self.later(self.publish, topic, data, exclude):
             return
         frame = _ws_frame(2 if binary else 1, payload)
@@ -1952,7 +1993,9 @@ class _Hub:
             n = p.s.send(msg)
         except (BlockingIOError, InterruptedError):
             n = 0
-        except OSError:
+        except OSError as e:
+            if e.errno == errno.EMSGSIZE:  # larger than the channel takes: say so instead of losing it silently
+                log.error("pub/sub message of %d bytes is too large for the relay between workers", len(msg))
             return  # peer gone (restarting); it re-reads its socket when back
         if n < len(msg):  # SOCK_SEQPACKET sends whole messages or nothing; a stream may send part
             p.out.append(msg[n:] if (n and not self.seq) else msg)
@@ -2014,7 +2057,7 @@ class _Hub:
 
 class _Conn:
     __slots__ = ("s", "fd", "buf", "pend", "close", "last", "t0", "cont", "stream", "chunked", "pulling", "dead",
-                 "need", "parts", "size", "linger", "ws", "ws_accept")
+                 "need", "parts", "size", "linger", "ws", "ws_accept", "chunk")
 
     def __init__(self):
         self.s = None
@@ -2034,6 +2077,7 @@ class _Conn:
         self.linger = False  # closing after an error: discard input briefly so the client sees the reply
         self.ws = None         # WebSocket once upgraded
         self.ws_accept = None  # set by _process when a handler accepted an upgrade
+        self.chunk = None      # where decoding an incomplete chunked body stopped (see _dechunk)
 
 
 def _peer_closed(s):
@@ -2046,16 +2090,27 @@ def _peer_closed(s):
         return True
 
 
-def _dechunk(buf, p, limit):
+def _dechunk(buf, p, limit, state=None):
     """decode a chunked body starting at p -> (body, end offset), or None if incomplete.
-    shortcut: re-parses from the start as data arrives (quadratic for huge chunked uploads); fine under max_body"""
-    parts, total = [], 0
+    state: a list kept for one request between calls; an incomplete body resumes where the last call stopped
+    instead of being parsed again from the start (which made many tiny chunks cost quadratic time)."""
+    body_start = p
+    if state and state[0] == p:
+        _, p, parts, total = state
+    else:
+        parts, total = [], 0
+
+    def wait(at):  # incomplete: remember the complete chunks so far, and where the next one starts
+        if state is not None:
+            state[:] = [body_start, at, parts, total]
+        return None
     while True:
+        start = p
         e = buf.find(b"\r\n", p)
         if e < 0:
             if len(buf) - p > 1024:
                 raise ValueError("chunk size line too long")
-            return None
+            return wait(start)
         line = buf[p:e]
         if b"\n" in line or b"\r" in line or _CTL(line):
             raise ValueError("bad chunk size line")
@@ -2072,7 +2127,7 @@ def _dechunk(buf, p, limit):
                 if e < 0:
                     if len(buf) - p > 8192:
                         raise ValueError("trailers too long")
-                    return None
+                    return wait(start)
                 if e == p:
                     return b"".join(parts), e + 2
                 field = buf[p:e]
@@ -2080,15 +2135,19 @@ def _dechunk(buf, p, limit):
                         or field.split(b":", 1)[0].lower() in (b"content-length", b"transfer-encoding", b"host")):
                     raise ValueError("bad trailer field")
                 p = e + 2
-        total += n
-        if total > limit:
+        if total + n > limit:
             raise OverflowError
         if len(buf) < p + n + 2:
-            return None
+            return wait(start)
         if buf[p + n:p + n + 2] != b"\r\n":
             raise ValueError("chunk missing CRLF")
+        total += n
         parts.append(buf[p:p + n])
         p += n + 2
+
+
+def _bad_path(c):
+    raise HTTPException(400, "control character in the path")
 
 
 def _default_not_found(c):

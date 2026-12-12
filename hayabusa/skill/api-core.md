@@ -471,6 +471,7 @@ c.stream(iterable, content_type="text/plain; charset=UTF-8", status=None, header
 - The status line and headers are sent before the first chunk. An exception inside the generator is logged and the connection is closed.
 - When the client disconnects, the generator is closed (its `finally` runs) once its current `next()` returns.
 - An idle stream is not timed out by `idle_timeout` while the client is connected (it is dropped only if the client has left).
+- A generator holds one pool thread while it waits for its next piece: each open stream uses one of `threads`, which `@threaded` handlers share.
 - There is no dedicated SSE helper: stream `text/event-stream` yourself.
 
 ```python
@@ -665,7 +666,7 @@ app.publish(topic, data)
 - Sends `data` (`str` -> text, `bytes` -> binary) to every socket subscribed to `topic` in every worker of this server (workers relay over private socket pairs; no broker). Includes the caller's own worker; excludes nobody (use `ws.publish` to exclude the sender).
 - Thread-safe: call from callbacks, inline or `@threaded` handlers, or your own threads.
 - Works only inside a running worker. Raises `RuntimeError("publish() works inside a running server")` in the master process, in `app.request()` tests, and before `listen()`. Threads started at import time run in the master (forked workers do not inherit them), so start background publishers lazily inside a worker (example below).
-- With more than one worker, a message larger than 512 KB (topic + payload) raises `ValueError`. A worker that falls more than 64 MB behind in relayed messages has messages dropped (logged).
+- With more than one worker, a message larger than 200 KB (topic + payload) raises `ValueError`. A worker that falls more than 64 MB behind in relayed messages has messages dropped (logged).
 - Across several servers, use an external broker and call `app.publish()` when a message arrives.
 
 ### Server-managed behaviour

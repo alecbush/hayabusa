@@ -2,6 +2,7 @@
 import contextlib
 import copy
 import decimal as _decimal
+import hashlib
 import logging
 import os
 import re
@@ -69,8 +70,15 @@ def create_table_sql(model, dia, table=None):
     return stmts
 
 
+def _ix_name(*parts):
+    """an index name. Oracle < 12.2 limits identifiers to 30 characters: a longer name keeps its start and ends
+    in a hash of the whole, so two long names never cut down to the same one"""
+    name = "_".join(parts)
+    return name if len(name) <= 30 else name[:21] + "_" + hashlib.sha1(name.encode()).hexdigest()[:8]
+
+
 def _index_sql(dia, meta, f):
-    name = ("ix_%s_%s" % (meta.table, f.column))[:30]  # Oracle < 12.2 limits identifiers to 30 chars
+    name = _ix_name("ix", meta.table, f.column)
     return "CREATE INDEX %s ON %s (%s)" % (dia.quote(name), dia.quote(meta.table), dia.quote(f.column))
 
 
@@ -99,6 +107,20 @@ def migrate(models, db=None, dry_run=False):
     models = list(models)
     db = _db(db, models[0] if models else None)  # (else the database the models are bound to)
     dia = db.dialect
+    if dry_run:
+        return _plan(models, db)
+    # one run at a time, and the tables are read under the lock: servers that start together take turns, and the
+    # later ones find nothing to do. SQLite has no lock of its own: its transaction (BEGIN IMMEDIATE) is one.
+    with _migration_lock(db), db.transaction() if dia.name in ("postgresql", "sqlite", "mssql") else contextlib.nullcontext():
+        plan = _plan(models, db)
+        for stmt in plan:  # Postgres, SQLite and SQL Server run DDL inside the transaction: all or nothing
+            db._execute(stmt)
+    return plan
+
+
+def _plan(models, db):
+    """the statements migrate() runs"""
+    dia = db.dialect
     plan = []
     for m in _ordered(_with_links(models)):
         meta = m._meta
@@ -116,10 +138,6 @@ def migrate(models, db=None, dry_run=False):
             plan.append("ALTER TABLE %s %s %s" % (dia.quote(meta.table), add, _column_def(dia, f, for_add=True)))
             if (f.index or isinstance(f, ForeignKey)) and not f.unique:
                 plan.append(_index_sql(dia, meta, f))
-    if not dry_run:
-        with db.transaction() if dia.name in ("postgresql", "sqlite", "mssql") else contextlib.nullcontext():
-            for stmt in plan:  # Postgres, SQLite and SQL Server run DDL inside the transaction: all or nothing
-                db._execute(stmt)
     return plan
 
 
@@ -204,11 +222,14 @@ class DropColumn(Operation):
     def sql(self, db):
         d = db.dialect
         out = []
-        ix = d.quote(("ix_%s_%s" % (self.table, self.column))[:30])
-        if d.name == "sqlite":  # SQLite refuses to drop an indexed column
-            out.append("DROP INDEX IF EXISTS %s" % ix)
-        elif d.name == "mssql":
-            out.append("DROP INDEX IF EXISTS %s ON %s" % (ix, d.quote(self.table)))
+        name = _ix_name("ix", self.table, self.column)
+        old = ("ix_%s_%s" % (self.table, self.column))[:30]  # what versions before 0.3 named a long one
+        for ix in (name,) if old == name else (name, old):
+            ix = d.quote(ix)
+            if d.name == "sqlite":  # SQLite refuses to drop an indexed column
+                out.append("DROP INDEX IF EXISTS %s" % ix)
+            elif d.name == "mssql":
+                out.append("DROP INDEX IF EXISTS %s ON %s" % (ix, d.quote(self.table)))
         out.append("ALTER TABLE %s DROP COLUMN %s" % (d.quote(self.table), d.quote(self.column)))
         return out
 
@@ -233,8 +254,24 @@ class AlterColumn(Operation):
         if d.name == "sqlite":
             return RebuildTable(self.model).sql(db)
         if d.name == "postgresql":
-            return ["ALTER TABLE %s ALTER COLUMN %s TYPE %s USING %s::%s, ALTER COLUMN %s %s NOT NULL" % (
-                t, c, typ, c, typ, c, "DROP" if f.null else "SET")]
+            # text: no USING cast, which would cut longer values short; without it PostgreSQL refuses them
+            using = "" if f.kind == "text" else " USING %s::%s" % (c, typ)
+            out = ["ALTER TABLE %s ALTER COLUMN %s TYPE %s%s, ALTER COLUMN %s %s NOT NULL" % (
+                t, c, typ, using, c, "DROP" if f.null else "SET")]
+            if isinstance(f, ForeignKey):  # its ON DELETE lives on the constraint: make it again as the model says
+                tm = f.target._meta
+                rows = db.sql("SELECT con.conname FROM pg_constraint con JOIN pg_attribute a ON a.attrelid = con.conrelid "
+                              "AND a.attnum = ANY(con.conkey) WHERE con.conrelid = to_regclass(:t) AND con.contype = 'f' "
+                              "AND a.attname = :c", t=t, c=f.column).all()
+                fk = "ON DELETE " + f.on_delete if f.on_delete != "NO ACTION" else ""
+                drops = "".join("DROP CONSTRAINT %s, " % d.quote(r["conname"]) for r in rows)
+                out.append("ALTER TABLE %s %sADD CONSTRAINT %s FOREIGN KEY (%s) REFERENCES %s (%s) %s" % (
+                    t, drops, d.quote(rows[0]["conname"] if rows else "%s_%s_fkey" % (self.model._meta.table, f.column)),
+                    c, d.quote(tm.table), d.quote(tm.pk.column), fk))
+            return out
+        if isinstance(f, ForeignKey):
+            _log.warning("AlterColumn(%s, %r): on %s the foreign key's ON DELETE is left as it is; change it with "
+                         "RunSQL if it differs", self.model.__name__, self.field, d.name)
         if d.name == "mysql":
             return ["ALTER TABLE %s MODIFY COLUMN %s %s %sNULL" % (t, c, typ, "" if f.null else "NOT ")]
         if d.name == "mssql":
@@ -283,7 +320,7 @@ class AddIndex(Operation):
         d = db.dialect
         meta = self.model._meta
         cols = [meta.by_name[f].column for f in self.fields]
-        name = self.name or ("%s_%s_%s" % ("ux" if self.unique else "ix", meta.table, "_".join(cols)))[:30]
+        name = self.name or _ix_name("ux" if self.unique else "ix", meta.table, *cols)
         return ["CREATE %sINDEX %s ON %s (%s)" % ("UNIQUE " if self.unique else "", d.quote(name), d.quote(meta.table),
                                                  ", ".join(d.quote(c) for c in cols))]
 
@@ -300,7 +337,7 @@ class DropIndex(Operation):
 
     def sql(self, db):
         d = db.dialect
-        name = self.name or ("%s_%s_%s" % ("ux" if self.unique else "ix", self.table, "_".join(self.columns)))[:30]
+        name = self.name or _ix_name("ux" if self.unique else "ix", self.table, *self.columns)
         on = " ON %s" % d.quote(self.table) if d.name in ("mysql", "mssql") else ""
         return ["DROP INDEX %s%s" % (d.quote(name), on)]
 
@@ -371,6 +408,15 @@ class RebuildTable(Operation):
         d = db.dialect
         meta = self.model._meta
         have = {r[0] for r in db._execute(d.columns_sql(), [meta.table]).rows}
+        extra = have - {self.renames.get(f.column, f.column) for f in meta.fields}
+        if extra:  # the copy takes the model's columns only: these would be deleted with their data
+            raise ValueError("rebuilding %s would delete its columns %s, which the model does not have: drop them first "
+                             "(DropColumn), or add them to the model" % (meta.table, ", ".join(sorted(extra))))
+        kept = []  # indexes made outside the model (AddIndex, RunSQL): made again after the rebuild
+        if d.name == "sqlite":
+            own = {_ix_name("ix", meta.table, f.column) for f in meta.fields}
+            kept = [r[1] for r in db._execute("SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ? "
+                                              "AND sql IS NOT NULL ORDER BY name", [meta.table]).rows if r[0] not in own]
         tmp = "_new_" + meta.table
         cols = []
         srcs = []
@@ -394,7 +440,7 @@ class RebuildTable(Operation):
         for f in meta.fields:
             if (f.index or isinstance(f, ForeignKey)) and not f.unique and not f.primary_key:
                 out.append(_index_sql(d, meta, f))
-        return out
+        return out + kept
 
     def state(self, state):
         state[self.model._meta.table] = _snapshot(self.model)
@@ -505,6 +551,9 @@ def _run(db, name, ops, up):
     """run one migration's operations, then record it (up) or forget it (down)"""
     d = db.dialect
     if d.name == "sqlite":  # table rebuilds must not fire ON DELETE CASCADE: FK enforcement off, checked at the end
+        if getattr(db._tl, "depth", 0):  # (SQLite ignores the PRAGMA inside a transaction)
+            raise ValueError("run migrations outside db.transaction(): on SQLite a table rebuild inside one would "
+                             "delete the rows that reference the table")
         db.execute_raw("PRAGMA foreign_keys = OFF")
     try:
         with db.transaction() if d.name in ("postgresql", "sqlite", "mssql") else contextlib.nullcontext():

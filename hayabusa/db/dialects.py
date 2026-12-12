@@ -147,6 +147,8 @@ class SQLiteDialect(Dialect):
             return None
         k = f.kind
         if k == "datetime" or k == "date" or k == "time":
+            if not hasattr(v, "isoformat"):  # already text, such as where(published="2024-01-01")
+                return v
             if k == "datetime" and f.tz and v.tzinfo is not None:
                 v = v.astimezone(_UTC)
             return v.isoformat()

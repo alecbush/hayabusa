@@ -278,6 +278,49 @@ def status_of(resp):
 
 
 class InProcess(unittest.TestCase):
+    def test_control_characters_in_the_path_are_refused(self):
+        a = Hayabusa()
+        a.use("/admin", lambda c, next: c.text("sign in", 401))
+        a.get("/admin", lambda c: c.text("secret"))
+        a.get("/users/:id{[0-9]+}", lambda c: c.text(c.req.param("id")))
+        a.get("/:page{[a-z]+}", lambda c: c.text("page"))
+        self.assertEqual(a.request("/users/12%0A")[0], 400)  # "$" matched before the newline
+        self.assertEqual(a.request("/admin%0A")[0], 400)      # skipped the exact-path middleware
+        self.assertEqual(a.request("/admin")[0], 401)
+        self.assertEqual(a.request("/users/12")[::2], (200, b"12"))
+
+    def test_content_type_cannot_add_headers(self):
+        a = Hayabusa()
+        a.get("/f", lambda c: c.body(b"x", content_type=c.req.query("t")))
+        a.get("/s", lambda c: c.stream(iter([b"x"]), content_type=c.req.query("t")))
+        for path in ("/f", "/s"):
+            st, h, _ = a.request(path + "?t=text/plain%0d%0aSet-Cookie:%20pwn=1")
+            self.assertEqual((st, "set-cookie" in h), (500, False))
+        self.assertEqual(a.request("/f?t=text/csv")[1]["content-type"], "text/csv")
+
+    def test_many_tiny_multipart_parts_are_refused_before_parsing(self):
+        body = b"--b\r\n\r\n" * 150_000
+        t = time.perf_counter()
+        st, _, b = app.request("/form", "POST", {"Content-Type": "multipart/form-data; boundary=b"}, body)
+        self.assertEqual((st, b), (413, b"too many multipart parts"))
+        self.assertLess(time.perf_counter() - t, 1.0)  # parsing it took about 10 s
+
+    def test_deeply_nested_json_is_a_bad_request(self):
+        a = Hayabusa()
+        a.post("/j", lambda c: c.json(c.req.json()))
+        self.assertEqual(a.request("/j", "POST", body=b"[" * 200_000)[0], 400)
+
+    def test_chunked_body_decoding_resumes(self):
+        from hayabusa.server import _dechunk
+        raw = b"1\r\nX\r\n" * 100_000 + b"0\r\n\r\n"  # 600 KB of framing for a 100 KB body
+        state, buf, t = [], b"", time.perf_counter()
+        for i in range(0, len(raw), 4096):  # arriving in pieces, as from a socket
+            buf += raw[i:i + 4096]
+            r = _dechunk(buf, 0, 1 << 20, state)
+        self.assertEqual(r, (b"X" * 100_000, len(raw)))
+        self.assertLess(time.perf_counter() - t, 2.0)  # re-parsing from the start each time took minutes
+        self.assertEqual(_dechunk(b"3\r\nabc\r\n0\r\n\r\n", 0, 10), (b"abc", 13))
+
     def test_routes_and_types(self):
         self.assertEqual(app.request("/")[::2], (200, b"hello"))
         st, h, b = app.request("/lambda")
@@ -711,6 +754,39 @@ class Recovery(unittest.TestCase):
             _kill(pid)
 
     def test_unsent_responses_are_capped(self):
+        self._unsent_responses_are_capped()
+
+    def test_chunked_and_small_uploads_count_against_the_memory_budget(self):
+        port = PORT + 9
+        pid = _start(port, workers=1, max_buffered=4 * 1024 * 1024)
+        socks, refused = [], 0
+        try:
+            time.sleep(0.8)
+            for i in range(12):  # 12 x 1 MB, unfinished: 3 times the budget
+                x = socket.create_connection(("127.0.0.1", port))
+                head = (b"POST /raw HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n200000\r\n" if i % 2 else
+                        b"POST /raw HTTP/1.1\r\nHost: x\r\nContent-Length: 1000000\r\n\r\n")
+                try:
+                    x.sendall(head + b"a" * 900_000)
+                except OSError:
+                    refused += 1
+                socks.append(x)
+                time.sleep(0.05)
+            for x in socks:
+                x.settimeout(0.5)
+                try:
+                    if x.recv(100).startswith(b"HTTP/1.1 503"):
+                        refused += 1
+                except (socket.timeout, OSError):
+                    pass
+            self.assertGreaterEqual(refused, 6)
+            self.assertEqual(status_of(raw_request(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", port)), 200)
+        finally:
+            for x in socks:
+                x.close()
+            _kill(pid)
+
+    def _unsent_responses_are_capped(self):
         port = PORT + 8
         pid = _start(port, workers=1, max_buffered=4 * 1024 * 1024, write_timeout=60)
         socks = []

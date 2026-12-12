@@ -185,7 +185,7 @@ class Cmp(Node):
     def _key(self, leaves):
         if type(self.lhs) is Col and type(self.rhs) in _PLAIN:
             leaves.append(self)
-            return self.op, self.lhs._parts
+            return self.op, self.lhs._model, self.lhs._parts  # the model too: Other.title must still be refused
         return None
 
 
@@ -232,9 +232,12 @@ class In(Node):
             sub = self.values._comp()
             sub.params = c.params  # one list: the subquery's placeholders number on from the outer query's
             return "%s IN (%s)" % (left, self.values._compile(sub)[0])
-        if not self.values:
-            return c.dia.empty_false()
-        return "%s IN (%s)" % (left, ", ".join(c.value(v, f) for v in self.values))
+        values = [v for v in self.values if v is not None]
+        if not values:
+            return "%s IS NULL" % left if len(values) < len(self.values) else c.dia.empty_false()
+        sql = "%s IN (%s)" % (left, ", ".join(c.value(v, f) for v in values))
+        # "x IN (1, NULL)" is never false, only unknown, so its NOT would match no row at all
+        return "(%s OR %s IS NULL)" % (sql, left) if len(values) < len(self.values) else sql
 
 
 class Between(Node):

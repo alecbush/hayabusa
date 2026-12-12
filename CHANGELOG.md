@@ -1,5 +1,43 @@
 # Changelog
 
+## Unreleased
+
+### Security
+
+- A multipart form body of many tiny parts no longer stalls a worker for seconds: parts are counted before parsing.
+- A chunked upload in tiny chunks no longer slows every other request on its worker: decoding resumes where it stopped instead of starting over on each read, and framing above twice `max_body` gets 413.
+- `max_buffered` now counts every request body a worker holds, chunked ones and those under 1 MB included.
+- A percent-encoded control character in the path (`/admin%0A`) gets 400. It used to match routes whose pattern ended before the newline, skip exact-path middleware, and forge log lines. Route patterns now end in `\Z`, not `$`.
+- `c.body()` and `c.stream()` refuse a `content_type` with CR or LF instead of writing it into the response head.
+- `cors()`, `csrf()` and `upgradeWebSocket()` given one origin as a string match it whole, not as a substring.
+- `save()` cannot be pointed at another row: setting the primary key of a saved object raises `AttributeError`.
+- `limit()` and `offset()` refuse negative numbers (`LIMIT -1` is no limit on SQLite and slipped past the guard on `delete()` and `update()`).
+- `join(how=)` takes `JOIN`, `INNER JOIN`, `LEFT JOIN` or `LEFT OUTER JOIN` only.
+
+### Fixed
+
+- **PostgreSQL: a transaction whose block caught a database error committed nothing, silently.** It now raises `DbError`.
+- **A connection lost inside a transaction** made the rest of the block run in autocommit on a new connection. Now every statement up to the end of the outermost block raises `Unavailable`. Errors whose text contains "closed" no longer count as a lost SQLite connection, and psycopg's own broken-connection flag counts on PostgreSQL.
+- A failed `COMMIT` rolls back before it raises, instead of leaving the connection inside the transaction. Errors of `BEGIN`, `COMMIT` and savepoints are `DbError`s.
+- SQLite transactions start with `BEGIN IMMEDIATE`, so a block that reads and then writes waits for another writer instead of failing at once with "database is locked".
+- `migrate()` reads and creates the tables under the migration lock (one SQLite transaction on SQLite), so servers that start together no longer crash with "already exists". Opening a new SQLite file from several processes at once no longer fails on setting WAL mode.
+- SQLite `AlterColumn` / `RebuildTable` refuses to run when the table has columns the model lacks, instead of deleting them, and keeps indexes made by `AddIndex` or `RunSQL`.
+- PostgreSQL `AlterColumn`: a shorter `max_length` is refused when values are longer, not cut down; a changed `on_delete` replaces the foreign key. MySQL, SQL Server and Oracle log a warning that `on_delete` is left as it is.
+- `upgrade()` and `downgrade()` inside `db.transaction()` on SQLite raise: there SQLite cannot turn foreign keys off, and a table rebuild deleted the rows that referenced the table.
+- Index names over 30 characters end in a hash instead of being cut, so two long names no longer collide. `DropColumn` drops both the new and the old name. For an index made by an earlier version with a long name, pass `name=` to `DropIndex`.
+- Relations of an unsaved object (`Author().books`) raise instead of matching every row whose key is NULL.
+- `~col.in_([..., None])` and `col.in_([..., None])` treat `None` as `IS NULL`.
+- `include()` loads related rows 1000 keys at a time, under every database's parameter limit.
+- A failed `insert()` leaves its objects unsaved, without keys.
+- The cached SQL of a query shape no longer skips the check that a column belongs to the queried model.
+- A decimal with too many digits (`"1e30"`) is a `ValidationError`, not `decimal.InvalidOperation`. A deeply nested JSON body is a 400, not a 500. On SQLite, a date given as text in `where()` and a `Decimal` in a computed expression work.
+- A statement without parameters is sent without them, so a literal `%` works on MySQL.
+- The pub/sub relay between workers takes messages up to 200 KB (it was 512 KB, more than one datagram on a stock Linux kernel, so larger ones were lost without a word). A message the relay cannot take is logged.
+
+### Docs
+
+- A `c.stream()` generator holds one pool thread while it waits: each open server-sent-events stream uses one of `threads`.
+
 ## 0.2.0
 
 ### Breaking

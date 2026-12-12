@@ -161,6 +161,38 @@ class IxV2(Model):
     title: str | None = col(max_length=10)           # "name" renamed
 
 
+# for the hardening tests
+class RaceParent(Model):
+    __table__ = "race_parents"
+    name: str = col(max_length=20, index=True)
+
+
+class RaceKid(Model):
+    __table__ = "race_kids"
+    parent: RaceParent = ref(backref="kids")
+
+
+def _race_migrate(url, q, go):  # one server starting: its own process and connection
+    db = Database(url)
+    db.bind(RaceParent, RaceKid)
+    go.wait()
+    try:
+        migrate([RaceParent, RaceKid], db)
+        q.put("ok")
+    except Exception as e:
+        q.put("%s: %s" % (type(e).__name__, e))
+
+
+class OrgMember(Model):
+    __table__ = "org_members"
+    name: str = col(max_length=20)
+
+
+class OrganizationMembershipInvitation(Model):
+    organization: OrgMember = ref(backref="invitations")
+    inviter: OrgMember = ref(backref="sent_invitations")
+
+
 def titles(rows):
     return sorted(b.title for b in rows)
 
@@ -191,6 +223,64 @@ class Suite:
                               published=dt.date(2020, 1, 2), tags=["x"], rating=4.5, pages=100)
         self.b2 = Book.create(title="Rust_book", price=30, author=self.ann, active=False, pages=300)
         self.b3 = Book.create(title="Zig", price="7.99", author=self.bob)
+
+    # -- hardening: each of these once did the wrong thing ---------------------------------------------
+    def test_primary_key_of_a_saved_row_cannot_change(self):
+        b = Book.get(self.b1.id)
+        with self.assertRaises(AttributeError):
+            b.id = self.b2.id  # save() would then overwrite the other row
+        b.id = self.b1.id  # the same value is fine
+        self.assertEqual(Book.get(self.b2.id).title, "Rust_book")
+
+    def test_relations_of_an_unsaved_object_refuse(self):
+        Book.where().all_rows().delete()
+        with self.assertRaises(ValueError):
+            Author(name="x", email="x@x.io").books.all()  # would be "author_id IS NULL": every orphan
+        with self.assertRaises(ValueError):
+            Book(title="nb", author=self.ann).labels.all()
+
+    def test_negative_limit_and_offset_refuse(self):
+        with self.assertRaises(ValueError):
+            Book.where().limit(-1)
+        with self.assertRaises(ValueError):
+            Book.where().offset(-1)
+        self.assertEqual(Book.where().count(), 3)
+
+    def test_not_in_with_none(self):
+        self.assertEqual(titles(Book.where(~Book.id.in_([self.b1.id, None]))), ["Rust_book", "Zig"])
+        self.assertEqual(titles(Book.where(Book.pages.in_([100, None]))), ["Go 100%", "Zig"])
+        self.assertEqual(titles(Book.where(~Book.pages.in_([None]))), ["Go 100%", "Rust_book"])
+
+    def test_decimal_out_of_range_is_a_validation_error(self):
+        for v in ("1e30", decimal.Decimal("1E+999999999"), "123456789.00"):
+            with self.assertRaises(ValidationError):
+                Book.create(title="x", price=v, author=self.ann)
+
+    def test_cached_sql_still_checks_the_model_of_a_column(self):
+        Book.where(Book.title == "a").all()  # puts this shape in the cache
+        with self.assertRaises(ValueError):
+            Book.where(ParentV1.title == "a").all()  # the same column name, on another model
+
+    def test_failed_insert_leaves_the_objects_unsaved(self):
+        Label.create(name="dup")
+        a, b = Label(name="new"), Label(name="dup")
+        with self.assertRaises(Conflict):
+            Label.insert(a, b)  # a is inserted, then b fails: both roll back
+        self.assertEqual((a.id, a._saved, b.id), (None, False, None))
+        a.save()
+        self.assertEqual(Label.get(a.id).name, "new")
+
+    def test_include_over_many_keys(self):
+        Author.where().all_rows().delete()
+        Author.insert(*[{"name": "a%d" % i, "email": "%d@x.io" % i} for i in range(2500)])
+        authors = Author.where().include(Author.books).all()
+        self.assertEqual((len(authors), sum(len(a.books.all()) for a in authors)), (2500, 0))
+
+    def test_text_dates_and_decimal_expressions(self):
+        self.assertEqual(titles(Book.where(published="2020-01-02")), ["Go 100%"])
+        Book.where(id=self.b1.id).update(price=Book.price * decimal.Decimal("2"))
+        self.assertEqual(Book.get(self.b1.id).price, decimal.Decimal("25.00"))
+        self.assertEqual(titles(Book.where(Book.price * 2 > decimal.Decimal("50"))), ["Rust_book"])
 
     # -- schema ---------------------------------------------------------------------
     def test_migrate_is_idempotent_and_additive(self):
@@ -1211,6 +1301,195 @@ class MigrationLockTests(unittest.TestCase):
         for tname in ("lock_t", "orm_migrations"):
             setup.sql("DROP TABLE IF EXISTS %s" % tname).run()
         setup.close()
+
+
+class SQLiteHardeningTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.url = "sqlite:///" + os.path.join(self.dir, "h.db")
+
+    def test_read_then_write_transactions_wait_for_each_other(self):
+        import threading
+        db = Database(self.url + "?timeout=10")
+        db.sql("CREATE TABLE acct (id INTEGER PRIMARY KEY, bal INTEGER)").run()
+        db.sql("INSERT INTO acct VALUES (1, 0)").run()
+        errors = []
+
+        def add_one():
+            try:
+                for _ in range(20):
+                    with db.transaction():
+                        bal = db.sql("SELECT bal FROM acct WHERE id = 1").scalar()
+                        time.sleep(0.001)
+                        db.sql("UPDATE acct SET bal = :b WHERE id = 1", b=bal + 1).run()
+            except Exception as e:
+                errors.append(e)
+        ts = [threading.Thread(target=add_one) for _ in range(4)]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+        self.assertEqual((errors, db.sql("SELECT bal FROM acct").scalar()), ([], 80))
+
+    def test_error_text_mentioning_closed_does_not_end_the_transaction(self):
+        db = Database(self.url)
+        db.sql("CREATE TABLE logs (msg TEXT)").run()
+        with self.assertRaises(RuntimeError):
+            with db.transaction():
+                db.sql("INSERT INTO logs VALUES ('A')").run()
+                with self.assertRaises(DbError):
+                    db.sql("SELECT closed FROM logs").all()  # "no such column: closed"
+                db.sql("INSERT INTO logs VALUES ('B')").run()
+                raise RuntimeError
+        self.assertEqual(db.sql("SELECT COUNT(*) FROM logs").scalar(), 0)
+
+    def test_failed_commit_rolls_back_and_frees_the_connection(self):
+        import sqlite3
+        db = Database(self.url + "?journal_mode=delete&timeout=0.2")
+        db.sql("CREATE TABLE t (x INTEGER)").run()
+        reader = sqlite3.connect(os.path.join(self.dir, "h.db"), isolation_level=None)
+        with self.assertRaises(DbError):
+            with db.transaction():
+                db.sql("INSERT INTO t VALUES (1)").run()
+                reader.execute("BEGIN")
+                reader.execute("SELECT * FROM t").fetchall()  # a shared lock: COMMIT cannot write
+        reader.execute("COMMIT")
+        with db.transaction():  # not stuck inside the failed one
+            db.sql("INSERT INTO t VALUES (2)").run()
+        self.assertEqual(reader.execute("SELECT x FROM t").fetchall(), [(2,)])
+        reader.close()
+
+    def test_rebuild_keeps_extra_columns_and_indexes_or_refuses(self):
+        from hayabusa.db import AddIndex
+
+        class B1(Model):
+            __table__ = "rb_books"
+            title: str = col(max_length=50)
+            isbn: str | None
+            legacy: str | None
+
+        class B2(Model):
+            __table__ = "rb_books"
+            title: str = col(max_length=200)
+            isbn: str | None
+        db = Database(self.url)
+        db.bind(B1)
+        migrate([B1], db)
+        B1.create(title="Go", isbn="1", legacy="keep me")
+        db.bind(B2)
+        upgrade([Migration("0001_ux", AddIndex(B2, "isbn", unique=True))], db)
+        with self.assertRaises(ValueError):  # "legacy" would be deleted
+            upgrade([Migration("0002_alter", AlterColumn(B2, "title"))], db)
+        self.assertEqual(db.sql("SELECT legacy FROM rb_books").scalar(), "keep me")
+        upgrade([Migration("0002_drop", DropColumn("rb_books", "legacy")),
+                 Migration("0003_alter", AlterColumn(B2, "title"))], db)
+        with self.assertRaises(Conflict):  # the unique index made by AddIndex survived the rebuild
+            B2.create(title="dup", isbn="1")
+
+    def test_upgrade_inside_a_transaction_refuses(self):
+        db = Database(self.url)
+        with self.assertRaises(ValueError):
+            with db.transaction():
+                upgrade([Migration("0001", RunSQL("CREATE TABLE x (a INTEGER)"))], db)
+
+    def test_long_table_names_get_distinct_index_names(self):
+        db = Database(self.url)
+        db.bind(OrgMember, OrganizationMembershipInvitation)
+        stmts = migrate([OrgMember, OrganizationMembershipInvitation], db)
+        names = [x.split('"')[1] for x in stmts if x.startswith("CREATE INDEX")]
+        self.assertEqual(len(names), len(set(names)))
+        self.assertTrue(all(len(n) <= 30 for n in names))
+
+    @unittest.skipUnless(hasattr(os, "fork"), "starts servers with fork")
+    def test_servers_that_start_together_all_migrate(self):
+        import multiprocessing
+        ctx = multiprocessing.get_context("fork")
+        for _ in range(3):
+            url = "sqlite:///" + os.path.join(tempfile.mkdtemp(), "race.db")
+            q, go = ctx.Queue(), ctx.Event()
+            ps = [ctx.Process(target=_race_migrate, args=(url, q, go)) for _ in range(4)]
+            [p.start() for p in ps]
+            go.set()
+            [p.join() for p in ps]
+            self.assertEqual([q.get() for _ in ps], ["ok"] * 4)
+
+    def test_join_kind_is_checked(self):
+        db = Database(self.url)
+        with self.assertRaises(ValueError):
+            db.table("a").join("b", on="b.id = a.b_id", how="JOIN b ON 1=1; DROP TABLE a; --")
+        self.assertIn("LEFT JOIN", db.table("a").join("b", on="b.id = a.b_id", how="left join").sql()[0])
+
+
+@needs_pg
+class PostgresHardeningTests(unittest.TestCase):
+    url = "postgresql://postgres@127.0.0.1:5433/postgres"
+
+    def setUp(self):
+        self.db = Database(self.url)
+        for t in ("h_orders", "h_coupons", "h_kids", "h_parents"):
+            self.db.sql("DROP TABLE IF EXISTS %s CASCADE" % t).run()
+
+    def tearDown(self):
+        for t in ("h_orders", "h_coupons", "h_kids", "h_parents", "orm_migrations"):
+            self.db.sql("DROP TABLE IF EXISTS %s CASCADE" % t).run()
+        self.db.close()
+
+    def test_an_error_caught_inside_a_transaction_is_not_a_silent_rollback(self):
+        db = self.db
+        db.sql("CREATE TABLE h_coupons (code TEXT UNIQUE)").run()
+        db.sql("CREATE TABLE h_orders (note TEXT)").run()
+        db.sql("INSERT INTO h_coupons VALUES ('X')").run()
+        with self.assertRaises(DbError):
+            with db.transaction():
+                db.sql("INSERT INTO h_orders VALUES ('paid')").run()
+                with self.assertRaises(Conflict):
+                    db.sql("INSERT INTO h_coupons VALUES ('X')").run()
+        self.assertEqual(db.sql("SELECT COUNT(*) FROM h_orders").scalar(), 0)
+
+    def test_a_lost_connection_fails_the_rest_of_the_transaction(self):
+        db = self.db
+        db.sql("CREATE TABLE h_orders (note TEXT)").run()
+        killer = Database(self.url)
+        with self.assertRaises(Unavailable):
+            with db.transaction():
+                db.sql("INSERT INTO h_orders VALUES ('A')").run()
+                pid = db.sql("SELECT pg_backend_pid()").scalar()
+                killer.sql("SELECT pg_terminate_backend(:p)", p=pid).run()
+                time.sleep(0.2)
+                with self.assertRaises(Unavailable):
+                    db.sql("INSERT INTO h_orders VALUES ('B')").run()
+                with self.assertRaises(Unavailable):  # not run in autocommit on a new connection
+                    db.sql("INSERT INTO h_orders VALUES ('C')").run()
+        killer.close()
+        self.assertEqual(db.sql("SELECT COUNT(*) FROM h_orders").scalar(), 0)  # works again afterwards
+
+    def test_alter_column_neither_truncates_text_nor_ignores_on_delete(self):
+        class P(Model):
+            __table__ = "h_parents"
+            name: str = col(max_length=200)
+
+        class K1(Model):
+            __table__ = "h_kids"
+            parent: P = ref(backref="kids1", on_delete="cascade")
+
+        class K2(Model):
+            __table__ = "h_kids"
+            parent: P = ref(backref="kids2", on_delete="restrict")
+
+        class P2(Model):
+            __table__ = "h_parents"
+            name: str = col(max_length=5)
+        db = self.db
+        db.bind(P, K1)
+        migrate([P, K1], db)
+        p = P.create(name="a name longer than five")
+        K1.create(parent=p)
+        db.bind(K2)
+        upgrade([Migration("0001_fk", AlterColumn(K2, "parent"))], db)
+        with self.assertRaises(Conflict):  # RESTRICT now, no longer CASCADE
+            db.sql("DELETE FROM h_parents").run()
+        db.bind(P2)
+        with self.assertRaises(DbError):  # refused, not cut to "a nam"
+            upgrade([Migration("0002_shrink", AlterColumn(P2, "name"))], db)
+        self.assertEqual(db.sql("SELECT name FROM h_parents").scalar(), "a name longer than five")
 
 
 class SQLiteTests(Suite, unittest.TestCase):

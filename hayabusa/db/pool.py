@@ -74,14 +74,26 @@ class Database:
                 keepalives_idle=max(1, round(qt)), keepalives_interval=1, keepalives_count=3,
                 client_encoding="utf8", autocommit=True, cursor_factory=psycopg.RawCursor)
         if self.scheme == "sqlite":
+            import decimal
             import sqlite3
+            # values outside a column's own conversion (price * Decimal("1.1")) reach the driver as they are, and
+            # sqlite3 refuses Decimal. A number, as SQLite holds DECIMAL columns: text would compare as text
+            sqlite3.register_adapter(decimal.Decimal, float)
             path = u.path[1:] if u.path.startswith("/") else u.path   # sqlite:///rel.db, sqlite:////abs.db
             # with max_connections an idle connection moves between threads; only one uses it at a time
             c = sqlite3.connect(path or ":memory:", timeout=float(o.get("timeout", 5)), isolation_level=None,
                                 check_same_thread=not self._max)
             c.execute("PRAGMA foreign_keys = ON")
             if o.get("journal_mode", "wal") and path not in ("", ":memory:"):
-                c.execute("PRAGMA journal_mode = %s" % ("WAL" if o.get("journal_mode", "wal") == "wal" else "DELETE"))
+                want = "wal" if o.get("journal_mode", "wal") == "wal" else "delete"
+                end = time.monotonic() + float(o.get("timeout", 5))
+                while c.execute("PRAGMA journal_mode").fetchone()[0].lower() != want:
+                    try:  # changing it needs the file to itself: processes that start together take turns
+                        c.execute("PRAGMA journal_mode = %s" % want.upper())
+                    except sqlite3.OperationalError:
+                        if time.monotonic() > end:
+                            raise
+                        time.sleep(0.05)
             return c
         if self.scheme in ("mysql", "mariadb"):
             try:
@@ -132,9 +144,16 @@ class Database:
         if h is None:
             h = tl.h = _Held()
             tl.depth = 0
+            tl.lost = False
+        if tl.lost:  # (only ever set inside a transaction)
+            raise Unavailable(_LOST)
         if not self._max:
             c = h.c
             if c is None or getattr(c, "broken", False):
+                if tl.depth:  # a new connection would run the rest of the block outside any transaction
+                    tl.lost = True
+                    self.close()
+                    raise Unavailable(_LOST)
                 if c is not None:
                     with contextlib.suppress(Exception):
                         c.close()
@@ -142,6 +161,10 @@ class Database:
                 c = h.c = self._connect()
                 tl.depth = 0
             return c
+        if tl.depth and h.c is not None and getattr(h.c, "broken", False):
+            tl.lost = True
+            self.close()
+            raise Unavailable(_LOST)
         with self._cv:
             if h.c is not None and getattr(h.c, "broken", False):
                 with contextlib.suppress(Exception):
@@ -224,7 +247,10 @@ class Database:
         try:
             cur = c.cursor()
             try:
-                cur.execute(sql, list(params))
+                if params:
+                    cur.execute(sql, list(params))
+                else:  # no parameters: MySQL drivers would still run sql % () and choke on a literal %
+                    cur.execute(sql)
                 pr = getattr(cur, "pgresult", None)
                 if pr is not None:  # psycopg: its description builds a Column object per column on every access
                     names = [pr.fname(i).decode() for i in range(pr.nfields)]
@@ -233,14 +259,7 @@ class Database:
                 rows = [list(r) for r in cur.fetchall()] if names else []
                 res = Result(names, rows, cur.rowcount, getattr(cur, "lastrowid", None))
             except Exception as e:
-                if getattr(self._tl, "depth", 0) == 0 and not self._explicit_tx:
-                    with contextlib.suppress(Exception):
-                        c.rollback()
-                if _is_disconnect(e):
-                    self.close()  # reconnect on next use
-                    raise Unavailable(str(e)) from None
-                # psycopg appends DETAIL and CONTEXT lines to str(e): keep the server's one-line message
-                raise _classify(getattr(getattr(e, "diag", None), "message_primary", None) or str(e), e) from None
+                self._raise(e, c)
             finally:
                 with contextlib.suppress(Exception):
                     cur.close()
@@ -250,32 +269,64 @@ class Database:
         finally:
             self._release()
 
+    def _raise(self, e, c):
+        """raise a driver error as ours: Unavailable for a lost connection, Conflict or DbError otherwise"""
+        tl = self._tl
+        if getattr(tl, "depth", 0) == 0 and not self._explicit_tx:
+            with contextlib.suppress(Exception):
+                c.rollback()
+        lost = _is_disconnect(e) or getattr(c, "broken", False) or getattr(c, "closed", False) is True  # (psycopg's flags)
+        if self.scheme != "sqlite" and lost:  # (SQLite has no connection to lose; its texts mislead)
+            if getattr(tl, "depth", 0):
+                tl.lost = True  # the rest of the block must fail, not run in autocommit on a new connection
+            self.close()  # reconnect on next use
+            raise Unavailable(str(e)) from None
+        # psycopg appends DETAIL and CONTEXT lines to str(e): keep the server's one-line message
+        raise _classify(getattr(getattr(e, "diag", None), "message_primary", None) or str(e), e) from None
+
     @contextlib.contextmanager
     def transaction(self):
         """with db.transaction(): ... commit on success, roll back on exception. Nests via savepoints."""
         c = self._conn()
+        tl = self._tl
         try:
-            depth = self._tl.depth
+            depth = tl.depth
             explicit = self._explicit_tx
             if depth == 0:
-                if explicit:
-                    self.execute_raw("BEGIN")
+                if explicit:  # SQLite: take the write lock now, so a read-then-write block waits instead of failing
+                    self.execute_raw("BEGIN IMMEDIATE" if self.scheme == "sqlite" else "BEGIN")
             else:
                 self.execute_raw(self.dialect.savepoint("sp%d" % depth))
-            self._tl.depth = depth + 1
+            tl.depth = depth + 1
             try:
                 yield self
             except BaseException:
-                self._tl.depth = depth
+                tl.depth = depth
+                if tl.lost:  # the connection is gone, and with it the transaction
+                    tl.lost = depth > 0
+                    raise
                 if depth == 0:
                     with contextlib.suppress(Exception):  # a dead connection has nothing to roll back
                         self.execute_raw("ROLLBACK") if explicit else c.rollback()
                 else:
                     self.execute_raw(self.dialect.rollback_to("sp%d" % depth))
                 raise
-            self._tl.depth = depth
+            tl.depth = depth
+            if tl.lost:  # the block caught the error of the lost connection
+                tl.lost = depth > 0
+                raise Unavailable(_LOST)
             if depth == 0:
-                self.execute_raw("COMMIT") if explicit else c.commit()
+                try:
+                    status = self.execute_raw("COMMIT") if explicit else c.commit()
+                except Exception as e:
+                    with contextlib.suppress(Exception):  # don't leave the connection inside the transaction
+                        self.execute_raw("ROLLBACK") if explicit else c.rollback()
+                    if isinstance(e, DbError):
+                        raise
+                    self._raise(e, c)
+                if status == "ROLLBACK":  # PostgreSQL ends a transaction that had an error with ROLLBACK, silently
+                    raise DbError("the transaction was rolled back: a statement in it failed, and the error was "
+                                  "caught inside the block (wrap that statement in its own db.transaction())")
             else:
                 rel = self.dialect.release("sp%d" % depth)
                 if rel:
@@ -321,13 +372,23 @@ class Database:
         return Query(None, self, name)
 
     def execute_raw(self, sql):
+        """run one statement without parameters (BEGIN, COMMIT, PRAGMA) -> the driver's status text, if it has one"""
         c = self._conn()
         try:
             cur = c.cursor()
-            cur.execute(sql)
-            cur.close()
+            try:
+                cur.execute(sql)
+                return getattr(cur, "statusmessage", None)
+            except Exception as e:
+                self._raise(e, c)
+            finally:
+                with contextlib.suppress(Exception):
+                    cur.close()
         finally:
             self._release()
+
+
+_LOST = "the database connection was lost inside this transaction: nothing in it was saved"
 
 
 def _dicts(res):

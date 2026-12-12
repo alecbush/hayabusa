@@ -28,6 +28,8 @@ def _order_key(order):
 T = typing.TypeVar("T")   # what a row is: an instance of the model, or a dict
 
 
+_JOINS = frozenset({"JOIN", "INNER JOIN", "LEFT JOIN", "LEFT OUTER JOIN"})
+
 class Query(typing.Generic[T]):
     """the rows of a model (Book.where(...)) or of a table (db.table("books")), under construction. where(),
     order(), limit() and the like each return a new Query, so a half-built one can be reused. Nothing reaches
@@ -93,9 +95,13 @@ class Query(typing.Generic[T]):
         return self._clone(_order=keys)
 
     def limit(self, n: int) -> Query[T]:
+        if int(n) < 0:  # SQLite reads LIMIT -1 as no limit: a delete() guarded by limit() would hit every row
+            raise ValueError("limit must be 0 or more, not %r" % n)
         return self._clone(_limit=int(n))
 
     def offset(self, n: int) -> Query[T]:
+        if int(n) < 0:
+            raise ValueError("offset must be 0 or more, not %r" % n)
         return self._clone(_offset=int(n))
 
     def distinct(self) -> Query[T]:
@@ -126,7 +132,9 @@ class Query(typing.Generic[T]):
             raise TypeError("a model query joins along its relations by itself: %s.<relation>.<column>" % self.model.__name__)
         if isinstance(table, Query):
             table = table._table
-        return self._clone(_joins=self._joins + ((how, table, on),))
+        if how.upper() not in _JOINS:  # put into the SQL as it is
+            raise ValueError("how must be one of %s" % ", ".join(sorted(_JOINS)))
+        return self._clone(_joins=self._joins + ((how.upper(), table, on),))
 
     def left_join(self, table: str | Query[Any], on: Any) -> Query[T]:
         return self.join(table, on, "LEFT JOIN")
@@ -395,16 +403,19 @@ class Query(typing.Generic[T]):
         meta = self.model._meta
         for name in names:
             groups = {o.pk: [] for o in objs}
-            if name in meta.reverse:  # one query for all children
-                rf = meta.reverse[name]
-                for child in Query(rf.model, self._dbobj).where(rf.col.in_(groups)).order(rf.model._meta.pk.col):
-                    groups[child.__dict__[rf.attr]].append(child)
-            else:  # many-to-many: one query through the link table
-                m = meta.m2m.get(name) or meta.m2m_reverse[name]
-                th = m.through
-                near, far = (m.src, m.dst) if name in meta.m2m else (m.dst, m.src)
-                for link in Query(th, self._dbobj).where(near.col.in_(groups)).include(far.col).order(th._meta.pk.col):
-                    groups[link.__dict__[near.attr]].append(link.__dict__["_cache"][far.name])
+            keys = list(groups)
+            for i in range(0, len(keys), 1000):  # (SQL Server takes 2100 parameters, SQLite 32766)
+                part = keys[i:i + 1000]
+                if name in meta.reverse:  # one query for all children
+                    rf = meta.reverse[name]
+                    for child in Query(rf.model, self._dbobj).where(rf.col.in_(part)).order(rf.model._meta.pk.col):
+                        groups[child.__dict__[rf.attr]].append(child)
+                else:  # many-to-many: one query through the link table
+                    m = meta.m2m.get(name) or meta.m2m_reverse[name]
+                    th = m.through
+                    near, far = (m.src, m.dst) if name in meta.m2m else (m.dst, m.src)
+                    for link in Query(th, self._dbobj).where(near.col.in_(part)).include(far.col).order(th._meta.pk.col):
+                        groups[link.__dict__[near.attr]].append(link.__dict__["_cache"][far.name])
             for o in objs:
                 o.__dict__.setdefault("_prefetch", {})[name] = groups[o.pk]
 
@@ -501,8 +512,15 @@ class Query(typing.Generic[T]):
                     raise TypeError("insert() takes %s instances or dicts, not %r" % (self.model.__name__, o))
                 o._fill_auto()
                 o.full_clean()
-            with db.transaction():
-                _insert(db, self.model._meta, objs)
+            before = [dict(o.__dict__) for o in objs]
+            try:
+                with db.transaction():
+                    _insert(db, self.model._meta, objs)
+            except BaseException:  # rolled back: the objects must not keep keys of rows that do not exist
+                for o, d in zip(objs, before):
+                    o.__dict__.clear()
+                    o.__dict__.update(d)
+                raise
             return objs
         dia = db.dialect
         table = _ref(dia, self._table)
