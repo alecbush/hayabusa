@@ -98,6 +98,7 @@ except ImportError:
     _Fast = _unmask_native = None
 
 log = logging.getLogger("hayabusa")
+_WIN = os.name == "nt"
 if not log.handlers:
     _h = logging.StreamHandler(sys.stderr)
     _h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s [%(process)d] %(message)s"))
@@ -1523,6 +1524,8 @@ class Hayabusa:
                 if st is None:
                     while True:
                         try:
+                            if _WIN:  # the shared socket was seen back in blocking mode: accept() then hung the
+                                ls.setblocking(False)  # loop when another worker took the connection first
                             s, _ = ls.accept()
                         except OSError as e:  # BlockingIOError: another worker took it
                             if e.errno in (errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM):
@@ -1898,7 +1901,8 @@ class WebSocket:
         self.readyState = 2
         self._close_sent = True
         self._closing_since = time.monotonic()
-        self._hub.write(self._st, _ws_frame(8, code.to_bytes(2, "big") + reason.encode()[:123]))
+        reason = reason.encode()[:123].decode("utf-8", "ignore").encode()  # not cut inside a character
+        self._hub.write(self._st, _ws_frame(8, code.to_bytes(2, "big") + reason))
 
     def subscribe(self, topic):
         if self._hub.later(self.subscribe, topic) or self.readyState == 3:
@@ -1953,6 +1957,8 @@ class WebSocket:
             if op == 0:
                 if not self._fragop:
                     raise _WSError(1002, "continuation without a start frame")
+                if len(self._frag) >= 1024:  # each piece costs memory even when empty, which max_message does not see
+                    raise _WSError(1009, "message in too many fragments")
                 self._frag.append(payload)
                 self._fragsize += ln
                 if fin:
@@ -2086,6 +2092,8 @@ class _Hub:
         payload = bytes(data) if binary else data.encode()
         t = topic.encode()
         # refused here, in the caller's thread: raised later on the loop it would take the worker down
+        if len(t) > 65535:  # its length travels in 2 bytes
+            raise ValueError("topic longer than 65535 bytes")
         if relay and self.peers and 3 + len(t) + len(payload) > self.RELAY_MAX:
             raise ValueError("published message too large to relay between workers (max %d KB)" % (self.RELAY_MAX >> 10))
         if self.later(self.publish, topic, data, exclude):

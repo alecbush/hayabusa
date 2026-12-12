@@ -150,7 +150,7 @@ migrate(db.models)
 | Function | Effect |
 |---|---|
 | `migrate(models, db=None, dry_run=False)` | As above; returns the SQL. `dry_run=True` only returns it. |
-| `diff(models, db=None)` | `{"missing_tables": [...], "missing_columns": {...}, "extra_columns": {...}}`; changes nothing. |
+| `diff(models, db=None)` | `{"missing_tables": [...], "missing_columns": {...}, "extra_columns": {...}}`, plus `"missing_foreign_keys": {...}` when a foreign key column has no constraint; changes nothing. |
 | `drop_tables(models, db=None)` | Drops the tables. Destroys data; meant for tests. |
 | `create_table_sql(model, db.dialect)` | The `CREATE TABLE` and `CREATE INDEX` statements. |
 

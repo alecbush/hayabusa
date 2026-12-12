@@ -17,6 +17,8 @@
 - The GitHub Actions in the workflows are pinned to commit SHAs.
 - Chunked trailers are capped at 8 KB in total. Many small trailer lines sent slowly used to cost 30 s of CPU on one worker, because each read parsed them all again.
 - A multipart part with an unknown `charset` no longer answers 500.
+- A WebSocket message split into more than 1,024 fragments is refused (close code 1009). Empty fragments never counted toward `max_message`, so one client could make a worker's memory grow without end.
+- Database connections are encrypted when the server offers TLS: PostgreSQL's `sslmode` now defaults to `prefer` (was `disable`). MySQL takes `ssl=1`, `sslca=` or `ssl=insecure`; Oracle takes `ssl=1` (TCPS).
 - `examples/chat`: sign-in hashes the password for unknown user names too, as its comment promised (the reply time told which names exist), and runs on the thread pool, so scrypt no longer stalls the worker.
 - `Schema.parse()` and `Schema.partial()` answer 422, not 500 with a traceback, when a schema that contains itself is sent nested very deep.
 
@@ -31,6 +33,10 @@
 - PostgreSQL `AlterColumn`: a shorter `max_length` is refused when values are longer, not cut down.
 - `AlterColumn` of a foreign key makes its `on_delete` what the model says, on every database (it was ignored on MySQL, SQL Server and Oracle).
 - SQLite: `migrate()` adds a unique column (as a column plus a unique index; `ADD COLUMN ... UNIQUE` is refused by SQLite), and `DropColumn` drops a unique, foreign key or indexed column (by rebuilding the table where SQLite refuses). Table rebuilds keep the `AUTOINCREMENT` counter, so keys of deleted rows are not handed out again.
+- **Windows: a worker could freeze inside `accept()`** when another worker took the connection first, until the master killed it and its clients were reset. The listening socket is made non-blocking again before each accept.
+- `query_timeout` (default 10 s) now applies to MySQL, SQL Server and Oracle too, so a stuck query or a connection a firewall dropped no longer holds a thread forever. Set `query_timeout=0` for the old behaviour.
+- `diff()` and `hayabusa migrate check` report foreign key columns that have no constraint, as `"missing_foreign_keys"`.
+- `publish()` with a topic over 65,535 bytes raises `ValueError` at once, not `OverflowError` later on the loop. `ws.close()` no longer cuts a long reason inside a UTF-8 character.
 - **MySQL: foreign keys were never created.** MySQL before 9.0 parses `REFERENCES` written in a column definition and ignores it, so no row was checked and `on_delete` did nothing (MariaDB honours it). Tables and added columns now get a table-level `FOREIGN KEY`. Tables made on MySQL by earlier versions still have none: add them with `ALTER TABLE child ADD FOREIGN KEY (col) REFERENCES parent (id) ON DELETE ...` once orphan rows are fixed.
 - **SQL Server and Oracle stored a datetime in another time zone as if it were UTC** (`12:00+02:00` saved as `12:00` UTC), and filters compared it the same way. It is now converted to UTC first, as on MySQL.
 - SQLite table rebuilds (`AlterColumn`, `RebuildTable`, `DropColumn` of a unique or foreign key column) keep the table's triggers, which `DROP TABLE` used to delete silently, and work when a view uses the table (the rename failed with "error in view").

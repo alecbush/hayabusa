@@ -85,6 +85,7 @@ _MSSQL_INDEXES = (  # the indexes on table :qt that use column :c
     "WHERE x.object_id = i.object_id AND x.index_id = i.index_id AND k.name = :c)")
 
 _FK_NAMES = {  # the foreign key constraints on table :t column :c
+    "sqlite": "SELECT \"table\" FROM pragma_foreign_key_list(:t) WHERE \"from\" = :c",
     "postgresql": "SELECT con.conname FROM pg_constraint con JOIN pg_attribute a ON a.attrelid = con.conrelid "
                   "AND a.attnum = ANY(con.conkey) WHERE con.conrelid = to_regclass(:qt) AND con.contype = 'f' "
                   "AND a.attname = :c",
@@ -205,7 +206,8 @@ def drop_tables(models, db=None):
 
 def diff(models, db=None):
     """compare models with the database -> {"missing_tables": [...], "missing_columns": {table: [...]},
-    "extra_columns": {table: [...]}}. Extra columns are only reported: nothing is dropped automatically."""
+    "extra_columns": {table: [...]}}, plus "missing_foreign_keys": {table: [column, ...]} when a foreign key
+    column has no constraint (as on MySQL tables made by versions before 0.2.1). Only reported: nothing is changed."""
     models = list(models)
     db = _db(db, models[0] if models else None)  # (else the database the models are bound to)
     out = {"missing_tables": [], "missing_columns": {}, "extra_columns": {}}
@@ -222,6 +224,13 @@ def diff(models, db=None):
             out["missing_columns"][meta.table] = missing
         if extra:
             out["extra_columns"][meta.table] = extra
+        q = _FK_NAMES.get(db.dialect.name)
+        for f in meta.fields:
+            if isinstance(f, ForeignKey) and f.column.lower() in have and q:
+                args = {k: v for k, v in (("qt", db.dialect.quote(meta.table)), ("t", meta.table), ("c", f.column))
+                        if ":" + k in q}
+                if not db.sql(q, **args)._execute().rows:
+                    out.setdefault("missing_foreign_keys", {}).setdefault(meta.table, []).append(f.column)
     return out
 
 

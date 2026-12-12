@@ -61,10 +61,10 @@ class Database:
         u, o = self._u, self.options
         user, pw = unquote(u.username or ""), unquote(u.password or "") or None
         dbname = unquote(u.path.lstrip("/"))
+        qt = float(o.get("query_timeout", 10))  # seconds; 0 = no limit
         if self.scheme in ("postgresql", "postgres"):
             import psycopg
-            ssl = o.get("sslmode", "disable")
-            qt = float(o.get("query_timeout", 10))
+            ssl = o.get("sslmode", "prefer")
             # RawCursor: PostgreSQL's own $1 placeholders, and a literal % in SQL needs no escaping.
             # query_timeout: the server cancels a statement that runs longer, and TCP keepalives drop a
             # connection whose server stopped answering, so a worker never waits forever.
@@ -103,9 +103,17 @@ class Database:
                 import pymysql as mod
             except ImportError:
                 import MySQLdb as mod  # mysqlclient
+                if _mysql_ssl(o) is not None:
+                    raise ImportError("TLS to MySQL (ssl=, sslca=) needs pymysql: pip install pymysql") from None
+            # read_timeout: a connection a firewall dropped, or a query stuck on a lock, fails instead of
+            # holding its thread forever
+            kw = {"read_timeout": max(1, round(qt)), "write_timeout": max(1, round(qt))} if qt else {}  # (int: mysqlclient)
+            ssl = _mysql_ssl(o)
+            if ssl is not None:
+                kw["ssl"] = ssl
             return mod.connect(host=u.hostname or "127.0.0.1", port=u.port or 3306, user=user, password=pw or "",
                                database=dbname, charset="utf8mb4", autocommit=False,
-                               connect_timeout=int(o.get("connect_timeout", 5)))
+                               connect_timeout=int(o.get("connect_timeout", 5)), **kw)
         if self.scheme in ("mssql", "sqlserver"):
             import pyodbc
             drv = o.get("driver", "ODBC Driver 18 for SQL Server")
@@ -114,11 +122,14 @@ class Database:
                 o.get("encrypt", "yes"), o.get("trust_server_certificate", "no"))
             c = pyodbc.connect(cs, autocommit=False, timeout=int(o.get("connect_timeout", 5)))
             c.add_output_converter(-155, _datetimeoffset)  # pyodbc cannot read DATETIMEOFFSET by itself
+            c.timeout = int(qt)  # per statement: the driver cancels one that runs longer (0 = no limit)
             return c
         if self.scheme == "oracle":
             import oracledb
-            c = oracledb.connect(user=user, password=pw, dsn="%s:%d/%s" % (u.hostname or "127.0.0.1",
-                                                                           u.port or 1521, dbname))
+            proto = "tcps" if o.get("ssl", "") in ("1", "true", "yes", "on") else "tcp"
+            c = oracledb.connect(user=user, password=pw, dsn="%s://%s:%d/%s" % (proto, u.hostname or "127.0.0.1",
+                                                                                u.port or 1521, dbname))
+            c.call_timeout = int(qt * 1000)  # milliseconds; a round trip that takes longer fails (0 = no limit)
             c.inputtypehandler = _oracle_input  # (a datetime is bound as DATE otherwise: its fraction of a second lost)
             return c
         raise ValueError("unsupported database URL scheme %r" % self.scheme)
@@ -286,7 +297,8 @@ class Database:
         if getattr(tl, "depth", 0) == 0 and not self._explicit_tx:
             with contextlib.suppress(Exception):
                 c.rollback()
-        lost = _is_disconnect(e) or getattr(c, "broken", False) or getattr(c, "closed", False) is True  # (psycopg's flags)
+        lost = (_is_disconnect(e) or getattr(c, "broken", False) or getattr(c, "closed", False) is True  # (psycopg's flags)
+                or not _healthy(c))  # oracledb: a call_timeout closes the connection with a plain DatabaseError
         if self.scheme != "sqlite" and lost:  # (SQLite has no connection to lose; its texts mislead)
             if getattr(tl, "depth", 0):
                 tl.lost = True  # the rest of the block must fail, not run in autocommit on a new connection
@@ -408,6 +420,14 @@ def _dicts(res):
     return [dict(zip(res.columns, r)) for r in res.rows]
 
 
+def _healthy(c):
+    check = getattr(c, "is_healthy", None)  # oracledb's local check: no round trip
+    try:
+        return check() if callable(check) else True
+    except Exception:
+        return False
+
+
 def _is_disconnect(e):
     return isinstance(e, (OSError, ConnectionError)) or type(e).__name__ in ("OperationalError", "InterfaceError") and any(
         w in str(e).lower() for w in ("lost connection", "gone away", "closed", "broken pipe", "not connected",
@@ -435,6 +455,20 @@ def _datetimeoffset(raw):
     y, mo, d, h, mi, s, ns, oh, om = struct.unpack("<6hI2h", raw)
     return datetime.datetime(y, mo, d, h, mi, s, ns // 1000,
                              datetime.timezone(datetime.timedelta(hours=oh, minutes=om)))
+
+
+def _mysql_ssl(o):
+    """MySQL TLS from the URL -> an SSLContext for pymysql, or None for no TLS.
+    ssl=1: encrypt and check the server's certificate and name against the system CAs; sslca=/path/ca.pem:
+    against that CA; ssl=insecure: encrypt without checking (a self-signed server you reach privately)"""
+    import ssl
+    mode, ca = o.get("ssl", ""), o.get("sslca")
+    if mode in ("", "0", "false", "no", "off") and not ca:
+        return None
+    ctx = ssl.create_default_context(cafile=ca)
+    if mode == "insecure":
+        ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+    return ctx
 
 
 def _odbc(v):

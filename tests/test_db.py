@@ -344,6 +344,50 @@ class Suite:
             Book.title.nope                                                # a column leads nowhere
         self.assertEqual(repr(Book.author.publisher.name), "Book.author.publisher.name")
 
+    def test_query_timeout_ends_a_slow_statement_and_the_next_query_works(self):
+        slow = {"postgresql": "SELECT pg_sleep(3)", "mysql": "SELECT SLEEP(3)",
+                "mssql": "WAITFOR DELAY '00:00:03'; SELECT 1", "oracle": "BEGIN DBMS_SESSION.SLEEP(3); END;"}
+        name = self.db.dialect.name
+        if name not in slow:
+            self.skipTest("SQLite has no server to time out")
+        db = Database(self.url + ("&" if "?" in self.url else "?") + "query_timeout=1")
+        try:
+            t0 = time.monotonic()
+            with self.assertRaises(DbError):  # (Unavailable is a DbError): MySQL, SQL Server and Oracle once waited
+                db.sql(slow[name])._execute()
+            self.assertLess(time.monotonic() - t0, 2.5)
+            self.assertEqual(db.sql("SELECT 1 FROM dual" if name == "oracle" else "SELECT 1").scalar(), 1)
+        finally:
+            db.close()
+
+    def test_diff_reports_a_foreign_key_without_its_constraint(self):
+        from hayabusa.db.migrate import _FK_NAMES
+
+        class FkP(Model):
+            __table__ = "fk_parents"
+            name: str = col(max_length=20)
+
+        class FkC(Model):
+            __table__ = "fk_kids"
+            parent: FkP = ref(on_delete="cascade")
+        db = self.db
+        db.bind(FkP, FkC)
+        drop_tables([FkC, FkP], db)
+        try:
+            migrate([FkP, FkC], db)
+            self.assertNotIn("missing_foreign_keys", diff([FkP, FkC], db))  # the query works on this database
+            d = db.dialect
+            if d.name == "sqlite":
+                return  # SQLite cannot drop a constraint
+            q = _FK_NAMES[d.name]
+            args = {k: v for k, v in (("qt", d.quote("fk_kids")), ("t", "fk_kids"), ("c", "parent_id")) if ":" + k in q}
+            for (name,) in db.sql(q, **args)._execute().rows:  # as tables made on MySQL by earlier versions
+                db.execute_raw("ALTER TABLE %s DROP %s %s" % (d.quote("fk_kids"),
+                               "FOREIGN KEY" if d.name == "mysql" else "CONSTRAINT", d.quote(name)))
+            self.assertEqual(diff([FkP, FkC], db)["missing_foreign_keys"], {"fk_kids": ["parent_id"]})
+        finally:
+            drop_tables([FkC, FkP], db)
+
     # -- CRUD and types -------------------------------------------------------------------
     def test_aware_datetime_in_another_zone_is_stored_as_the_same_instant(self):
         when = dt.datetime(2026, 6, 1, 12, 0, tzinfo=dt.timezone(dt.timedelta(hours=2)))

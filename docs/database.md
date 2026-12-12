@@ -57,8 +57,10 @@ Give options as URL query parameters (`?max_connections=10`) or as keyword argum
 | `timeout` | SQLite | `5` | Seconds a statement waits for another connection's lock. |
 | `journal_mode` | SQLite | `"wal"` | `"wal"` sets WAL mode, any other value `DELETE`; `journal_mode=""` leaves it alone. |
 | `connect_timeout` | PostgreSQL, MySQL, SQL Server | `5` | Seconds to wait for a connection (at least 2 on PostgreSQL). |
-| `query_timeout` | PostgreSQL | `10` | The server cancels a statement that runs longer. `0` disables it. Also sets the TCP keepalive time. |
-| `sslmode` | PostgreSQL | `"disable"` | `disable`, `require`, `verify-ca`, `verify-full`. Use `verify-full` across any network you do not control. |
+| `query_timeout` | PostgreSQL, MySQL, SQL Server, Oracle | `10` | A statement that runs longer fails, so a stuck query or a silently dropped connection cannot hold a thread forever. `0` disables it. PostgreSQL: `statement_timeout` and the TCP keepalive time. MySQL: the driver's read and write timeouts. SQL Server: the ODBC query timeout. Oracle: `call_timeout`. |
+| `sslmode` | PostgreSQL | `"prefer"` | `disable`, `prefer`, `require`, `verify-ca`, `verify-full`. `prefer` encrypts when the server offers TLS but checks nothing: use `verify-full` across any network you do not control. |
+| `ssl`, `sslca` | MySQL | off | `ssl=1`: TLS, the server's certificate and name checked against the system CAs. `sslca=/path/ca.pem`: checked against that CA. `ssl=insecure`: TLS without checks. Needs `pymysql`. |
+| `ssl` | Oracle | off | `ssl=1` connects with TCPS (TLS). |
 | `sslrootcert` | PostgreSQL | system CAs with `verify-full` | A CA file to check the server's certificate against. |
 | `driver` | SQL Server | `"ODBC Driver 18 for SQL Server"` | The ODBC driver name. |
 | `encrypt`, `trust_server_certificate` | SQL Server | `"yes"`, `"no"` | ODBC settings of the same names. |

@@ -100,8 +100,10 @@ You can give options as URL query parameters (`?max_connections=10`) or as keywo
 | `timeout` | SQLite | `5` | The `sqlite3` busy timeout, in seconds: how long a statement waits for a lock that another connection holds. |
 | `journal_mode` | SQLite | `"wal"` | `"wal"` sets `PRAGMA journal_mode = WAL`. Any other non-empty value sets `DELETE`. A falsy value, given as a keyword argument (`journal_mode=""`), leaves the journal mode unchanged. In-memory databases are never changed. |
 | `connect_timeout` | PostgreSQL, MySQL, SQL Server | `5` | Connect timeout in seconds. On PostgreSQL it is rounded and raised to at least 2. On SQL Server it is passed to `pyodbc` as `timeout`. Oracle ignores it. |
-| `query_timeout` | PostgreSQL | `10` | The server cancels any statement that runs longer than this many seconds (`statement_timeout`). `0` disables the limit. The same value sets the TCP keepalive idle time. Other databases have no statement timeout. |
-| `sslmode` | PostgreSQL | `"disable"` | Passed to libpq: `disable`, `require`, `verify-ca`, `verify-full`, and so on. |
+| `query_timeout` | PostgreSQL, MySQL, SQL Server, Oracle | `10` | A statement that runs longer than this many seconds fails. `0` disables the limit. PostgreSQL: `statement_timeout`, and the same value sets the TCP keepalive idle time. MySQL: `read_timeout` and `write_timeout` (whole seconds, at least 1). SQL Server: the pyodbc connection `timeout`. Oracle: `call_timeout`. |
+| `sslmode` | PostgreSQL | `"prefer"` | Passed to libpq: `disable`, `prefer`, `require`, `verify-ca`, `verify-full`, and so on. `prefer` encrypts when the server offers TLS, without checking its certificate. |
+| `ssl`, `sslca` | MySQL | off | `ssl=1`: TLS checked against the system CAs (certificate and host name). `sslca=<file>`: checked against that CA. `ssl=insecure`: TLS, no checks. pymysql only. |
+| `ssl` | Oracle | off | `ssl=1`: connect over TCPS. |
 | `sslrootcert` | PostgreSQL | `"system"` with `verify-full`, otherwise unset | A CA file to check the server certificate against. |
 | `driver` | SQL Server | `"ODBC Driver 18 for SQL Server"` | The ODBC driver name. |
 | `encrypt` | SQL Server | `"yes"` | The ODBC `Encrypt` setting. |
@@ -368,7 +370,7 @@ except ValueError as e:
 | Function | Behavior |
 |---|---|
 | `migrate(models, db=None, dry_run=False) -> list[str]` | Creates missing tables, adds missing columns and adds their indexes. Link tables of `ManyToMany` fields are included. Tables are created in foreign-key order (a cycle raises `ValueError`). It never drops, renames or alters anything. Adding a `NOT NULL` column to an existing table needs a constant default, or it raises `ValueError`. It returns the SQL statements, and runs them unless `dry_run`. They run in one transaction on PostgreSQL, SQLite and SQL Server. `db` defaults to the database the first model is bound to. Calling it with no models and no `db` raises `RuntimeError`. It is safe to run on every start. |
-| `diff(models, db=None) -> dict` | Returns `{"missing_tables": [table, ...], "missing_columns": {table: [col, ...]}, "extra_columns": {table: [col, ...]}}`. It reports only and changes nothing. |
+| `diff(models, db=None) -> dict` | Returns `{"missing_tables": [table, ...], "missing_columns": {table: [col, ...]}, "extra_columns": {table: [col, ...]}}`, plus `"missing_foreign_keys": {table: [col, ...]}` only when a foreign key column has no constraint in the database. It reports only and changes nothing. |
 | `drop_tables(models, db=None) -> None` | Drops the tables that exist, dependents first. It destroys data and is meant for tests. |
 | `create_table_sql(model, dialect, table=None) -> list[str]` | Returns the `CREATE TABLE` and `CREATE INDEX` statements for a model. Pass `db.dialect`. |
 

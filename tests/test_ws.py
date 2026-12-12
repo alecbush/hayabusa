@@ -106,6 +106,31 @@ class RelayLimitTests(unittest.TestCase):
         hub.peers = [object()]  # one other worker
         with self.assertRaises(ValueError):
             hub.publish("t", b"x" * server._Hub.RELAY_MAX)
+        with self.assertRaises(ValueError):  # was an OverflowError, raised later on the loop
+            hub.publish("t" * 70000, b"x")
+
+
+class FrameLimitTests(unittest.TestCase):
+    def ws(self):
+        from hayabusa.server import WebSocket, _WSAccept
+        hub = type("Hub", (), {"write": lambda self, st, data: self.out.append(data), "out": None,
+                               "later": lambda self, *a: False})()
+        hub.out = []
+        st = type("St", (), {"buf": b""})()
+        return WebSocket(st, hub, _WSAccept({}, None, None, 1 << 20)), st, hub
+
+    def test_many_empty_fragments_are_refused(self):
+        from hayabusa.server import _WSError
+        ws, st, _ = self.ws()
+        st.buf = bytes([0x01, 0x80]) + b"\0" * 4 + (bytes([0x00, 0x80]) + b"\0" * 4) * 5000
+        with self.assertRaises(_WSError) as e:  # empty pieces never reached max_message: memory grew forever
+            ws._feed(st)
+        self.assertEqual(e.exception.code, 1009)
+
+    def test_close_reason_is_not_cut_inside_a_character(self):
+        ws, _, hub = self.ws()
+        ws.close(1000, "é" * 100)
+        hub.out[0][4:].decode()  # 2 header bytes, 2 code bytes, then valid UTF-8
 
 
 # ---------------------------------------------------------------- minimal client
