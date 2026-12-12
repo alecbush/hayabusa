@@ -49,10 +49,19 @@ def _column_def(dia, f, for_add=False):
             sql += " DEFAULT " + _literal(d)
     if not f.null and not f.primary_key:
         sql += " NOT NULL"
-    if isinstance(f, ForeignKey):
-        t = f.target._meta
-        sql += " REFERENCES %s (%s)%s" % (dia.quote(t.table), dia.quote(t.pk.column), _on_delete(dia, f))
+    if isinstance(f, ForeignKey) and dia.name != "mysql":  # MySQL ignores REFERENCES on a column: see _fk_clause
+        sql += _references(dia, f)
     return sql
+
+
+def _references(dia, f):
+    t = f.target._meta
+    return " REFERENCES %s (%s)%s" % (dia.quote(t.table), dia.quote(t.pk.column), _on_delete(dia, f))
+
+
+def _fk_clause(dia, f):
+    """the table-level foreign key: MySQL (before 9.0) parses REFERENCES in a column definition and ignores it"""
+    return "FOREIGN KEY (%s)%s" % (dia.quote(f.column), _references(dia, f))
 
 
 def _on_delete(dia, f):
@@ -94,6 +103,8 @@ def create_table_sql(model, dia, table=None):
     parts = [_column_def(dia, f) for f in meta.fields]
     for group in meta.unique_together:
         parts.append("UNIQUE (%s)" % ", ".join(dia.quote(meta.by_name[n].column) for n in group))
+    if dia.name == "mysql":
+        parts += [_fk_clause(dia, f) for f in meta.fields if isinstance(f, ForeignKey)]
     stmts = ["CREATE TABLE %s (%s)" % (dia.quote(table or meta.table), ", ".join(parts))]
     if table is None:  # (a table rebuild adds its indexes after the rename)
         for f in meta.fields:
@@ -175,6 +186,8 @@ def _plan(models, db):
                                                                   dia.quote(meta.table), dia.quote(f.column)))
                 continue
             plan.append("ALTER TABLE %s %s %s" % (dia.quote(meta.table), add, _column_def(dia, f, for_add=True)))
+            if dia.name == "mysql" and isinstance(f, ForeignKey):
+                plan.append("ALTER TABLE %s ADD %s" % (dia.quote(meta.table), _fk_clause(dia, f)))
             if (f.index or isinstance(f, ForeignKey)) and not f.unique:
                 plan.append(_index_sql(dia, meta, f))
     return plan
