@@ -357,6 +357,9 @@ class InProcess(unittest.TestCase):
         self.assertEqual(r, (b"X" * 100_000, len(raw)))
         self.assertLess(time.perf_counter() - t, 2.0)  # re-parsing from the start each time took minutes
         self.assertEqual(_dechunk(b"3\r\nabc\r\n0\r\n\r\n", 0, 10), (b"abc", 13))
+        self.assertEqual(_dechunk(b"0\r\nA: 1\r\nB: 2\r\n\r\n", 0, 10), (b"", 17))
+        with self.assertRaises(ValueError):  # trailers are parsed again on every read, so they are capped in total
+            _dechunk(b"0\r\n" + b"T: 1\r\n" * 2000, 0, 10, [])
 
     def test_routes_and_types(self):
         self.assertEqual(app.request("/")[::2], (200, b"hello"))
@@ -421,6 +424,10 @@ class InProcess(unittest.TestCase):
         self.assertEqual(app.request("/upload", "POST", {"Content-Type": "multipart/form-data"}, body)[0], 400)
         self.assertEqual(app.request("/upload", "POST", {"Content-Type": "multipart/form-data; boundary=nope"},
                                      b"garbage")[0], 400)
+        odd = (b"--XyZ\r\nContent-Disposition: form-data; name=\"title\"\r\nContent-Type: text/plain; charset=bogus"
+               b"\r\n\r\nhi\r\n--XyZ\r\nContent-Disposition: form-data; name=\"file\"; filename=\"f\"\r\n\r\n\r\n--XyZ--\r\n")
+        st, _, b = app.request("/upload", "POST", {"Content-Type": "multipart/form-data; boundary=XyZ"}, odd)
+        self.assertEqual(st, 200)  # an unknown charset was a 500
 
     def test_header_injection_blocked(self):
         st, h, _ = app.request("/inject")

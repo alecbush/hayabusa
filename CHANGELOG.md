@@ -15,6 +15,9 @@
 - `join(how=)` takes `JOIN`, `INNER JOIN`, `LEFT JOIN` or `LEFT OUTER JOIN` only.
 - A SQL Server password or user name with `;`, `=` or `}` no longer breaks (or adds to) the ODBC connection string.
 - The GitHub Actions in the workflows are pinned to commit SHAs.
+- Chunked trailers are capped at 8 KB in total. Many small trailer lines sent slowly used to cost 30 s of CPU on one worker, because each read parsed them all again.
+- A multipart part with an unknown `charset` no longer answers 500.
+- `Schema.parse()` and `Schema.partial()` answer 422, not 500 with a traceback, when a schema that contains itself is sent nested very deep.
 
 ### Fixed
 
@@ -27,6 +30,11 @@
 - PostgreSQL `AlterColumn`: a shorter `max_length` is refused when values are longer, not cut down.
 - `AlterColumn` of a foreign key makes its `on_delete` what the model says, on every database (it was ignored on MySQL, SQL Server and Oracle).
 - SQLite: `migrate()` adds a unique column (as a column plus a unique index; `ADD COLUMN ... UNIQUE` is refused by SQLite), and `DropColumn` drops a unique, foreign key or indexed column (by rebuilding the table where SQLite refuses). Table rebuilds keep the `AUTOINCREMENT` counter, so keys of deleted rows are not handed out again.
+- **SQL Server and Oracle stored a datetime in another time zone as if it were UTC** (`12:00+02:00` saved as `12:00` UTC), and filters compared it the same way. It is now converted to UTC first, as on MySQL.
+- SQLite table rebuilds (`AlterColumn`, `RebuildTable`, `DropColumn` of a unique or foreign key column) keep the table's triggers, which `DROP TABLE` used to delete silently, and work when a view uses the table (the rename failed with "error in view").
+- SQL Server `AlterColumn` keeps `DESC`, `INCLUDE` and the filter of the indexes it makes again.
+- The SQLite rebuild of `DropColumn` reads table definitions with `--` and `/* */` comments correctly.
+- `c.push()`: a `send()` racing a `close()` on another thread can no longer put data after the end of the response.
 - `upgrade(dry_run=True)`, `downgrade(dry_run=True)` and `hayabusa migrate check` no longer create the `orm_migrations` table.
 - SQL Server, found by running the test suite against it: `DATETIMEOFFSET` columns can be read; the migration lock no longer leaves `NOCOUNT` on (every row count read -1 afterwards); `count()` of a limited query works; `AlterColumn` of an indexed column drops and re-creates its indexes; `Model.upsert` with an explicit key works; `contains("[x]")` matches the brackets literally; `RESTRICT` is created as `NO ACTION`, which SQL Server knows.
 - Oracle, found the same way: datetimes keep their fraction of a second (they were bound as `DATE`); a date given as text in `where()` works; `AlterColumn` that keeps a column's nullability no longer fails with ORA-01451.

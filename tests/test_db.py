@@ -345,6 +345,12 @@ class Suite:
         self.assertEqual(repr(Book.author.publisher.name), "Book.author.publisher.name")
 
     # -- CRUD and types -------------------------------------------------------------------
+    def test_aware_datetime_in_another_zone_is_stored_as_the_same_instant(self):
+        when = dt.datetime(2026, 6, 1, 12, 0, tzinfo=dt.timezone(dt.timedelta(hours=2)))
+        Author.where(id=self.ann.id).update(joined=when)  # SQL Server and Oracle once kept 12:00 as UTC
+        self.assertEqual(Author.get(self.ann.id).joined, when)
+        self.assertEqual(Author.where(joined=when).count(), 1)
+
     def test_types_round_trip(self):
         when = dt.datetime(2026, 12, 4, 21, 0, 5, 123456, tzinfo=UTC)
         b = Book.create(title="T", price="1234.56", author=self.bob, published=dt.date(1999, 12, 31),
@@ -1420,6 +1426,28 @@ class SQLiteHardeningTests(unittest.TestCase):
         with self.assertRaises(Conflict):  # the unique index made by AddIndex survived the rebuild
             B2.create(title="dup", isbn="1")
 
+    def test_rebuild_keeps_triggers_and_works_with_views(self):
+        class V1(Model):
+            __table__ = "rv_items"
+            name: str = col(max_length=50)
+            gone: str | None = col(unique=True)
+
+        class V2(Model):
+            __table__ = "rv_items"
+            name: str = col(max_length=200)
+        db = Database(self.url)
+        db.bind(V1)
+        migrate([V1], db)
+        db.execute_raw("CREATE TABLE rv_log (name TEXT)")
+        db.execute_raw("CREATE VIEW rv_names AS SELECT name FROM rv_items")
+        db.execute_raw("CREATE TRIGGER rv_ins AFTER INSERT ON rv_items BEGIN INSERT INTO rv_log VALUES (new.name); END")
+        db.bind(V2)  # a unique column: dropped by a rebuild, then a rebuild by AlterColumn
+        upgrade([Migration("0001_drop", DropColumn("rv_items", "gone")),
+                 Migration("0002_alter", AlterColumn(V2, "name"))], db)  # the rename once failed on the view
+        V2.create(name="a")
+        self.assertEqual(db.sql("SELECT name FROM rv_log").scalar(), "a")  # the trigger once vanished
+        self.assertEqual(db.sql("SELECT name FROM rv_names").scalar(), "a")
+
     def test_unique_and_foreign_key_columns_can_be_added_and_dropped(self):
         class Shelf(Model):
             __table__ = "ud_shelves"
@@ -1658,6 +1686,11 @@ class GeneratedSQL(unittest.TestCase):
 
     def sql(self, url, qs):
         return qs.using(Database(url)).sql()
+
+    def test_sqlite_table_definitions_split_without_comments(self):
+        from hayabusa.db.migrate import _split_defs
+        self.assertEqual(_split_defs('a INT, -- x, y\n b TEXT /* c, d */ NOT NULL, "q,--" TEXT, CHECK (a IN (1,2))'),
+                         ["a INT", "b TEXT   NOT NULL", '"q,--" TEXT', "CHECK (a IN (1,2))"])
 
     def test_mysql(self):
         sql, params = self.sql("mysql://u:p@h/db", Book.where(Book.author.name.icontains("a"), Book.price > 5)

@@ -359,7 +359,10 @@ def _parse_multipart(ct, body, max_parts=1000):
         if filename is not None:
             out[name] = UploadFile(filename.replace("\\", "/").rsplit("/", 1)[-1], part.get_content_type(), data)
         else:
-            out[name] = data.decode(part.get_content_charset() or "utf-8", "replace")
+            try:
+                out[name] = data.decode(part.get_content_charset() or "utf-8", "replace")
+            except LookupError:  # a charset Python does not know, from the client: not a 500
+                out[name] = data.decode("utf-8", "replace")
     return out
 
 
@@ -501,9 +504,8 @@ class Push:
             if self._hub is None:
                 self._early.append(data)
                 return True
-            hub, st = self._hub, self._st
-        if data:
-            hub.write(st, self._frame(data))
+            if data:  # under the lock: a close() in between would queue the end of the body first
+                self._hub.write(self._st, self._frame(data))
         return True
 
     def close(self):
@@ -2245,9 +2247,11 @@ def _dechunk(buf, p, limit, state=None):
         p = e + 2
         if n == 0:
             while True:  # optional trailer fields, then an empty line
+                if p - start > 8192:  # trailers are re-parsed on every read: cap them all, not each line
+                    raise ValueError("trailers too long")
                 e = buf.find(b"\r\n", p)
                 if e < 0:
-                    if len(buf) - p > 8192:
+                    if len(buf) - start > 8192:
                         raise ValueError("trailers too long")
                     return wait(start)
                 if e == p:

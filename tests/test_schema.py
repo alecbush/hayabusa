@@ -144,6 +144,12 @@ class SchemaTests(unittest.TestCase):
         self.assertNotIsInstance(e.exception, schema.ValidationError)
         self.assertIn("Author: name: is required; email: must be a string", str(e.exception))
 
+    def test_deeply_nested_recursive_schema_is_a_422(self):
+        deep = json.loads('{"value": 1, "next": ' * 600 + "null" + "}" * 600)
+        for check in (Node.parse, Node.partial):
+            with self.assertRaises(schema.ValidationError):  # was a RecursionError: a 500 and a traceback
+                check(deep)
+
     def test_class_definition_errors(self):
         with self.assertRaises(TypeError):
             class A(schema.Schema):

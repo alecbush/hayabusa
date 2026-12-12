@@ -46,3 +46,54 @@ jobs:
           python tests/test_server.py
           python tests/test_ws.py
           python tests/fuzz_parser.py 30
+
+  databases:
+    # the same test_db.py suite on MySQL, SQL Server and Oracle (it skips each one whose URL is not set)
+    name: MySQL / SQL Server / Oracle
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_DATABASE: hb
+          MYSQL_USER: hb
+          MYSQL_PASSWORD: hb-test-pw
+          MYSQL_ROOT_PASSWORD: hb-test-root
+        ports: ["3306:3306"]
+        options: --health-cmd "mysqladmin ping -h 127.0.0.1" --health-interval 5s --health-retries 30
+      mssql:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env:
+          ACCEPT_EULA: "Y"
+          MSSQL_SA_PASSWORD: Hb-test-pw1
+        ports: ["1433:1433"]
+        options: >-
+          --health-cmd "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P Hb-test-pw1 -Q 'SELECT 1'"
+          --health-interval 5s --health-retries 40
+      oracle:
+        image: gvenzl/oracle-free:slim
+        env:
+          ORACLE_PASSWORD: hb-test-pw
+          APP_USER: hb
+          APP_USER_PASSWORD: hb-test-pw
+        ports: ["1521:1521"]
+        options: --health-cmd healthcheck.sh --health-interval 10s --health-retries 60
+    env:  # throwaway passwords of throwaway containers
+      HAYABUSA_TEST_MYSQL: mysql://hb:hb-test-pw@127.0.0.1:3306/hb
+      HAYABUSA_TEST_MSSQL: mssql://sa:Hb-test-pw1@127.0.0.1:1433/master?trust_server_certificate=yes
+      HAYABUSA_TEST_ORACLE: oracle://hb:hb-test-pw@127.0.0.1:1521/FREEPDB1
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+      - name: ODBC Driver 18, unless the runner image has it
+        run: |
+          if ! odbcinst -q -d 2>/dev/null | grep -q "ODBC Driver 18 for SQL Server"; then
+            curl -fsSL https://packages.microsoft.com/keys/microsoft.asc | sudo gpg --dearmor -o /usr/share/keyrings/microsoft.gpg
+            echo "deb [signed-by=/usr/share/keyrings/microsoft.gpg] https://packages.microsoft.com/ubuntu/$(lsb_release -rs)/prod $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/mssql.list
+            sudo apt-get update && sudo ACCEPT_EULA=Y apt-get install -y msodbcsql18 unixodbc-dev
+          fi
+      - run: pip install -e ".[mysql,mssql,oracle]"
+      - run: python tests/test_db.py

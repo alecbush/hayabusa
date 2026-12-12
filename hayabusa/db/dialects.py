@@ -262,6 +262,8 @@ class MSSQLDialect(Dialect):
             return _json.dumps(v, separators=(",", ":"))
         if f.kind == "bool":
             return 1 if v else 0
+        if f.kind == "datetime" and getattr(v, "tzinfo", None) is not None:  # pyodbc drops the zone: send UTC
+            return v.astimezone(_UTC)
         return v
 
     def concat_insert_returning(self, table, cols, placeholders, ret):
@@ -323,7 +325,9 @@ class OracleDialect(Dialect):
         if k == "time":
             return v.isoformat()
         if k in ("date", "datetime") and isinstance(v, str):  # Oracle reads no ISO text as a date by itself
-            return _dt.datetime.fromisoformat(v)
+            v = _dt.datetime.fromisoformat(v)
+        if k == "datetime" and v.tzinfo is not None:  # the driver drops the zone: send UTC
+            v = v.astimezone(_UTC)
         return v
 
     def empty_false(self):

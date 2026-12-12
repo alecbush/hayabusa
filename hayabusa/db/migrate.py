@@ -62,10 +62,15 @@ def _on_delete(dia, f):
     return " ON DELETE " + f.on_delete
 
 
-_MSSQL_INDEXES = (  # the indexes on table :qt that include column :c -> name, unique, unique constraint, columns
-    "SELECT i.name, i.is_unique, i.is_unique_constraint, (SELECT STRING_AGG(QUOTENAME(k.name), ', ') WITHIN GROUP "
+_MSSQL_INDEXES = (  # the indexes on table :qt that use column :c
+    # -> name, unique, unique constraint, key columns (with DESC), INCLUDE columns, filter
+    "SELECT i.name, i.is_unique, i.is_unique_constraint, (SELECT STRING_AGG(QUOTENAME(k.name) + CASE WHEN "
+    "x.is_descending_key = 1 THEN ' DESC' ELSE '' END, ', ') WITHIN GROUP "
     "(ORDER BY x.key_ordinal) FROM sys.index_columns x JOIN sys.columns k ON k.object_id = x.object_id AND "
-    "k.column_id = x.column_id WHERE x.object_id = i.object_id AND x.index_id = i.index_id AND x.is_included_column = 0) "
+    "k.column_id = x.column_id WHERE x.object_id = i.object_id AND x.index_id = i.index_id AND x.is_included_column = 0), "
+    "(SELECT STRING_AGG(QUOTENAME(k.name), ', ') FROM sys.index_columns x JOIN sys.columns k ON k.object_id = "
+    "x.object_id AND k.column_id = x.column_id WHERE x.object_id = i.object_id AND x.index_id = i.index_id AND "
+    "x.is_included_column = 1), i.filter_definition "
     "FROM sys.indexes i WHERE i.object_id = OBJECT_ID(:qt) AND i.is_primary_key = 0 AND i.name IS NOT NULL AND EXISTS "
     "(SELECT 1 FROM sys.index_columns x JOIN sys.columns k ON k.object_id = x.object_id AND k.column_id = x.column_id "
     "WHERE x.object_id = i.object_id AND x.index_id = i.index_id AND k.name = :c)")
@@ -300,14 +305,16 @@ class AlterColumn(Operation):
             alter = ["ALTER TABLE %s MODIFY COLUMN %s %s %sNULL" % (t, c, typ, "" if f.null else "NOT ")]
         elif d.name == "mssql":  # SQL Server cannot alter an indexed column: drop its indexes, then make them again
             alter = ["ALTER TABLE %s ALTER COLUMN %s %s %sNULL" % (t, c, typ, "" if f.null else "NOT ")]
-            for name, unique, constraint, cols in db.sql(_MSSQL_INDEXES, qt=t, c=f.column)._execute().rows:
+            for name, unique, constraint, cols, incl, where in db.sql(_MSSQL_INDEXES, qt=t, c=f.column)._execute().rows:
                 n = d.quote(name)
                 if constraint:
                     alter.insert(0, "ALTER TABLE %s DROP CONSTRAINT %s" % (t, n))
                     alter.append("ALTER TABLE %s ADD CONSTRAINT %s UNIQUE (%s)" % (t, n, cols))
                 else:
                     alter.insert(0, "DROP INDEX %s ON %s" % (n, t))
-                    alter.append("CREATE %sINDEX %s ON %s (%s)" % ("UNIQUE " if unique else "", n, t, cols))
+                    alter.append("CREATE %sINDEX %s ON %s (%s)%s%s" % ("UNIQUE " if unique else "", n, t, cols,
+                                                                     " INCLUDE (%s)" % incl if incl else "",
+                                                                     " WHERE %s" % where if where else ""))
         else:  # oracle refuses NULL / NOT NULL when the column is that already
             was = db.sql("SELECT nullable FROM user_tab_columns WHERE table_name = :t AND column_name = :c",
                          t=self.model._meta.table, c=f.column)._execute().rows
@@ -489,10 +496,18 @@ class RebuildTable(Operation):
         for f in meta.fields:
             if (f.index or isinstance(f, ForeignKey)) and not f.unique and not f.primary_key:
                 out.append(_index_sql(d, meta, f))
-        return out + kept + (_sqlite_keep_sequence(db, meta.table) if d.name == "sqlite" else [])
+        if d.name == "sqlite":
+            out += kept + _sqlite_triggers(db, meta.table) + _sqlite_keep_sequence(db, meta.table)
+        return out
 
     def state(self, state):
         state[self.model._meta.table] = _snapshot(self.model)
+
+
+def _sqlite_triggers(db, table):
+    """the table's triggers: DROP TABLE in a rebuild deletes them, so they are made again after it"""
+    return [r[0] for r in db._execute("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ? "
+                                      "AND sql IS NOT NULL ORDER BY name", [table]).rows]
 
 
 def _sqlite_keep_sequence(db, table):
@@ -510,12 +525,18 @@ def _sqlite_keep_sequence(db, table):
 
 def _split_defs(body):
     """the inside of CREATE TABLE (...) -> its column and constraint definitions (commas inside parentheses and
-    quotes do not split)"""
-    out, depth, quote, start = [], 0, None, 0
-    for i, ch in enumerate(body):
+    quotes do not split; -- and /* */ comments are left out)"""
+    out, depth, quote, cur, i = [], 0, None, [], 0
+    while i < len(body):
+        ch = body[i]
         if quote:
             if ch == quote:
                 quote = None
+        elif body.startswith("--", i) or body.startswith("/*", i):
+            end = body.find("\n" if ch == "-" else "*/", i + 2)
+            i = len(body) if end < 0 else end + (1 if ch == "-" else 2)
+            cur.append(" ")
+            continue
         elif ch in "'\"`":
             quote = ch
         elif ch == "[":
@@ -525,9 +546,12 @@ def _split_defs(body):
         elif ch == ")":
             depth -= 1
         elif ch == "," and depth == 0:
-            out.append(body[start:i].strip())
-            start = i + 1
-    out.append(body[start:].strip())
+            out.append("".join(cur).strip())
+            cur, i = [], i + 1
+            continue
+        cur.append(ch)
+        i += 1
+    out.append("".join(cur).strip())
     return out
 
 
@@ -570,7 +594,7 @@ def _sqlite_drop_by_rebuild(db, table, column):
            "DROP TABLE %s" % q(table),
            "ALTER TABLE %s RENAME TO %s" % (q(tmp), q(table))]
     out += [sql for n, sql in indexes if (n, sql) not in on_column]
-    return out + _sqlite_keep_sequence(db, table)
+    return out + _sqlite_triggers(db, table) + _sqlite_keep_sequence(db, table)
 
 
 class Precondition:
@@ -684,6 +708,7 @@ def _run(db, name, ops, up):
             raise ValueError("run migrations outside db.transaction(): on SQLite a table rebuild inside one would "
                              "delete the rows that reference the table")
         db.execute_raw("PRAGMA foreign_keys = OFF")
+        db.execute_raw("PRAGMA legacy_alter_table = ON")  # else the rebuild's RENAME fails on views of the table
     try:
         with db.transaction() if d.name in ("postgresql", "sqlite", "mssql") else contextlib.nullcontext():
             for op in ops:  # one at a time: later operations see earlier changes
@@ -699,6 +724,7 @@ def _run(db, name, ops, up):
     finally:
         if d.name == "sqlite":
             db.execute_raw("PRAGMA foreign_keys = ON")
+            db.execute_raw("PRAGMA legacy_alter_table = OFF")
 
 
 MIGRATION_LOCK_WAIT = 600.0  # seconds upgrade()/downgrade() wait for another server's migration run to end

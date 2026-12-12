@@ -357,6 +357,8 @@ class Schema:
             return cls._new(data)
         except ValueError as e:
             raise ValidationError(_errors(e)) from None
+        except RecursionError:  # a schema that contains itself, sent nested very deep
+            raise ValidationError({"": "nested too deeply"}) from None
 
     @classmethod
     def partial(cls, data):
@@ -365,6 +367,8 @@ class Schema:
             return _plain(cls._load(data, partial=True))
         except ValueError as e:
             raise ValidationError(_errors(e)) from None
+        except RecursionError:
+            raise ValidationError({"": "nested too deeply"}) from None
 
     @classmethod
     def dump(cls, obj):
