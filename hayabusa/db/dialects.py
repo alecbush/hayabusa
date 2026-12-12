@@ -214,7 +214,7 @@ class MSSQLDialect(Dialect):
     name = "mssql"
     try_lock = ("SET NOCOUNT ON; DECLARE @r int; EXEC @r = sp_getapplock @Resource = 'hayabusa_migrate', "
                 "@LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = 0; "
-                "SELECT CASE WHEN @r >= 0 THEN 1 ELSE 0 END")
+                "SET NOCOUNT OFF; SELECT CASE WHEN @r >= 0 THEN 1 ELSE 0 END")  # (NOCOUNT lasts the session: off)
     unlock = "EXEC sp_releaseapplock @Resource = 'hayabusa_migrate', @LockOwner = 'Session'"
     supports_returning = False   # uses OUTPUT INSERTED.* instead
 
@@ -322,6 +322,8 @@ class OracleDialect(Dialect):
             return 1 if v else 0
         if k == "time":
             return v.isoformat()
+        if k in ("date", "datetime") and isinstance(v, str):  # Oracle reads no ISO text as a date by itself
+            return _dt.datetime.fromisoformat(v)
         return v
 
     def empty_false(self):

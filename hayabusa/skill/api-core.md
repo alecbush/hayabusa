@@ -471,7 +471,16 @@ c.stream(iterable, content_type="text/plain; charset=UTF-8", status=None, header
 - The status line and headers are sent before the first chunk. An exception inside the generator is logged and the connection is closed.
 - When the client disconnects, the generator is closed (its `finally` runs) once its current `next()` returns.
 - An idle stream is not timed out by `idle_timeout` while the client is connected (it is dropped only if the client has left).
-- A generator holds one pool thread while it waits for its next piece: each open stream uses one of `threads`, which `@threaded` handlers share.
+- A generator holds one pool thread while it waits for its next piece: each open stream uses one of `threads`, which `@threaded` handlers share. For long waits use `c.push()`.
+
+```python
+c.push(content_type="text/event-stream", status=None, headers=None) -> Push
+```
+
+- Return the `Push` from the handler. `ch.send(str | bytes) -> bool` (False once closed) and `ch.close()` work from any thread; each piece is sent at once.
+- `ch.on_close`: called once, with no arguments, when the response has ended or the client left. `ch.closed`: `bool`.
+- Holds no thread while idle and is not timed out by `idle_timeout`. A client that stops reading is dropped after `ws_max_pending` bytes. State is per worker.
+- `app.request()` returns what was sent before the handler returned, then ends the body.
 - There is no dedicated SSE helper: stream `text/event-stream` yourself.
 
 ```python

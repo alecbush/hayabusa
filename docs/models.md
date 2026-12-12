@@ -137,6 +137,8 @@ Column types per database:
 
 A `str` without `max_length` that is unique or indexed gets a length where the database needs one: 255 on MySQL, 450 on SQL Server, 4000 on Oracle.
 
+On Oracle a `str` without `max_length` (and not unique or indexed) is a `CLOB`. Oracle cannot compare a `CLOB` with `=` or in `distinct()`: give a column you filter on a `max_length`.
+
 ## Creating tables
 
 ```python

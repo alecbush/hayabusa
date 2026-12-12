@@ -58,6 +58,7 @@ A request body may be at most 10 MB by default; larger ones are answered with 41
 | `c.body(data, content_type="image/png")` | bytes with the content type you name |
 | `c.redirect("/login")` | a 302 redirect; pass 303 after a form post |
 | `c.stream(generator)` | a body produced piece by piece |
+| `c.push()` | a channel: send pieces from any thread as things happen |
 | `c.newResponse(b"", 204)` | a bare response with any status |
 
 `c.text`, `c.json`, `c.html` and `c.body` take an optional status and a dict of headers: `c.json({"error": "taken"}, 409, headers={"Retry-After": "5"})`.
@@ -79,7 +80,7 @@ Cookies are `HttpOnly` and `SameSite=Lax` by default. Pass `secure=True` on HTTP
 
 ### Streaming and server-sent events
 
-Pass a generator to `c.stream()`. Each piece is sent as soon as it is produced. The generator runs on the worker's thread pool, so it may wait between pieces. While it waits it holds one pool thread: each open stream takes one of the worker's `threads` (64 by default), which `@threaded` handlers share. For hundreds of long-lived connections per worker, raise `threads` or use [WebSockets](websockets.md).
+Pass a generator to `c.stream()`. Each piece is sent as soon as it is produced. The generator runs on the worker's thread pool, so it may wait between pieces. While it waits it holds one pool thread: each open stream takes one of the worker's `threads` (64 by default), which `@threaded` handlers share. For long-lived connections that mostly wait, use `c.push()` below.
 
 ```python
 @app.get("/events")
@@ -94,6 +95,28 @@ def events(c):
 ```
 
 When the client goes away, the generator is closed, so its `finally` blocks run.
+
+### Push: events sent as they happen
+
+`c.push()` returns a channel to keep. Return it from the handler; then any thread may call `ch.send(data)`, and each piece goes out at once. `ch.close()` ends the response. Unlike a `c.stream()` generator, a channel holds no thread while it waits, so one worker keeps thousands open.
+
+```python
+listeners = set()                      # per worker: each worker has its own
+
+@app.get("/events")
+def events(c):
+    ch = c.push()                      # content_type defaults to text/event-stream
+    ch.send("retry: 2000\n\n")        # sent right after the response head
+    listeners.add(ch)
+    ch.on_close = lambda: listeners.discard(ch)   # the client left, or ch.close() was called
+    return ch
+
+def announce(text):                    # from any thread: a handler, a queue consumer, a timer
+    for ch in list(listeners):
+        ch.send("data: %s\n\n" % text)
+```
+
+`ch.send()` returns `False` once the channel is closed. A client that does not read is dropped once `ws_max_pending` bytes wait for it. To reach the listeners of every worker, run `announce` where each worker can see the event, for example from a WebSocket topic each worker subscribes to, or from a database or queue each worker polls.
 
 If you know the total size up front, pass `length=` (`c.stream(gen(), length=size)`): the response then carries a `Content-Length` instead of chunked encoding, so clients can show progress. The generator must yield exactly that many bytes; raise to abort, and the connection is dropped.
 

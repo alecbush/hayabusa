@@ -86,6 +86,28 @@ def room(c):
             "onMessage": lambda e, ws: app.publish(name, e.data)}
 
 
+class RelayLimitTests(unittest.TestCase):
+    """the largest message publish() lets through fits one datagram of a stock worker-to-worker channel"""
+
+    def test_largest_relayed_message_fits_and_a_larger_one_is_refused(self):
+        from hayabusa import server
+        try:
+            a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        except (AttributeError, OSError):
+            self.skipTest("no SOCK_SEQPACKET here: the relay uses a length-prefixed stream")
+        with a, b:
+            for x in (a, b):  # as serve() asks; the kernel caps it (net.core.wmem_max, 212992 by default)
+                x.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 20)
+                x.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
+            msg = b"\x01" * server._Hub.RELAY_MAX
+            self.assertEqual(a.send(msg), len(msg))
+            self.assertEqual(len(b.recv(server._Hub.RELAY_MAX + 8)), len(msg))
+        hub = server._Hub.__new__(server._Hub)
+        hub.peers = [object()]  # one other worker
+        with self.assertRaises(ValueError):
+            hub.publish("t", b"x" * server._Hub.RELAY_MAX)
+
+
 # ---------------------------------------------------------------- minimal client
 class UnmaskTests(unittest.TestCase):
     """the Rust core's unmask() must equal the Python one for every input"""

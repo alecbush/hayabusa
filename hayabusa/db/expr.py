@@ -251,8 +251,9 @@ class Between(Node):
         return "%s BETWEEN %s AND %s" % (left, c.value(self.low, f), c.value(self.high, f))
 
 
-def _like_escape(s):
-    return s.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+def _like_escape(s, dia):
+    s = s.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+    return s.replace("[", "![") if dia.name == "mssql" else s  # [a-z] is a wildcard in SQL Server's LIKE
 
 
 class Like(Node):
@@ -267,7 +268,7 @@ class Like(Node):
         left = c.sql(self.lhs)
         if self.pattern is None:
             return "LOWER(%s) = LOWER(%s)" % (left, c.p(self.text))
-        return c.dia.like(left, c.p(self.pattern % _like_escape(self.text)), self.insensitive)
+        return c.dia.like(left, c.p(self.pattern % _like_escape(self.text, c.dia)), self.insensitive)
 
 
 class Bin(Node):

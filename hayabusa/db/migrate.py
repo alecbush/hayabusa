@@ -51,10 +51,37 @@ def _column_def(dia, f, for_add=False):
         sql += " NOT NULL"
     if isinstance(f, ForeignKey):
         t = f.target._meta
-        sql += " REFERENCES %s (%s)" % (dia.quote(t.table), dia.quote(t.pk.column))
-        if f.on_delete != "NO ACTION" and not (dia.name == "oracle" and f.on_delete == "RESTRICT"):
-            sql += " ON DELETE " + f.on_delete
+        sql += " REFERENCES %s (%s)%s" % (dia.quote(t.table), dia.quote(t.pk.column), _on_delete(dia, f))
     return sql
+
+
+def _on_delete(dia, f):
+    """the ON DELETE clause; Oracle and SQL Server know no RESTRICT: their default (NO ACTION) acts the same"""
+    if f.on_delete == "NO ACTION" or f.on_delete == "RESTRICT" and dia.name in ("oracle", "mssql"):
+        return ""
+    return " ON DELETE " + f.on_delete
+
+
+_MSSQL_INDEXES = (  # the indexes on table :qt that include column :c -> name, unique, unique constraint, columns
+    "SELECT i.name, i.is_unique, i.is_unique_constraint, (SELECT STRING_AGG(QUOTENAME(k.name), ', ') WITHIN GROUP "
+    "(ORDER BY x.key_ordinal) FROM sys.index_columns x JOIN sys.columns k ON k.object_id = x.object_id AND "
+    "k.column_id = x.column_id WHERE x.object_id = i.object_id AND x.index_id = i.index_id AND x.is_included_column = 0) "
+    "FROM sys.indexes i WHERE i.object_id = OBJECT_ID(:qt) AND i.is_primary_key = 0 AND i.name IS NOT NULL AND EXISTS "
+    "(SELECT 1 FROM sys.index_columns x JOIN sys.columns k ON k.object_id = x.object_id AND k.column_id = x.column_id "
+    "WHERE x.object_id = i.object_id AND x.index_id = i.index_id AND k.name = :c)")
+
+_FK_NAMES = {  # the foreign key constraints on table :t column :c
+    "postgresql": "SELECT con.conname FROM pg_constraint con JOIN pg_attribute a ON a.attrelid = con.conrelid "
+                  "AND a.attnum = ANY(con.conkey) WHERE con.conrelid = to_regclass(:qt) AND con.contype = 'f' "
+                  "AND a.attname = :c",
+    "mysql": "SELECT constraint_name FROM information_schema.key_column_usage WHERE table_schema = DATABASE() "
+             "AND table_name = :t AND column_name = :c AND referenced_table_name IS NOT NULL",
+    "mssql": "SELECT fk.name FROM sys.foreign_keys fk JOIN sys.foreign_key_columns fc ON fc.constraint_object_id = "
+             "fk.object_id JOIN sys.columns col ON col.object_id = fc.parent_object_id AND col.column_id = "
+             "fc.parent_column_id WHERE fk.parent_object_id = OBJECT_ID(:qt) AND col.name = :c",
+    "oracle": "SELECT c.constraint_name FROM user_constraints c JOIN user_cons_columns cc ON cc.constraint_name = "
+              "c.constraint_name WHERE c.constraint_type = 'R' AND c.table_name = :t AND cc.column_name = :c",
+}
 
 
 def create_table_sql(model, dia, table=None):
@@ -135,6 +162,13 @@ def _plan(models, db):
                 raise ValueError("%s.%s: a new NOT NULL column on an existing table needs a constant default "
                                  "(or null=True)" % (m.__name__, f.name))
             add = "ADD" if dia.name in ("mssql", "oracle") else "ADD COLUMN"
+            if dia.name == "sqlite" and f.unique:  # SQLite cannot add a UNIQUE column: a unique index does the same
+                plain = copy.copy(f)
+                plain.unique = False
+                plan.append("ALTER TABLE %s %s %s" % (dia.quote(meta.table), add, _column_def(dia, plain, for_add=True)))
+                plan.append("CREATE UNIQUE INDEX %s ON %s (%s)" % (dia.quote(_ix_name("ux", meta.table, f.column)),
+                                                                  dia.quote(meta.table), dia.quote(f.column)))
+                continue
             plan.append("ALTER TABLE %s %s %s" % (dia.quote(meta.table), add, _column_def(dia, f, for_add=True)))
             if (f.index or isinstance(f, ForeignKey)) and not f.unique:
                 plan.append(_index_sql(dia, meta, f))
@@ -221,6 +255,10 @@ class DropColumn(Operation):
 
     def sql(self, db):
         d = db.dialect
+        if d.name == "sqlite":
+            rebuilt = _sqlite_drop_by_rebuild(db, self.table, self.column)
+            if rebuilt:
+                return rebuilt
         out = []
         name = _ix_name("ix", self.table, self.column)
         old = ("ix_%s_%s" % (self.table, self.column))[:30]  # what versions before 0.3 named a long one
@@ -256,27 +294,37 @@ class AlterColumn(Operation):
         if d.name == "postgresql":
             # text: no USING cast, which would cut longer values short; without it PostgreSQL refuses them
             using = "" if f.kind == "text" else " USING %s::%s" % (c, typ)
-            out = ["ALTER TABLE %s ALTER COLUMN %s TYPE %s%s, ALTER COLUMN %s %s NOT NULL" % (
+            alter = ["ALTER TABLE %s ALTER COLUMN %s TYPE %s%s, ALTER COLUMN %s %s NOT NULL" % (
                 t, c, typ, using, c, "DROP" if f.null else "SET")]
-            if isinstance(f, ForeignKey):  # its ON DELETE lives on the constraint: make it again as the model says
-                tm = f.target._meta
-                rows = db.sql("SELECT con.conname FROM pg_constraint con JOIN pg_attribute a ON a.attrelid = con.conrelid "
-                              "AND a.attnum = ANY(con.conkey) WHERE con.conrelid = to_regclass(:t) AND con.contype = 'f' "
-                              "AND a.attname = :c", t=t, c=f.column).all()
-                fk = "ON DELETE " + f.on_delete if f.on_delete != "NO ACTION" else ""
-                drops = "".join("DROP CONSTRAINT %s, " % d.quote(r["conname"]) for r in rows)
-                out.append("ALTER TABLE %s %sADD CONSTRAINT %s FOREIGN KEY (%s) REFERENCES %s (%s) %s" % (
-                    t, drops, d.quote(rows[0]["conname"] if rows else "%s_%s_fkey" % (self.model._meta.table, f.column)),
-                    c, d.quote(tm.table), d.quote(tm.pk.column), fk))
-            return out
-        if isinstance(f, ForeignKey):
-            _log.warning("AlterColumn(%s, %r): on %s the foreign key's ON DELETE is left as it is; change it with "
-                         "RunSQL if it differs", self.model.__name__, self.field, d.name)
-        if d.name == "mysql":
-            return ["ALTER TABLE %s MODIFY COLUMN %s %s %sNULL" % (t, c, typ, "" if f.null else "NOT ")]
-        if d.name == "mssql":
-            return ["ALTER TABLE %s ALTER COLUMN %s %s %sNULL" % (t, c, typ, "" if f.null else "NOT ")]
-        return ["ALTER TABLE %s MODIFY (%s %s %sNULL)" % (t, c, typ, "" if f.null else "NOT ")]  # oracle
+        elif d.name == "mysql":
+            alter = ["ALTER TABLE %s MODIFY COLUMN %s %s %sNULL" % (t, c, typ, "" if f.null else "NOT ")]
+        elif d.name == "mssql":  # SQL Server cannot alter an indexed column: drop its indexes, then make them again
+            alter = ["ALTER TABLE %s ALTER COLUMN %s %s %sNULL" % (t, c, typ, "" if f.null else "NOT ")]
+            for name, unique, constraint, cols in db.sql(_MSSQL_INDEXES, qt=t, c=f.column)._execute().rows:
+                n = d.quote(name)
+                if constraint:
+                    alter.insert(0, "ALTER TABLE %s DROP CONSTRAINT %s" % (t, n))
+                    alter.append("ALTER TABLE %s ADD CONSTRAINT %s UNIQUE (%s)" % (t, n, cols))
+                else:
+                    alter.insert(0, "DROP INDEX %s ON %s" % (n, t))
+                    alter.append("CREATE %sINDEX %s ON %s (%s)" % ("UNIQUE " if unique else "", n, t, cols))
+        else:  # oracle refuses NULL / NOT NULL when the column is that already
+            was = db.sql("SELECT nullable FROM user_tab_columns WHERE table_name = :t AND column_name = :c",
+                         t=self.model._meta.table, c=f.column)._execute().rows
+            same = was and (was[0][0] == "Y") == f.null
+            alter = ["ALTER TABLE %s MODIFY (%s %s%s)" % (t, c, typ, "" if same else " NULL" if f.null else " NOT NULL")]
+        if not isinstance(f, ForeignKey):
+            return alter
+        # its ON DELETE lives on the constraint: drop it, change the column, make it again as the model says
+        tm = f.target._meta
+        q = _FK_NAMES[d.name]
+        args = {k: v for k, v in (("qt", t), ("t", self.model._meta.table), ("c", f.column)) if ":" + k in q}
+        names = [r[0] for r in db.sql(q, **args)._execute().rows]
+        drop = "DROP FOREIGN KEY" if d.name == "mysql" else "DROP CONSTRAINT"
+        name = names[0] if names else _ix_name("fk", self.model._meta.table, f.column)
+        return (["ALTER TABLE %s %s %s" % (t, drop, d.quote(n)) for n in names] + alter +
+                ["ALTER TABLE %s ADD CONSTRAINT %s FOREIGN KEY (%s) REFERENCES %s (%s)%s" % (
+                    t, d.quote(name), c, d.quote(tm.table), d.quote(tm.pk.column), _on_delete(d, f))])
 
     def state(self, state):
         f = self.model._meta.by_name[self.field]
@@ -414,7 +462,8 @@ class RebuildTable(Operation):
                              "(DropColumn), or add them to the model" % (meta.table, ", ".join(sorted(extra))))
         kept = []  # indexes made outside the model (AddIndex, RunSQL): made again after the rebuild
         if d.name == "sqlite":
-            own = {_ix_name("ix", meta.table, f.column) for f in meta.fields}
+            own = ({_ix_name("ix", meta.table, f.column) for f in meta.fields} |
+                   {_ix_name("ux", meta.table, f.column) for f in meta.fields if f.unique})  # UNIQUE in the new table
             kept = [r[1] for r in db._execute("SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ? "
                                               "AND sql IS NOT NULL ORDER BY name", [meta.table]).rows if r[0] not in own]
         tmp = "_new_" + meta.table
@@ -440,10 +489,88 @@ class RebuildTable(Operation):
         for f in meta.fields:
             if (f.index or isinstance(f, ForeignKey)) and not f.unique and not f.primary_key:
                 out.append(_index_sql(d, meta, f))
-        return out + kept
+        return out + kept + (_sqlite_keep_sequence(db, meta.table) if d.name == "sqlite" else [])
 
     def state(self, state):
         state[self.model._meta.table] = _snapshot(self.model)
+
+
+def _sqlite_keep_sequence(db, table):
+    """statements that keep AUTOINCREMENT from handing out the keys of deleted rows again after a rebuild"""
+    if not db._execute("SELECT 1 FROM sqlite_master WHERE name = 'sqlite_sequence'").rows:
+        return []
+    rows = db._execute("SELECT seq FROM sqlite_sequence WHERE name = ?", [table]).rows
+    if not rows:
+        return []
+    seq, name = int(rows[0][0]), _literal(table)
+    return ["INSERT INTO sqlite_sequence (name, seq) SELECT %s, 0 WHERE NOT EXISTS "
+            "(SELECT 1 FROM sqlite_sequence WHERE name = %s)" % (name, name),
+            "UPDATE sqlite_sequence SET seq = MAX(seq, %d) WHERE name = %s" % (seq, name)]
+
+
+def _split_defs(body):
+    """the inside of CREATE TABLE (...) -> its column and constraint definitions (commas inside parentheses and
+    quotes do not split)"""
+    out, depth, quote, start = [], 0, None, 0
+    for i, ch in enumerate(body):
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in "'\"`":
+            quote = ch
+        elif ch == "[":
+            quote = "]"
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            out.append(body[start:i].strip())
+            start = i + 1
+    out.append(body[start:].strip())
+    return out
+
+
+def _mentions(text, column):
+    """True when SQL text names this column (quoted in any style, or bare)"""
+    c = re.escape(column)
+    return re.search(r'"%s"|`%s`|\[%s\]|(?<![\w"`\[])%s(?![\w"`\]])' % (c, c, c, c), text, re.I) is not None
+
+
+def _sqlite_drop_by_rebuild(db, table, column):
+    """SQLite's DROP COLUMN refuses a UNIQUE, key or foreign key column: then rebuild the table from its stored
+    definition without the column. It also refuses an indexed column: then drop those indexes first.
+    -> the statements, or None when the table is not there yet (as in a dry run of migrations that create it)"""
+    rows = db._execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", [table]).rows
+    if not rows:
+        return None
+    create = rows[0][0]
+    body = create[create.index("(") + 1:create.rindex(")")]
+    defs = _split_defs(body)
+    constraint = re.compile(r"(CONSTRAINT|UNIQUE|PRIMARY|FOREIGN|CHECK)\b", re.I)
+    mine = [x for x in defs if not constraint.match(x) and _mentions(x.split(None, 1)[0], column)]
+    if not mine:
+        return None
+    q = db.dialect.quote
+    indexes = db._execute("SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL",
+                          [table]).rows
+    on_column = [(n, sql) for n, sql in indexes if _mentions(sql[sql.index("(", sql.upper().index(" ON ")):], column)]
+    own, others = mine[0], [x for x in defs if x is not mine[0]]
+    table_level = [x for x in others if constraint.match(x) and _mentions(x, column)]
+    if not (re.search(r"\b(UNIQUE|PRIMARY\s+KEY|REFERENCES)\b", own, re.I) or table_level):
+        return ["DROP INDEX %s" % q(n) for n, _ in on_column] + \
+               ["ALTER TABLE %s DROP COLUMN %s" % (q(table), q(column))]
+    if re.search(r"\bPRIMARY\s+KEY\b", own, re.I):
+        raise ValueError("%s.%s is the primary key: it cannot be dropped" % (table, column))
+    keep = [r[0] for r in db._execute("SELECT name FROM pragma_table_info(?)", [table]).rows if r[0].lower() != column.lower()]
+    tmp = "_new_" + table
+    cols = ", ".join(q(c) for c in keep)
+    out = ["CREATE TABLE %s (%s)" % (q(tmp), ", ".join(x for x in others if x not in table_level)),
+           "INSERT INTO %s (%s) SELECT %s FROM %s" % (q(tmp), cols, cols, q(table)),
+           "DROP TABLE %s" % q(table),
+           "ALTER TABLE %s RENAME TO %s" % (q(tmp), q(table))]
+    out += [sql for n, sql in indexes if (n, sql) not in on_column]
+    return out + _sqlite_keep_sequence(db, table)
 
 
 class Precondition:
@@ -541,9 +668,11 @@ def _find(migs, to):
     return hits[0]
 
 
-def _applied(db):
-    """-> {name: whether its operations ran}"""
-    migrate([_AppliedMigration], db)
+def _applied(db, create=True):
+    """-> {name: whether its operations ran}; create=False (dry runs) changes nothing: no table, none applied"""
+    plan = migrate([_AppliedMigration], db, dry_run=not create)
+    if not create and any(x.startswith("CREATE TABLE") for x in plan):
+        return {}
     return {m.name: bool(m.ran) for m in Query(_AppliedMigration, db)}
 
 
@@ -608,7 +737,7 @@ def upgrade(migrations, db, dry_run=False, to=None):
     if to is not None:
         migs = migs[:migs.index(_find(migs, to)) + 1]
     if dry_run:
-        done = _applied(db)
+        done = _applied(db, create=False)
         return {m.name: [s for op in m.operations for s in op.sql(db)] for m in migs if m.name not in done}
     out = []
     with _migration_lock(db):
@@ -642,7 +771,7 @@ def downgrade(migrations, db, dry_run=False, to=None):
     db = _db(db)
     migs = _load(migrations)
     with contextlib.nullcontext() if dry_run else _migration_lock(db):
-        done = _applied(db)
+        done = _applied(db, create=not dry_run)
         todo = [m for m in (migs if to in (None, "base") else migs[migs.index(_find(migs, to)) + 1:]) if m.name in done]
         todo = todo[::-1][:1] if to is None else todo[::-1]
         for m in todo:

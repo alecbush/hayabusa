@@ -13,6 +13,8 @@
 - `save()` cannot be pointed at another row: setting the primary key of a saved object raises `AttributeError`.
 - `limit()` and `offset()` refuse negative numbers (`LIMIT -1` is no limit on SQLite and slipped past the guard on `delete()` and `update()`).
 - `join(how=)` takes `JOIN`, `INNER JOIN`, `LEFT JOIN` or `LEFT OUTER JOIN` only.
+- A SQL Server password or user name with `;`, `=` or `}` no longer breaks (or adds to) the ODBC connection string.
+- The GitHub Actions in the workflows are pinned to commit SHAs.
 
 ### Fixed
 
@@ -22,7 +24,14 @@
 - SQLite transactions start with `BEGIN IMMEDIATE`, so a block that reads and then writes waits for another writer instead of failing at once with "database is locked".
 - `migrate()` reads and creates the tables under the migration lock (one SQLite transaction on SQLite), so servers that start together no longer crash with "already exists". Opening a new SQLite file from several processes at once no longer fails on setting WAL mode.
 - SQLite `AlterColumn` / `RebuildTable` refuses to run when the table has columns the model lacks, instead of deleting them, and keeps indexes made by `AddIndex` or `RunSQL`.
-- PostgreSQL `AlterColumn`: a shorter `max_length` is refused when values are longer, not cut down; a changed `on_delete` replaces the foreign key. MySQL, SQL Server and Oracle log a warning that `on_delete` is left as it is.
+- PostgreSQL `AlterColumn`: a shorter `max_length` is refused when values are longer, not cut down.
+- `AlterColumn` of a foreign key makes its `on_delete` what the model says, on every database (it was ignored on MySQL, SQL Server and Oracle).
+- SQLite: `migrate()` adds a unique column (as a column plus a unique index; `ADD COLUMN ... UNIQUE` is refused by SQLite), and `DropColumn` drops a unique, foreign key or indexed column (by rebuilding the table where SQLite refuses). Table rebuilds keep the `AUTOINCREMENT` counter, so keys of deleted rows are not handed out again.
+- `upgrade(dry_run=True)`, `downgrade(dry_run=True)` and `hayabusa migrate check` no longer create the `orm_migrations` table.
+- SQL Server, found by running the test suite against it: `DATETIMEOFFSET` columns can be read; the migration lock no longer leaves `NOCOUNT` on (every row count read -1 afterwards); `count()` of a limited query works; `AlterColumn` of an indexed column drops and re-creates its indexes; `Model.upsert` with an explicit key works; `contains("[x]")` matches the brackets literally; `RESTRICT` is created as `NO ACTION`, which SQL Server knows.
+- Oracle, found the same way: datetimes keep their fraction of a second (they were bound as `DATE`); a date given as text in `where()` works; `AlterColumn` that keeps a column's nullability no longer fails with ORA-01451.
+- A database error is a `Conflict` only when the driver says it is a constraint violation (`IntegrityError`), not whenever its text mentions "constraint" or "unique".
+- With `max_connections`, a thread whose connection dropped inside `db.transaction()` reconnects in its own reserved place instead of waiting `pool_timeout` for itself.
 - `upgrade()` and `downgrade()` inside `db.transaction()` on SQLite raise: there SQLite cannot turn foreign keys off, and a table rebuild deleted the rows that referenced the table.
 - Index names over 30 characters end in a hash instead of being cut, so two long names no longer collide. `DropColumn` drops both the new and the old name. For an index made by an earlier version with a long name, pass `name=` to `DropIndex`.
 - Relations of an unsaved object (`Author().books`) raise instead of matching every row whose key is NULL.
@@ -31,12 +40,17 @@
 - A failed `insert()` leaves its objects unsaved, without keys.
 - The cached SQL of a query shape no longer skips the check that a column belongs to the queried model.
 - A decimal with too many digits (`"1e30"`) is a `ValidationError`, not `decimal.InvalidOperation`. A deeply nested JSON body is a 400, not a 500. On SQLite, a date given as text in `where()` and a `Decimal` in a computed expression work.
-- A statement without parameters is sent without them, so a literal `%` works on MySQL.
+- A literal `%` in SQL works on MySQL, with or without parameters (`LIKE 'a%' AND id = :id`).
 - The pub/sub relay between workers takes messages up to 200 KB (it was 512 KB, more than one datagram on a stock Linux kernel, so larger ones were lost without a word). A message the relay cannot take is logged.
+
+### Added
+
+- `c.push()`: a response the app writes to from any thread (`send()`, `close()`, `on_close`), for server-sent events and other long streams. It holds no pool thread while open, unlike a `c.stream()` generator.
+- `tests/test_db.py` runs its suite on MySQL, SQL Server and Oracle when `HAYABUSA_TEST_MYSQL`, `HAYABUSA_TEST_MSSQL` or `HAYABUSA_TEST_ORACLE` holds a database URL.
 
 ### Docs
 
-- A `c.stream()` generator holds one pool thread while it waits: each open server-sent-events stream uses one of `threads`.
+- A `c.stream()` generator holds one pool thread while it waits: each open server-sent-events stream uses one of `threads`. Use `c.push()` for many open streams.
 
 ## 0.2.0
 

@@ -202,6 +202,33 @@ def tquick(c):
     return c.text("quick")
 
 
+_pushes = []  # per worker: the open push responses
+
+
+@app.get("/push")
+def push_open(c):
+    ch = c.push()
+    ch.send("data: hello\n\n")  # before the head went out: sent right after it
+    _pushes.append(ch)
+    ch.on_close = lambda: _pushes.remove(ch)
+    return ch
+
+
+@app.post("/push/send")
+@threaded  # from a pool thread, as an app would from a queue consumer
+def push_send(c):
+    for ch in list(_pushes):
+        ch.send(c.req.text())
+    return c.text(str(len(_pushes)))
+
+
+@app.post("/push/end")
+def push_end(c):
+    for ch in list(_pushes):
+        ch.close()
+    return c.text("ok")
+
+
 @app.get("/big")
 def big(c):
     return c.body(b"x" * (8 << 20))
@@ -306,6 +333,16 @@ class InProcess(unittest.TestCase):
         self.assertLess(time.perf_counter() - t, 1.0)  # parsing it took about 10 s
 
     def test_deeply_nested_json_is_a_bad_request(self):
+        self._deep_json()
+
+    def test_push_in_process(self):
+        st, h, b = app.request("/push")
+        self.assertEqual((st, h["content-type"], h["transfer-encoding"]), (200, "text/event-stream", "chunked"))
+        self.assertEqual(b, b"d\r\ndata: hello\n\n\r\n0\r\n\r\n")
+        self.assertEqual(_pushes, [])  # on_close ran
+        self.assertEqual(app.request("/push", "HEAD")[2], b"")
+
+    def _deep_json(self):
         a = Hayabusa()
         a.post("/j", lambda c: c.json(c.req.json()))
         self.assertEqual(a.request("/j", "POST", body=b"[" * 200_000)[0], 400)
@@ -757,6 +794,52 @@ class Recovery(unittest.TestCase):
         self._unsent_responses_are_capped()
 
     def test_chunked_and_small_uploads_count_against_the_memory_budget(self):
+        self._upload_budget()
+
+    def test_push_responses_hold_no_thread(self):
+        port = PORT + 10
+        pid = _start(port, workers=1, threads=1, idle_timeout=1)
+        socks = []
+        try:
+            time.sleep(0.8)
+            for _ in range(5):  # more open pushes than the worker has threads
+                x = socket.create_connection(("127.0.0.1", port))
+                x.settimeout(3)
+                x.sendall(b"GET /push HTTP/1.1\r\nHost: x\r\n\r\n")
+                head = b""
+                while b"hello" not in head:
+                    head += x.recv(4096)
+                self.assertIn(b"Transfer-Encoding: chunked", head)
+                socks.append(x)
+            time.sleep(1.5)  # past idle_timeout: a push is not idle
+            t = time.perf_counter()
+            r = raw_request(b"POST /push/send HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\ndata: hi\n\n", port)
+            self.assertEqual((status_of(r), r.endswith(b"\r\n\r\n5")), (200, True))
+            self.assertLess(time.perf_counter() - t, 1)
+            for x in socks:
+                got = b""
+                while b"data: hi" not in got:
+                    got += x.recv(4096)
+                self.assertIn(b"a\r\ndata: hi\n\n\r\n", got)
+            socks.pop().close()  # a client leaves: its on_close runs
+            time.sleep(0.3)
+            r = raw_request(b"POST /push/send HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\nx", port)
+            self.assertTrue(r.endswith(b"\r\n\r\n4"), r)
+            raw_request(b"POST /push/end HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n", port)
+            for x in socks:  # the end of the chunked body, then the close
+                got = b""
+                while True:
+                    d = x.recv(4096)
+                    if not d:
+                        break
+                    got += d
+                self.assertTrue(got.endswith(b"0\r\n\r\n"), got)
+        finally:
+            for x in socks:
+                x.close()
+            _kill(pid)
+
+    def _upload_budget(self):
         port = PORT + 9
         pid = _start(port, workers=1, max_buffered=4 * 1024 * 1024)
         socks, refused = [], 0

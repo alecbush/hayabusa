@@ -41,11 +41,12 @@ import selectors
 import signal
 import socket
 import sys
+import threading
 import time
 from urllib.parse import quote, unquote, unquote_to_bytes
 
-__all__ = ["Hayabusa", "Context", "HTTPException", "UploadFile", "serve", "threaded", "upgradeWebSocket", "WebSocket",
-           "WSEvent"]
+__all__ = ["Hayabusa", "Context", "HTTPException", "Push", "UploadFile", "serve", "threaded", "upgradeWebSocket",
+           "WebSocket", "WSEvent"]
 
 def _json_default(o):
     """JSON for values the ORM returns: datetime/date/time -> ISO 8601, Decimal -> string (exact), UUID -> string,
@@ -450,6 +451,16 @@ class Context:
         thread: use thread-safe resources (the ORM gives each thread its own connection)."""
         return self._out(iterable if length is None else _Sized(iterable, length), _ctype(content_type), status, headers)
 
+    def push(self, content_type="text/event-stream", status=None, headers=None):
+        """a response sent piece by piece as things happen, for server-sent events: keep the returned Push, return it
+        from the handler, and call ch.send(data) from any thread; ch.close() ends it. Unlike c.stream() it holds no
+        thread while it waits, so a worker keeps thousands open. ch.on_close is called once it has ended or the
+        client has left."""
+        if headers:
+            for k, v in headers.items():
+                self.header(k, v)
+        return Push(status or self._status, _ctype(content_type))
+
     def redirect(self, location, status=302):
         self.header("Location", location)
         return (status, b"", None)
@@ -461,6 +472,85 @@ class Context:
         if type(body) is str:
             body = body.encode()
         return self._out(body or b"", None if body == b"" else _BIN, status, headers)
+
+
+class Push:
+    """the body c.push() returns. send(data) and close() may be called from any thread; closed is true once the
+    response has ended or the client has left, and send() then returns False. on_close: a function called once
+    then (with no arguments), to forget the channel."""
+
+    def __init__(self, status, ctype):
+        self.status, self.ctype = status, ctype
+        self.on_close = None
+        self.closed = False
+        self._lock = threading.Lock()
+        self._st = self._hub = None
+        self._early = []      # what was sent before the response head went out
+        self._chunked = True  # (HTTP/1.0 has no chunked encoding: there the end of the body is the close)
+        self._done = False    # the end is queued: drop the connection once it is sent
+        self._gone_ = False
+
+    def _frame(self, data):
+        return b"%x\r\n%s\r\n" % (len(data), data) if self._chunked else data
+
+    def send(self, data):
+        data = data.encode() if isinstance(data, str) else bytes(data)
+        with self._lock:
+            if self.closed:
+                return False
+            if self._hub is None:
+                self._early.append(data)
+                return True
+            hub, st = self._hub, self._st
+        if data:
+            hub.write(st, self._frame(data))
+        return True
+
+    def close(self):
+        with self._lock:
+            if self.closed:
+                return
+            self.closed = True
+            hub = self._hub
+        if hub is not None and not hub.later(self._finish):
+            self._finish()
+
+    def _attach(self, st, hub):
+        """(loop) the response head is out: from now on pieces go straight to the connection"""
+        with self._lock:
+            self._st, self._hub = st, hub
+            early, self._early = self._early, []
+            closed = self.closed
+        for data in early:
+            if data:
+                hub.write(st, self._frame(data))
+        if closed:
+            self._finish()
+
+    def _finish(self):
+        """(loop) send the end, then let the connection go"""
+        st, hub = self._st, self._hub
+        if self._done or self._gone_:
+            return
+        self._done = True
+        if self._chunked:
+            hub.write(st, b"0\r\n\r\n")
+        hub.drain()
+        if not st.pend:
+            hub.dead.append(st)
+
+    def _gone(self):
+        """the response has ended or the client has left"""
+        with self._lock:
+            self.closed = True
+            if self._gone_:
+                return
+            self._gone_ = True
+        if self.on_close is not None:
+            try:
+                self.on_close()
+            except Exception:
+                log.exception("Push on_close failed")
 
 
 def _ctype(content_type):
@@ -491,6 +581,8 @@ def _norm(r):
         return (200, _dumps(r), _JSON)
     if t is bytes:
         return (200, r, _BIN)
+    if t is Push:
+        return (r.status, r, r.ctype)
     raise TypeError("handler must return c.text()/c.json()/c.html()/c.body(), got %s" % t.__name__)
 
 
@@ -907,6 +999,12 @@ class Hayabusa:
             framing = b"\r\nContent-Length: %d" % n if n is not None else b"\r\nTransfer-Encoding: chunked" if chunked else b""
             data = b"%s%s%s%s%s" % (_prefix(status, ctype), framing,
                                     extra, b"\r\nConnection: close" if close else b"", _date_hdr())
+            if type(rbody) is Push:
+                rbody._chunked = chunked
+                if method == b"HEAD":
+                    rbody._gone()
+                    return data, None, chunked, close
+                return data, rbody, chunked, close
             it = iter(rbody)
             if method == b"HEAD":
                 if hasattr(it, "close"):
@@ -1112,6 +1210,13 @@ class Hayabusa:
         st.buf = ("\r\n".join(lines) + "\r\n\r\n").encode() + body
         raw, _ = self._process(st)
         while st.stream is not None:
+            push = st.stream
+            if type(push) is Push:  # in-process: what was sent before the handler returned, then the end
+                with push._lock:
+                    early, push._early = push._early, []
+                raw += b"".join(push._frame(d) for d in early if d) + (b"0\r\n\r\n" if push._chunked else b"")
+                push._gone()
+                break
             raw += self._pump(st)
         h, _, b = raw.partition(b"\r\n\r\n")
         hl = h.decode("latin-1").split("\r\n")
@@ -1300,6 +1405,8 @@ class Hayabusa:
             if st in conns:
                 held[0] -= cost(st)
             conns.discard(st)
+            if st.push is not None:
+                st.push._gone()
             st.parts, st.need, st.size = [], 0, 0
             ws = st.ws
             if ws is not None and not getattr(ws, "_gone", False):
@@ -1451,6 +1558,15 @@ class Hayabusa:
                         st.pend = st.pend[n:]
                         continue
                     st.pend = b""
+                    if type(st.stream) is Push:  # its head is out: pieces go straight to the connection from now on
+                        st.push, st.stream = st.stream, None
+                        st.push._attach(st, hub)
+                    if st.push is not None:
+                        if st.push._done:  # ended, and everything is sent
+                            drop(st)
+                        else:
+                            sel.modify(s, R, st)  # reading only to notice that the client left
+                        continue
                     if st.ws is not None:
                         if st.close:
                             drop(st)
@@ -1473,8 +1589,8 @@ class Hayabusa:
                         continue
                 else:
                     try:  # an idle plain-HTTP connection may take the fast path, which reads for itself
-                        data = (fast(st.fd) if fast is not None and not st.buf and st.ws is None and not st.linger
-                                else s.recv(65536))
+                        data = (fast(st.fd) if fast is not None and not st.buf and st.ws is None and st.push is None
+                                and not st.linger else s.recv(65536))
                     except (BlockingIOError, InterruptedError):
                         continue
                     except OSError:
@@ -1496,6 +1612,8 @@ class Hayabusa:
                         continue
                     if st.linger and st.close:
                         continue  # discarding the rest of a rejected upload
+                    if st.push is not None:
+                        continue  # a client has nothing to say during a push response
                     if st.ws is not None:
                         st.buf += data
                         st.ws._rx, st.ws._ping_sent = now, 0.0
@@ -1594,6 +1712,9 @@ class Hayabusa:
                         elif not ws._ping_sent and now - ws._rx > ws_ping:
                             ws._ping_sent = now
                             hub.write(st, _ws_frame(9, b""))
+                    elif st.push is not None:  # idle by nature: it ends when the app or the client ends it
+                        if st.pend and now - st.last > write_timeout:
+                            drop(st)
                     elif st.linger and st.close:
                         if now - st.last > 2:
                             drop(st)
@@ -1623,9 +1744,9 @@ class Hayabusa:
                 if not accepting and not stopping:
                     sel.register(ls, R, None)
                     accepting = True
-                unsent = sum(len(c.pend) for c in conns if c.ws is None)
+                unsent = sum(len(c.pend) for c in conns if c.ws is None and c.push is None)  # those have their own cap
                 if unsent > max_buffered:  # responses waiting for slow readers: drop the most stalled, largest first
-                    for st in sorted((c for c in conns if c.ws is None and c.pend and now - c.last > 1),
+                    for st in sorted((c for c in conns if c.ws is None and c.push is None and c.pend and now - c.last > 1),
                                      key=lambda c: len(c.pend), reverse=True):
                         if unsent <= max_buffered:
                             break
@@ -2057,7 +2178,7 @@ class _Hub:
 
 class _Conn:
     __slots__ = ("s", "fd", "buf", "pend", "close", "last", "t0", "cont", "stream", "chunked", "pulling", "dead",
-                 "need", "parts", "size", "linger", "ws", "ws_accept", "chunk")
+                 "need", "parts", "size", "linger", "ws", "ws_accept", "chunk", "push")
 
     def __init__(self):
         self.s = None
@@ -2078,6 +2199,7 @@ class _Conn:
         self.ws = None         # WebSocket once upgraded
         self.ws_accept = None  # set by _process when a handler accepted an upgrade
         self.chunk = None      # where decoding an incomplete chunked body stopped (see _dechunk)
+        self.push = None       # the Push this connection's response is, once its head is out
 
 
 def _peer_closed(s):

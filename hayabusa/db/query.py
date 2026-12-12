@@ -465,7 +465,7 @@ class Query(typing.Generic[T]):
             q = self._clone(_include=())
             if self._limit is None and not self._offset:
                 q._order = ()
-            inner = q._compile(comp, ["1"] if self._select is None and not self._distinct else None)[0]
+            inner = q._compile(comp, ["1 AS one"] if self._select is None and not self._distinct else None)[0]
             return int(db._execute("SELECT COUNT(*) FROM (%s) sub" % inner, comp.params).rows[0][0])
         where = comp.where(self._where)
         what = "COUNT(*)"
@@ -573,9 +573,12 @@ class Query(typing.Generic[T]):
             upd = [self._field(c) for c in update]
         d = obj.__dict__
         fields = [f for f in meta.fields if not (isinstance(f, AutoField) and d.get(f.attr) is None)]
-        db._execute(dia.upsert(q(meta.table), [q(f.column) for f in fields], [dia.param(i + 1) for i in range(len(fields))],
-                               [q(f.column) for f in on], [q(f.column) for f in upd]),
-                    [dia.to_db(f, d.get(f.attr)) for f in fields])
+        sql = dia.upsert(q(meta.table), [q(f.column) for f in fields], [dia.param(i + 1) for i in range(len(fields))],
+                         [q(f.column) for f in on], [q(f.column) for f in upd])
+        if dia.name == "mssql" and any(isinstance(f, AutoField) for f in fields):  # an IDENTITY value given
+            sql = ("SET IDENTITY_INSERT {t} ON; BEGIN TRY {m} END TRY BEGIN CATCH SET IDENTITY_INSERT {t} OFF; THROW; "
+                   "END CATCH; SET IDENTITY_INSERT {t} OFF;").format(t=q(meta.table), m=sql)
+        db._execute(sql, [dia.to_db(f, d.get(f.attr)) for f in fields])
         # read it back: only this is the same on every database (RETURNING, OUTPUT and lastrowid all differ)
         return Query(model, self._dbobj).where(*(Cmp("=", f.col, d[f.attr]) for f in on)).one()
 

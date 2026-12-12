@@ -1,7 +1,10 @@
 """Database: connections (one per thread, or max_connections per process), execution, transactions"""
 import contextlib
+import datetime
+import functools
 import os
 import re
+import struct
 import threading
 import time
 import typing
@@ -107,13 +110,17 @@ class Database:
             import pyodbc
             drv = o.get("driver", "ODBC Driver 18 for SQL Server")
             cs = "DRIVER={%s};SERVER=%s,%d;DATABASE=%s;UID=%s;PWD=%s;Encrypt=%s;TrustServerCertificate=%s" % (
-                drv, u.hostname or "127.0.0.1", u.port or 1433, dbname, user, pw or "",
+                drv, u.hostname or "127.0.0.1", u.port or 1433, _odbc(dbname), _odbc(user), _odbc(pw or ""),
                 o.get("encrypt", "yes"), o.get("trust_server_certificate", "no"))
-            return pyodbc.connect(cs, autocommit=False, timeout=int(o.get("connect_timeout", 5)))
+            c = pyodbc.connect(cs, autocommit=False, timeout=int(o.get("connect_timeout", 5)))
+            c.add_output_converter(-155, _datetimeoffset)  # pyodbc cannot read DATETIMEOFFSET by itself
+            return c
         if self.scheme == "oracle":
             import oracledb
-            return oracledb.connect(user=user, password=pw, dsn="%s:%d/%s" % (u.hostname or "127.0.0.1",
-                                                                              u.port or 1521, dbname))
+            c = oracledb.connect(user=user, password=pw, dsn="%s:%d/%s" % (u.hostname or "127.0.0.1",
+                                                                           u.port or 1521, dbname))
+            c.inputtypehandler = _oracle_input  # (a datetime is bound as DATE otherwise: its fraction of a second lost)
+            return c
         raise ValueError("unsupported database URL scheme %r" % self.scheme)
 
     def _forget(self):
@@ -173,6 +180,8 @@ class Database:
                 self._held.discard(h)
             end = time.monotonic() + self._wait
             while h.c is None:
+                if h in self._held:  # its place is still reserved (close() while in use): reconnect in it
+                    break
                 if len(self._held) < self._max:
                     self._held.add(h)  # reserves the place; the connection is opened below, outside the lock
                     break
@@ -248,6 +257,8 @@ class Database:
             cur = c.cursor()
             try:
                 if params:
+                    if "%" in sql and self.scheme in ("mysql", "mariadb"):
+                        sql = _mysql_percent(sql)
                     cur.execute(sql, list(params))
                 else:  # no parameters: MySQL drivers would still run sql % () and choke on a literal %
                     cur.execute(sql)
@@ -403,10 +414,40 @@ def _is_disconnect(e):
                                       "communication link", "end-of-file"))
 
 
+_MY_QUOTED = re.compile(r"""('(?:[^'\\]|\\.|'')*'|"(?:[^"\\]|\\.|"")*"|`(?:[^`]|``)*`)""", re.S)
+
+
+@functools.lru_cache(maxsize=1024)
+def _mysql_percent(sql):
+    """MySQL drivers run sql % params: a literal % (LIKE 'a%', a % 2) must be %%; the %s placeholders stay"""
+    parts = _MY_QUOTED.split(sql)
+    return "".join(p.replace("%", "%%") if i % 2 else re.sub(r"%(?!s)", "%%", p) for i, p in enumerate(parts))
+
+
+def _oracle_input(cursor, value, arraysize):
+    if isinstance(value, datetime.datetime):
+        import oracledb
+        return cursor.var(oracledb.DB_TYPE_TIMESTAMP_TZ if value.tzinfo else oracledb.DB_TYPE_TIMESTAMP, arraysize=arraysize)
+    return None
+
+
+def _datetimeoffset(raw):
+    y, mo, d, h, mi, s, ns, oh, om = struct.unpack("<6hI2h", raw)
+    return datetime.datetime(y, mo, d, h, mi, s, ns // 1000,
+                             datetime.timezone(datetime.timedelta(hours=oh, minutes=om)))
+
+
+def _odbc(v):
+    """a value for an ODBC connection string: braced, so ; = and spaces in a password cannot end it early"""
+    return "{%s}" % v.replace("}", "}}")
+
+
 def _classify(msg, orig=None):
+    if orig is not None:  # every DB-API driver raises IntegrityError (or a subclass) for constraint violations
+        return Conflict(msg) if any(k.__name__ == "IntegrityError" for k in type(orig).__mro__) else DbError(msg)
     m = msg.lower()
-    if orig is not None and type(orig).__name__ == "IntegrityError" or any(w in m for w in (
-            "unique", "duplicate", "foreign key", "violates", "not null", "not-null", "constraint", "cannot insert the value null")):
+    if any(w in m for w in ("unique", "duplicate", "foreign key", "violates", "not null", "not-null", "constraint",
+                            "cannot insert the value null")):
         return Conflict(msg)
     return DbError(msg)
 

@@ -217,6 +217,8 @@ The conflict columns need a unique constraint or unique index. The SQL depends o
 | SQL Server | `MERGE ... WITH (HOLDLOCK)` | |
 | Oracle | `MERGE ... USING (SELECT ... FROM dual)` | |
 
+On SQL Server a table query's upsert cannot write an `IDENTITY` column (the usual `id`), even with the value it has; leave it out. `Model.upsert` can.
+
 A table query cannot check that the conflict columns are a unique key. [`Model.upsert`](models.md#upsert) does check, validates the row, and returns it.
 
 ### Values and types
