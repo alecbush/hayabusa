@@ -817,6 +817,43 @@ class ServerTests(unittest.TestCase):
         self.fail("orphaned workers still serve the port")
 
 
+class SendQueueTests(unittest.TestCase):
+    """a WebSocket / Push queue grows in place (a bytes join copied all of it per frame) and keeps every byte"""
+
+    def test_queue_appends_in_place_and_drops_at_the_cap(self):
+        from hayabusa.server import _Conn, _Hub
+
+        class Sock:  # takes 3 bytes of the first send, then nothing
+            def __init__(self):
+                self.got = b""
+
+            def send(self, data):
+                n = 3 if not self.got else 0
+                self.got += bytes(data[:n])
+                return n
+
+        class Sel:
+            def modify(self, *a):
+                pass
+
+        hub = _Hub(Sel(), None, None, 100)
+        st = _Conn()
+        st.s = Sock()
+        hub._write(st, b"abcdef")
+        hub._write(st, b"ghi")
+        q = st.pend
+        self.assertEqual((type(q), bytes(q), st.s.got), (bytearray, b"defghi", b"abc"))
+        hub._write(st, b"j" * 10)
+        self.assertIs(st.pend, q)  # the same buffer, grown in place
+        hub._write(st, b"k" * 100)
+        self.assertEqual(hub.dead, [st])  # past max_pending: the client is dropped
+
+    def test_repeated_cookie_headers_join_with_semicolons(self):
+        from hayabusa.server import Req
+        r = Req("GET", "/", "", b"GET / HTTP/1.1\r\nHost: t\r\nCookie: a=1; b=2\r\nCookie: session=xyz\r\nX: 1\r\nX: 2", b"", {})
+        self.assertEqual((r.cookie("b"), r.cookie("session"), r.header("x")), ("2", "xyz", "1, 2"))
+
+
 class AcceptLockTests(unittest.TestCase):
     """spawned workers accept under a shared lock (see server._accept)"""
 

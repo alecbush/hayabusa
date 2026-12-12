@@ -288,7 +288,8 @@ class Req:
                 k, _, v = line.partition(b":")
                 k = k.strip().lower().decode("latin-1")
                 v = v.strip().decode("latin-1")
-                h[k] = h[k] + ", " + v if k in h else v
+                # repeated Cookie lines (HTTP/2 proxies split them) join with "; " (RFC 9113 8.2.3), others with ", "
+                h[k] = h[k] + ("; " if k == "cookie" else ", ") + v if k in h else v
             self._headers = h
         return h if name is None else h.get(name.lower())
 
@@ -1571,7 +1572,10 @@ class Hayabusa:
                         continue
                     st.last = now
                     if n < len(st.pend):
-                        st.pend = st.pend[n:]
+                        if type(st.pend) is bytearray:  # a WebSocket / Push queue: drop the sent bytes in place
+                            del st.pend[:n]
+                        else:
+                            st.pend = st.pend[n:]
                         continue
                     st.pend = b""
                     if type(st.stream) is Push:  # its head is out: pieces go straight to the connection from now on
@@ -2105,13 +2109,15 @@ class _Hub:
                 return
             if n == len(data):
                 return
-            st.pend = data[n:]
+            st.pend = bytearray(memoryview(data)[n:])  # a bytearray: later frames append without copying it all
             try:
                 self.sel.modify(st.s, selectors.EVENT_READ | selectors.EVENT_WRITE, st)
             except (KeyError, ValueError):
                 pass
         else:
-            st.pend = b"".join((st.pend, data))  # pend may be a memoryview
+            if type(st.pend) is not bytearray:  # the rest of an HTTP response (bytes or a memoryview)
+                st.pend = bytearray(st.pend)
+            st.pend += data  # in place: a slow reader near the cap cost a 4 MB copy per frame
             if len(st.pend) > self.max_pending:  # client not reading: drop it rather than buffer without limit
                 self.dead.append(st)
 

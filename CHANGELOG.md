@@ -17,6 +17,8 @@
 - The GitHub Actions in the workflows are pinned to commit SHAs.
 - Chunked trailers are capped at 8 KB in total. Many small trailer lines sent slowly used to cost 30 s of CPU on one worker, because each read parsed them all again.
 - A multipart part with an unknown `charset` no longer answers 500.
+- **A slow WebSocket or server-sent-events reader no longer costs a copy of its whole send queue per message.** The queue (up to `ws_max_pending`, 4 MB) was rebuilt on every frame and every partial send: about 1 ms per loop turn for each client near the cap, so a few dozen slow readers of a busy topic slowed the whole worker. It now grows and shrinks in place.
+- Repeated `Cookie` headers, as some HTTP/2 proxies send them, are joined with `; `. They were joined with `, `, which merged two cookies into one value and broke the session cookie.
 - **A WebSocket message still arriving counts against `max_buffered` and gets `request_timeout`**, as an upload does. A client sending the start of a large frame and then one byte now and then kept about 1 MB per connection forever, outside the budget. Over the budget it is closed with 1013, past the time limit with 1008. The count is also no longer pushed below zero when such a connection drops.
 - A WebSocket message split into more than 1,024 fragments is refused (close code 1009). Empty fragments never counted toward `max_message`, so one client could make a worker's memory grow without end.
 - Database connections are encrypted when the server offers TLS: PostgreSQL's `sslmode` now defaults to `prefer` (was `disable`). MySQL takes `ssl=1`, `sslca=` or `ssl=insecure`; Oracle takes `ssl=1` (TCPS).
