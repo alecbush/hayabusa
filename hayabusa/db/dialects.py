@@ -149,8 +149,8 @@ class SQLiteDialect(Dialect):
         if k == "datetime" or k == "date" or k == "time":
             if not hasattr(v, "isoformat"):  # already text, such as where(published="2024-01-01")
                 return v
-            if k == "datetime" and f.tz and v.tzinfo is not None:
-                v = v.astimezone(_UTC)
+            if k == "datetime" and f.tz and isinstance(v, _dt.datetime):  # naive = UTC, as on PostgreSQL
+                v = v.replace(tzinfo=_UTC) if v.tzinfo is None else v.astimezone(_UTC)  # (text compares exactly)
             return v.isoformat()
         if k == "decimal" or k == "uuid":
             return str(v)
@@ -192,7 +192,7 @@ class MySQLDialect(Dialect):
         if v is None:
             return None
         k = f.kind
-        if k == "datetime" and v.tzinfo is not None:  # DATETIME has no zone: store UTC
+        if k == "datetime" and getattr(v, "tzinfo", None) is not None:  # DATETIME has no zone: store UTC
             return v.astimezone(_UTC).replace(tzinfo=None)
         if k == "uuid":
             return str(v)
@@ -330,7 +330,7 @@ class OracleDialect(Dialect):
             except ValueError:  # what the other databases raise for such text, not a bare ValueError
                 from .errors import DbError
                 raise DbError("invalid %s for %s: %r" % (k, f.name, v)) from None
-        if k == "datetime" and v.tzinfo is not None:  # the driver drops the zone: send UTC
+        if k == "datetime" and getattr(v, "tzinfo", None) is not None:  # the driver drops the zone: send UTC
             v = v.astimezone(_UTC)
         return v
 

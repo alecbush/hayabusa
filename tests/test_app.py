@@ -940,7 +940,7 @@ class DatabaseForkTests(unittest.TestCase):
         r, w = os.pipe()
         pid = os.fork()
         if pid == 0:
-            ok = db._conn() is not mine and db._inherited is mine
+            ok = db._conn() is not mine and any(c is mine for c in db._inherited)
             db.sql("insert into t values (1)").run()
             os.write(w, b"1" if ok else b"0")
             os._exit(0)

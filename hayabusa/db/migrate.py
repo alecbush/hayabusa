@@ -20,12 +20,14 @@ _log = logging.getLogger("hayabusa")
 # =====================================================================================================
 # schema
 # =====================================================================================================
-def _literal(v):
+def _literal(v, dia=None):
     if isinstance(v, bool):
         return "1" if v else "0"
     if isinstance(v, (int, float, _decimal.Decimal)):
         return str(v)
     if isinstance(v, str):
+        if dia is not None and dia.name == "mysql":  # MySQL reads \ in a string as an escape (unless NO_BACKSLASH_ESCAPES)
+            v = v.replace("\\", "\\\\")
         return "'" + v.replace("'", "''") + "'"
     raise ValueError("unsupported default literal %r" % (v,))
 
@@ -46,7 +48,7 @@ def _column_def(dia, f, for_add=False):
         if dia.name == "postgresql" and f.kind == "bool":
             sql += " DEFAULT " + ("TRUE" if d else "FALSE")
         else:
-            sql += " DEFAULT " + _literal(d)
+            sql += " DEFAULT " + _literal(d, dia)
     if not f.null and not f.primary_key:
         sql += " NOT NULL"
     if isinstance(f, ForeignKey) and dia.name != "mysql":  # MySQL ignores REFERENCES on a column: see _fk_clause
@@ -316,15 +318,20 @@ class AlterColumn(Operation):
         f = self.model._meta.by_name[self.field]
         t, c = d.quote(self.model._meta.table), d.quote(f.column)
         typ = d.column_type(f)
-        if d.name == "sqlite":
-            return RebuildTable(self.model).sql(db)
+        if d.name == "sqlite":  # the rebuilt table has UNIQUE where the model says; a unique index it had goes
+            ux = () if f.unique else (_ix_name("ux", self.model._meta.table, f.column),)
+            return RebuildTable(self.model, drop_indexes=ux).sql(db)
+        if isinstance(f, AutoField) and d.name == "mssql":  # its primary key and IDENTITY forbid ALTER COLUMN
+            raise ValueError("SQL Server cannot alter the primary key column %s.%s: write the change with RunSQL"
+                             % (self.model._meta.table, f.column))
         if d.name == "postgresql":
             # text: no USING cast, which would cut longer values short; without it PostgreSQL refuses them
             using = "" if f.kind == "text" else " USING %s::%s" % (c, typ)
             alter = ["ALTER TABLE %s ALTER COLUMN %s TYPE %s%s, ALTER COLUMN %s %s NOT NULL" % (
                 t, c, typ, using, c, "DROP" if f.null else "SET")]
         elif d.name == "mysql":
-            alter = ["ALTER TABLE %s MODIFY COLUMN %s %s %sNULL" % (t, c, typ, "" if f.null else "NOT ")]
+            alter = ["ALTER TABLE %s MODIFY COLUMN %s %s %sNULL%s" % (t, c, typ, "" if f.null else "NOT ",
+                                                                    " AUTO_INCREMENT" if isinstance(f, AutoField) else "")]
         elif d.name == "mssql":  # SQL Server cannot alter an indexed column: drop its indexes, then make them again
             alter = ["ALTER TABLE %s ALTER COLUMN %s %s %sNULL" % (t, c, typ, "" if f.null else "NOT ")]
             for name, unique, constraint, cols, incl, where in db.sql(_MSSQL_INDEXES, qt=t, c=f.column)._execute().rows:
@@ -478,8 +485,9 @@ class RebuildTable(Operation):
     """recreate a table from the model definition and copy the data across (the SQLite way to alter columns).
     Columns present in both are copied; new columns get their defaults."""
 
-    def __init__(self, model, renames=None):
+    def __init__(self, model, renames=None, drop_indexes=()):
         self.model, self.renames = model, renames or {}  # {new column: old column}
+        self.drop_indexes = drop_indexes  # names of indexes the old table has that the new one must not
 
     def sql(self, db):
         d = db.dialect
@@ -494,7 +502,8 @@ class RebuildTable(Operation):
             own = ({_ix_name("ix", meta.table, f.column) for f in meta.fields} |
                    {_ix_name("ux", meta.table, f.column) for f in meta.fields if f.unique})  # UNIQUE in the new table
             kept = [r[1] for r in db._execute("SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ? "
-                                              "AND sql IS NOT NULL ORDER BY name", [meta.table]).rows if r[0] not in own]
+                                              "AND sql IS NOT NULL ORDER BY name", [meta.table]).rows
+                    if r[0] not in own and r[0] not in self.drop_indexes]
         tmp = "_new_" + meta.table
         cols = []
         srcs = []

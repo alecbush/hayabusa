@@ -511,6 +511,8 @@ class Suite:
         self.assertEqual(T(B.where(B.title.contains("100%"))), ["Go 100%"])
         self.assertEqual(T(B.where(B.title.contains("_"))), ["Rust_book"])            # _ is literal, not a wildcard
         self.assertEqual(T(B.where(B.title.icontains("RUST"))), ["Rust_book"])
+        if self.db.dialect.name in ("sqlite", "postgresql", "oracle"):  # MySQL, SQL Server: the collation decides
+            self.assertEqual(T(B.where(B.title.contains("rust"))), [])                  # SQLite ignored case
         self.assertEqual(T(B.where(B.title.startswith("Z"))), ["Zig"])
         self.assertEqual(T(B.where(B.title.endswith("book"))), ["Rust_book"])
         self.assertEqual(T(B.where(B.title.iexact("zig"))), ["Zig"])
@@ -630,6 +632,12 @@ class Suite:
         with self.assertRaises(B.NotFound):
             B.get(0)
         self.assertEqual(B.get(B.title == "Zig", active=True).pk, self.b3.pk)
+        z = B.where().limit(0)  # no rows, however they are read: first() and exists() once ignored the limit
+        self.assertEqual((z.count(), z.exists(), z.first(), z.all()), (0, False, None, []))
+        self.assertIsNone(z.select(B.title).scalar())
+        with self.assertRaises(B.NotFound):
+            z.one()
+        self.assertEqual(B.where().order(B.price).limit(5).first().title, "Zig")  # a larger limit changes nothing
 
     def test_select(self):
         B = Book
@@ -699,6 +707,15 @@ class Suite:
         self.assertEqual(r["authors"], 2)
         self.assertEqual(B.where(B.author.name == "Ann").select(n=fn.count()).scalar(), 2)
         self.assertEqual(B.where(title="none").select(n=fn.count(), top=fn.max(B.price)).one(), {"n": 0, "top": None})
+        self.assertEqual(str(B.where(title="Rust_book").select(a=fn.avg(B.price)).one()["a"]), "30")  # was "3E+1"
+        if self.db.dialect.name != "postgresql":  # PostgreSQL has no SUM of a boolean
+            self.assertEqual(B.where().select(n=fn.sum(B.active)).one()["n"], 2)  # was True
+
+    def test_datetime_column_against_a_date_or_a_naive_datetime(self):
+        Author.where(id=self.ann.id).update(joined=dt.datetime(2024, 1, 1, 10, tzinfo=UTC))
+        self.assertEqual(Author.where(Author.joined >= dt.date(2000, 1, 1)).count(), 2)  # AttributeError on SQLite
+        self.assertEqual(Author.where(Author.joined == dt.datetime(2024, 1, 1, 10)).count(), 1)  # naive = UTC: 0
+        self.assertEqual(Author.where(Author.joined <= dt.datetime(2024, 1, 1, 10)).count(), 1)  # on SQLite
 
     def test_update_delete_many(self):
         if self.db.dialect.name == "oracle":
@@ -1597,6 +1614,83 @@ class SQLiteHardeningTests(unittest.TestCase):
             [p.join() for p in ps]
             self.assertEqual([q.get() for _ in ps], ["ok"] * 4)
 
+    @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
+    def test_a_fork_frees_no_connection_the_parent_still_uses(self):
+        import gc, threading, warnings
+
+        class Conn:  # a driver connection whose freeing talks on the socket (psycopg's PQfinish)
+            def __init__(self, real):
+                self.real = real
+
+            def __getattr__(self, name):
+                return getattr(self.real, name)
+
+            def __del__(self):
+                freed.append(os.getpid())
+        for mx in (0, 2):
+            freed = []
+            db = Database(self.url, max_connections=mx)
+            opener = db._open
+            db._open = lambda: Conn(opener())
+            db.sql("SELECT 1").scalar()                   # this thread's connection
+            held, done = threading.Event(), threading.Event()
+
+            def other():
+                db.sql("SELECT 1").scalar()               # another thread's, alive at the fork
+                held.set()
+                done.wait()
+            t = threading.Thread(target=other)
+            t.start()
+            held.wait()
+            r, w = os.pipe()
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)  # forking with threads: this test's point
+                pid = os.fork()
+            if pid == 0:
+                gc.collect()
+                os.write(w, b"freed" if os.getpid() in freed else b"kept")
+                os._exit(0)
+            os.close(w)
+            os.waitpid(pid, 0)
+            answer = os.read(r, 16)
+            os.close(r)
+            done.set()
+            t.join()
+            self.assertEqual(answer, b"kept", "max_connections=%d" % mx)
+
+    def test_alter_column_drops_unique(self):
+        db = Database(self.url)
+
+        class V1(Model):
+            __table__ = "ux_drop"
+            title: str
+
+        class V2(Model):  # migrate() adds a unique column to the existing table as a unique index
+            __table__ = "ux_drop"
+            title: str
+            isbn: str | None = col(unique=True)
+
+        class V3(Model):
+            __table__ = "ux_drop"
+            title: str
+            isbn: str | None
+        for m in (V1, V2):
+            db.bind(m)
+            migrate([m], db)
+        db.bind(V3)
+        upgrade([Migration("0001", AlterColumn(V3, "isbn"))], db)
+        V3.create(title="a", isbn="x")
+        V3.create(title="b", isbn="x")  # the rebuild made the unique index again: Conflict
+
+    def test_a_database_can_be_freed(self):
+        import gc, weakref
+        db = Database(self.url)
+        db.sql("SELECT 1").scalar()
+        ref = weakref.ref(db)
+        del db
+        gc.collect()
+        self.assertIsNone(ref())                         # the fork hook kept every Database alive
+
     def test_join_kind_is_checked(self):
         db = Database(self.url)
         with self.assertRaises(ValueError):
@@ -1857,6 +1951,15 @@ class GeneratedSQL(unittest.TestCase):
         self.assertEqual(AlterColumn(ParentV3, "label").sql(my),
                          ["ALTER TABLE `mig_parents` MODIFY COLUMN `label` VARCHAR(100) NULL"])
         # (AlterColumn on SQL Server and Oracle reads the table first: MSSQLTests and OracleTests run it)
+        things = table("things", {"id": AutoField(big=True)})
+        self.assertEqual(AlterColumn(things, "id").sql(my),  # was INT without AUTO_INCREMENT: inserts then failed
+                         ["ALTER TABLE `things` MODIFY COLUMN `id` BIGINT NOT NULL AUTO_INCREMENT"])
+        self.assertIn('TYPE BIGINT', AlterColumn(things, "id").sql(Database("postgresql://u:p@h/d"))[0])
+        with self.assertRaises(ValueError):
+            AlterColumn(things, "id").sql(ms)
+        from hayabusa.db.migrate import _literal
+        self.assertEqual(_literal("C:\\new\\", my.dialect), "'C:\\\\new\\\\'")  # MySQL reads \ as an escape
+        self.assertEqual(_literal("C:\\new", Database("sqlite:///:memory:").dialect), "'C:\\new'")
         self.assertEqual(RenameTable("a", "b").sql(my), ["RENAME TABLE `a` TO `b`"])
         self.assertEqual(DropColumn("t", "c").sql(ms), ["DROP INDEX IF EXISTS [ix_t_c] ON [t]",
                                                             "ALTER TABLE [t] DROP COLUMN [c]"])

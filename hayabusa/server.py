@@ -366,19 +366,35 @@ def _parse_multipart(ct, body, max_parts=1000):
         raise HTTPException(400, "multipart body without boundary")
     boundary = ct.split("boundary=", 1)[1].split(";", 1)[0].strip().strip('"')
     # counted before parsing: the email parser costs seconds on a body of many tiny parts
-    if body.count(b"--" + boundary.encode("latin-1")) > max_parts + 1:  # + 1: the closing delimiter
+    delim = b"--" + boundary.encode("latin-1")
+    if body.count(delim) > max_parts + 1:  # + 1: the closing delimiter
         raise HTTPException(413, "too many multipart parts")
-    msg = BytesParser(policy=policy.HTTP).parsebytes(b"Content-Type: " + ct.encode("latin-1") + b"\r\n\r\n" + body)
-    if not msg.is_multipart() or msg.defects:
-        raise HTTPException(400, "malformed multipart body")
+    # split on the delimiter ourselves; only each part's small header block goes to the email parser, which
+    # spends time on every line: a whole 10 MB body of newlines held the worker (and the GIL) for 4 s
+    start = body.find(delim)
+    segs = body[start + len(delim):].split(b"\r\n" + delim) if boundary and start >= 0 else []
+    if len(segs) < 2 or not segs[-1].startswith(b"--") or (start and body[start - 2:start] != b"\r\n"):
+        raise HTTPException(400, "malformed multipart body")  # no delimiter, no closing one, or junk before the first
+    headers = BytesParser(policy=policy.HTTP)
     out = {}
-    for i, part in enumerate(msg.iter_parts()):
-        if i >= max_parts:
-            raise HTTPException(413, "too many multipart parts")
+    for seg in segs[:-1]:
+        eol = seg.find(b"\r\n")
+        if eol < 0 or seg[:eol].strip(b" \t"):  # only transport padding may follow a delimiter on its line
+            raise HTTPException(400, "malformed multipart body")
+        rest = seg[eol + 2:]
+        if rest.startswith(b"\r\n"):  # a part without headers
+            head, data = b"", rest[2:]
+        else:
+            sep = rest.find(b"\r\n\r\n")
+            if sep < 0:
+                raise HTTPException(400, "malformed multipart body")
+            head, data = rest[:sep], rest[sep + 4:]
+        part = headers.parsebytes(head + b"\r\n\r\n", headersonly=True)
+        if part.defects:
+            raise HTTPException(400, "malformed multipart body")
         name = part.get_param("name", header="content-disposition")
         if not name:
             continue
-        data = part.get_payload(decode=True) or b""
         filename = part.get_filename()
         if filename is not None:
             out[name] = UploadFile(filename.replace("\\", "/").rsplit("/", 1)[-1], part.get_content_type(), data)

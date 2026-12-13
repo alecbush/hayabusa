@@ -300,7 +300,7 @@ Book.where(author=ann, title="Go")                              # name=value: eq
 | `c.in_(values)` | `IN (...)`. An empty list matches nothing. A `select()` query of one column gives a subquery. |
 | `c.between(a, b)` | `BETWEEN a AND b`, both ends included |
 | `c.is_null()`, `~c.is_null()` | `IS NULL`, `IS NOT NULL` |
-| `c.contains(s)`, `c.startswith(s)`, `c.endswith(s)` | `LIKE`, with `%` and `_` in `s` taken literally |
+| `c.contains(s)`, `c.startswith(s)`, `c.endswith(s)` | `LIKE`, with `%` and `_` in `s` taken literally. Case-sensitive on PostgreSQL, SQLite and Oracle; on MySQL and SQL Server the column's collation decides, and their default ones ignore case |
 | `c.icontains(s)`, `c.istartswith(s)`, `c.iendswith(s)`, `c.iexact(s)` | the same, ignoring case |
 | `a & b`, `a \| b`, `~a` | `AND`, `OR`, `NOT` |
 | `c + v`, `c - v`, `c * v`, `c / v` | arithmetic, in conditions and in `update()` |

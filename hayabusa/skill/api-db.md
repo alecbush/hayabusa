@@ -465,7 +465,7 @@ except ValueError as e:
 | `c.in_(query.select(one_column))` | `IN (SELECT ...)` |
 | `c.between(a, b)` | `BETWEEN`, inclusive |
 | `c.is_null()` | `IS NULL` |
-| `c.contains(s)`, `c.startswith(s)`, `c.endswith(s)` | `LIKE`; `%` and `_` in `s` are literal |
+| `c.contains(s)`, `c.startswith(s)`, `c.endswith(s)` | `LIKE`; `%` and `_` in `s` are literal. Case-sensitive on PostgreSQL, SQLite, Oracle; collation decides on MySQL, SQL Server |
 | `c.icontains(s)`, `c.istartswith(s)`, `c.iendswith(s)`, `c.iexact(s)` | case-insensitive |
 | `a & b`, `a \| b`, `~a` | `AND`, `OR`, `NOT` |
 | `c + v`, `c - v`, `c * v`, `c / v` | arithmetic; `v` may be a column |

@@ -99,6 +99,10 @@ class Query(typing.Generic[T]):
             raise ValueError("limit must be 0 or more, not %r" % n)
         return self._clone(_limit=int(n))
 
+    def _upto(self, n):
+        """limit(n), but never above a limit already set: first() after limit(0) is None"""
+        return self._clone(_limit=n if self._limit is None else min(self._limit, n))
+
     def offset(self, n: int) -> Query[T]:
         if int(n) < 0:
             raise ValueError("offset must be 0 or more, not %r" % n)
@@ -435,12 +439,12 @@ class Query(typing.Generic[T]):
         q = self
         if self.model is not None and not self._order and self._plain():
             q = self.order(self.model._meta.pk.col)
-        rows = q.limit(1).all()
+        rows = q._upto(1).all()
         return rows[0] if rows else None
 
     def one(self) -> T:
         """-> the only row. No row raises NotFound, more than one MultipleFound."""
-        rows = self._clone(_limit=2).all()
+        rows = self._upto(2).all()
         if len(rows) == 1:
             return rows[0]
         what = self.model.__name__ if self.model is not None else "row"
@@ -461,7 +465,7 @@ class Query(typing.Generic[T]):
         """-> the first column of the first row, or None when there is no row: select(n=fn.count()).scalar()"""
         if self.model is not None and self._select is None:
             raise TypeError("scalar() needs select(): say which column")
-        rows = self.limit(1)._rows().rows
+        rows = self._upto(1)._rows().rows
         return rows[0][0] if rows else None
 
     def count(self) -> int:
@@ -492,9 +496,9 @@ class Query(typing.Generic[T]):
         if self._cache is not None:
             return bool(self._cache)
         if not self._plain():
-            return bool(self.limit(1)._rows().rows)
+            return bool(self._upto(1)._rows().rows)
         comp = self._comp()
-        sql, _ = self._clone(_limit=1, _order=(), _include=())._compile(comp, ["1"])
+        sql, _ = self._upto(1)._clone(_order=(), _include=())._compile(comp, ["1"])
         return bool(self.db._execute(sql, comp.params).rows)
 
     # -- writing ------------------------------------------------------------------------

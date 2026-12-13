@@ -336,9 +336,20 @@ def _agg_conv(x, c):
         return None
     if x.name == "avg":  # rounded to 10 places, trailing zeros dropped: identical across databases
         if f.kind == "decimal":
-            return lambda v: _decimal.Decimal(str(v)).quantize(_decimal.Decimal("1e-10")).normalize()
+            return _avg_decimal
         return float
+    if x.name == "sum" and f.kind == "bool":  # how many rows are true, not bool() of that number
+        return _int_or_none
     return f.to_python
+
+
+def _avg_decimal(v):
+    d = _decimal.Decimal(str(v)).quantize(_decimal.Decimal("1e-10")).normalize()
+    return d.quantize(1) if d == d.to_integral_value() else d  # normalize() writes 100 as 1E+2
+
+
+def _int_or_none(v):
+    return None if v is None else int(v)
 
 
 def _count(v):

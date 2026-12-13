@@ -8,6 +8,7 @@ import struct
 import threading
 import time
 import typing
+import weakref
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 from .dialects import MSSQLDialect, MySQLDialect, OracleDialect, PostgresDialect, SQLiteDialect
@@ -25,10 +26,21 @@ class Result:
 
 class _Held:
     """one thread's connection. busy counts the statements, transactions and pins using it right now."""
-    __slots__ = ("c", "busy", "thread")
+    __slots__ = ("c", "busy", "thread", "__weakref__")
 
     def __init__(self):
         self.c, self.busy, self.thread = None, 0, threading.current_thread()
+
+
+def _weak_hook(obj, name):
+    """a fork hook that calls obj.name() while obj exists, without keeping obj alive"""
+    ref = weakref.ref(obj)
+
+    def hook():
+        o = ref()
+        if o is not None:
+            getattr(o, name)()
+    return hook
 
 
 class Database:
@@ -46,8 +58,12 @@ class Database:
         self._held = set()  # with max_connections: the threads that hold (or are opening) a connection
         self.models = []  # the models bound to this database, in the order bind() got them
         self._down_until = 0.0
+        self._all = weakref.WeakSet()  # every thread's _Held, so a fork can keep all their connections
+        self._keep = None
         if hasattr(os, "register_at_fork"):  # a forked worker must not talk on its parent's connection
-            os.register_at_fork(after_in_child=self._forget)
+            # weakly: a strong reference here kept every Database (and its connections) alive forever
+            os.register_at_fork(before=_weak_hook(self, "_before_fork"), after_in_parent=_weak_hook(self, "_after_fork"),
+                                after_in_child=_weak_hook(self, "_forget"))
         self._u = u
         dialects = {"postgresql": PostgresDialect, "postgres": PostgresDialect, "sqlite": SQLiteDialect,
                     "mysql": MySQLDialect, "mariadb": MySQLDialect, "mssql": MSSQLDialect,
@@ -87,6 +103,7 @@ class Database:
             c = sqlite3.connect(path or ":memory:", timeout=float(o.get("timeout", 5)), isolation_level=None,
                                 check_same_thread=not self._max)
             c.execute("PRAGMA foreign_keys = ON")
+            c.execute("PRAGMA case_sensitive_like = ON")  # contains() matches case, as on PostgreSQL; icontains() does not
             if o.get("journal_mode", "wal") and path not in ("", ":memory:"):
                 want = "wal" if o.get("journal_mode", "wal") == "wal" else "delete"
                 end = time.monotonic() + float(o.get("timeout", 5))
@@ -136,11 +153,19 @@ class Database:
             return c
         raise ValueError("unsupported database URL scheme %r" % self.scheme)
 
+    def _before_fork(self):
+        with self._cv:
+            self._keep = [h.c for h in self._all if h.c is not None]
+
+    def _after_fork(self):
+        self._keep = None
+
     def _forget(self):
-        # after fork, in the child: drop the inherited connection without closing it (closing would send
-        # a goodbye on the socket the parent still uses); the next query opens a fresh one
-        h = getattr(self._tl, "h", None)
-        self._inherited = h.c if h is not None else None
+        # after fork, in the child: drop the inherited connections without closing them (closing, or freeing
+        # one, sends a goodbye on the socket the parent still uses); the next query opens a fresh one. Every
+        # thread's: the child has only this thread, so the others' thread-local connections would be freed
+        self._inherited, self._keep = self._keep, None
+        self._all = weakref.WeakSet()
         self._tl = threading.local()
         self._cv = threading.Condition()  # the parent's may have been held by a thread that does not exist here
         self._held = set()
@@ -163,6 +188,8 @@ class Database:
         h = getattr(tl, "h", None)
         if h is None:
             h = tl.h = _Held()
+            with self._cv:
+                self._all.add(h)
             tl.depth = 0
             tl.lost = False
         if tl.lost:  # (only ever set inside a transaction)

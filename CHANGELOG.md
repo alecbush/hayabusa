@@ -4,6 +4,7 @@
 
 ### Security
 
+- **A multipart upload no longer holds a worker for seconds.** The `email` parser spent time on every line of the whole body: 10 MB of newlines took 3.9 s of CPU and held the interpreter lock, so every connection of the worker waited. The body is now split on its boundary, and only each part's header block is parsed: 0.1 s. `Content-Transfer-Encoding` on a part is no longer decoded (RFC 7578 forbids it; browsers never send it).
 - A multipart form body of many tiny parts no longer stalls a worker for seconds: parts are counted before parsing.
 - A chunked upload in tiny chunks no longer slows every other request on its worker: decoding resumes where it stopped instead of starting over on each read, and framing above twice `max_body` gets 413.
 - `max_buffered` now counts every request body a worker holds, chunked ones and those under 1 MB included.
@@ -28,6 +29,17 @@
 
 ### Fixed
 
+- A fork no longer frees the database connections of the parent's other threads in the child. Freeing one (psycopg's `PQfinish`) ended the parent's session on the socket it still used. The child now keeps every inherited connection, unclosed, as it already kept the forking thread's.
+- A `Database` can be garbage collected: its fork hook held it, and its connections, forever.
+- A datetime column compared with a `date` (`Ev.at >= date(2024, 1, 2)`) no longer raises `AttributeError` on SQLite, MySQL and Oracle.
+- SQLite: a naive datetime compared with a `tz=True` column is read as UTC, as PostgreSQL reads it. `==` and `<=` used to find no row, because the stored text ends in `+00:00`.
+- SQLite: `AlterColumn` on a field that is no longer `unique` drops its unique index. The table rebuild used to make it again.
+- `AlterColumn` on an `AutoField` that became `big=True` widens it: MySQL got `INT` without `AUTO_INCREMENT` (inserts then failed), PostgreSQL and Oracle an unchanged type. SQL Server refuses it with a message (write it with `RunSQL`).
+- `fn.avg()` of a Decimal column gives `Decimal("30")`, not `Decimal("3E+1")`, which reached JSON as `"3E+1"`.
+- `fn.sum()` of a Bool column gives the number of true rows, not `True`.
+- `limit(0)` is kept by `first()`, `one()`, `exists()` and `scalar()`; they used to read a row anyway.
+- SQLite: `contains()`, `startswith()` and `endswith()` match case, as on PostgreSQL and Oracle; the `i` variants still ignore it. On MySQL and SQL Server the column's collation decides (now documented).
+- MySQL: a string column default with `\` is written as given; MySQL read the backslash as an escape.
 - **PostgreSQL: a transaction whose block caught a database error committed nothing, silently.** It now raises `DbError`.
 - **A connection lost inside a transaction** made the rest of the block run in autocommit on a new connection. Now every statement up to the end of the outermost block raises `Unavailable`. Errors whose text contains "closed" no longer count as a lost SQLite connection, and psycopg's own broken-connection flag counts on PostgreSQL.
 - A failed `COMMIT` rolls back before it raises, instead of leaving the connection inside the transaction. Errors of `BEGIN`, `COMMIT` and savepoints are `DbError`s.

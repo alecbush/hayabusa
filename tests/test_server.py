@@ -504,6 +504,15 @@ class InProcess(unittest.TestCase):
                b"\r\n\r\nhi\r\n--XyZ\r\nContent-Disposition: form-data; name=\"file\"; filename=\"f\"\r\n\r\n\r\n--XyZ--\r\n")
         st, _, b = app.request("/upload", "POST", {"Content-Type": "multipart/form-data; boundary=XyZ"}, odd)
         self.assertEqual(st, 200)  # an unknown charset was a 500
+        nl = b"\n" * (8 << 20)
+        big = b'--XyZ\r\nContent-Disposition: form-data; name="f"; filename="a"\r\n\r\n' + nl + b"\r\n--XyZ--\r\n"
+        t = time.perf_counter()
+        st, _, b = app.request("/upload", "POST", {"Content-Type": "multipart/form-data; boundary=XyZ"}, big)
+        self.assertEqual((st, b), (200, b'{"f":["a","text/plain",%d]}' % len(nl)))
+        self.assertLess(time.perf_counter() - t, 1.0)  # the email parser took 3 s on this
+        for bad in (b"--XyZ\r\n\r\nno closing delimiter", b"junk--XyZ\r\n\r\nx\r\n--XyZ--", b"--XyZjunk\r\n\r\nx\r\n--XyZ--"):
+            self.assertEqual(app.request("/upload", "POST", {"Content-Type": "multipart/form-data; boundary=XyZ"},
+                                         bad)[0], 400, bad)
 
     def test_header_injection_blocked(self):
         st, h, _ = app.request("/inject")

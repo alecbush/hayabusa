@@ -65,7 +65,7 @@ class Field:
 
 
 class AutoField(Field):
-    kind = "int"
+    kind = property(lambda self: "bigint" if self.big else "int")  # AlterColumn(big=True) widened nothing
 
     def __init__(self, big=False, **kw):
         super().__init__(primary_key=True, **kw)
@@ -289,7 +289,7 @@ class ForeignKey(Field):
     @property
     def kind(self):
         pk = self.target._meta.pk
-        return ("bigint" if pk.big else "int") if isinstance(pk, AutoField) else pk.kind
+        return pk.kind
 
     # the column type follows the target's primary key
     max_length = property(lambda self: self.target._meta.pk.max_length)
