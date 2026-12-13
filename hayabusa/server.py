@@ -49,20 +49,39 @@ from urllib.parse import quote, unquote, unquote_to_bytes
 __all__ = ["Hayabusa", "Context", "HTTPException", "Push", "UploadFile", "serve", "threaded", "upgradeWebSocket",
            "WebSocket", "WSEvent"]
 
+_JSON_BY_TYPE = {}  # exact type -> its converter, learned on first sight: one dict lookup per value from then on
+
+
 def _json_default(o):
     """JSON for values the ORM returns: datetime/date/time -> ISO 8601, Decimal -> string (exact), UUID -> string,
     bytes -> base64, model instances -> their fields"""
+    conv = _JSON_BY_TYPE.get(type(o))
+    if conv is not None:
+        return conv(o)
     to_dict = getattr(o, "to_dict", None)
     if to_dict is not None:  # first: a list of model instances calls this once per row
         return to_dict()
     import datetime, decimal, uuid, base64
     if isinstance(o, (datetime.datetime, datetime.date, datetime.time)):
-        return o.isoformat()
-    if isinstance(o, (decimal.Decimal, uuid.UUID)):
-        return str(o)
-    if isinstance(o, (bytes, bytearray, memoryview)):
-        return base64.b64encode(bytes(o)).decode()
-    raise TypeError("Object of type %s is not JSON serializable" % type(o).__name__)
+        conv = _isoformat
+    elif isinstance(o, (decimal.Decimal, uuid.UUID)):
+        conv = str
+    elif isinstance(o, (bytes, bytearray, memoryview)):
+        conv = _b64
+    else:
+        raise TypeError("Object of type %s is not JSON serializable" % type(o).__name__)
+    if len(_JSON_BY_TYPE) < 256:  # (types are few; the cap only bounds a program that makes them on the fly)
+        _JSON_BY_TYPE[type(o)] = conv
+    return conv(o)
+
+
+def _isoformat(o):
+    return o.isoformat()
+
+
+def _b64(o):
+    import base64
+    return base64.b64encode(bytes(o)).decode()
 
 
 try:
@@ -105,6 +124,9 @@ if not log.handlers:
     log.addHandler(_h)
     log.setLevel(logging.INFO)
 
+# static files up to this size are read on the event loop; bigger ones stream from the thread pool. Inline, a 3 MB
+# file held the loop (and every other connection of the worker) for 1.75 ms
+_STATIC_INLINE = 256 << 10
 _RANGE = re.compile(r"([0-9]{0,18})\s*-\s*([0-9]{0,18})$").match  # one byte range: "0-99", "500-", "-500"
 
 
@@ -708,7 +730,7 @@ class Hayabusa:
         Sends ETag / Last-Modified / Cache-Control and answers If-None-Match or If-Modified-Since with 304. Range gets 206, several ranges as multipart/byteranges (If-Range honoured). A fresh
         `name.br` or `name.gz` next to a file is sent instead, with Content-Encoding, to clients that accept it. A folder
         serves its index.html (a path without the trailing slash is redirected to it); there are no listings. Dot-files and paths that leave the
-        directory get 404. Files up to 4 MB are read inline (a pool hop costs more than a page-cache read),
+        directory get 404. Files up to 256 KB are read inline (a pool hop costs more than a page-cache read),
         larger bodies stream from the thread pool. For heavy static traffic use a CDN or the proxy.
         immutable=True: for fingerprinted build output (app.3f9a1c.js): files are cached for a year, HTML is
         revalidated every time (no-cache). fallback="index.html": a missing path whose last segment has no dot
@@ -852,8 +874,15 @@ class Hayabusa:
                     if tail:
                         yield tail
                 total = sum(len(h) + n for h, _, n in parts) + len(tail)
-                if total <= 4 << 20:
-                    return c.body(b"".join(chunks(f)), status=status, content_type=ctype)
+                if total <= _STATIC_INLINE:
+                    if len(parts) == 1:  # one piece: read it as it is, without joining copies
+                        f.seek(parts[0][1])
+                        data = f.read(total)
+                        if len(data) < total:
+                            raise OSError("%s changed while it was being sent" % src)
+                    else:
+                        data = b"".join(chunks(f))
+                    return c.body(data, status=status, content_type=ctype)
 
             def stream():  # big body: stream it, never hold it whole in memory
                 with open(src, "rb") as fh:
@@ -929,20 +958,21 @@ class Hayabusa:
         static, dyn = {}, {}
         for m, p, fn in self._routes:
             rx = _compile(p)
+            mws = None if rx is None else self._route_mws(p, rx)
             for mm in ([m] if m != "ALL" else ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "QUERY"]):
                 mb = mm.encode()
                 if rx is None:
                     static.setdefault((mb, p.encode()), (fn, self._mws_for(p), p))
                 else:
-                    dyn.setdefault(mb, []).append((_first_segment(p), rx, fn))
+                    dyn.setdefault(mb, []).append((_first_segment(p), rx, fn, mws))
         # method -> ({first path segment: routes that may match it}, routes for any other first segment): a request
         # tries only the routes that can match it, in the order they were added (matching all of them took 57 us
         # per request for the last of 500)
         dynamic = {}
         for mb, rs in dyn.items():
-            segs = {s for s, _, _ in rs if s is not None}
-            dynamic[mb] = ({s: [(rx, fn) for t, rx, fn in rs if t is None or t == s] for s in segs},
-                           [(rx, fn) for t, rx, fn in rs if t is None])
+            segs = {r[0] for r in rs if r[0] is not None}
+            dynamic[mb] = ({s: [r[1:] for r in rs if r[0] is None or r[0] == s] for s in segs},
+                           [r[1:] for r in rs if r[0] is None])
         # targets that are exactly a static path: no query, no %-escape to decode first
         exact = {k: v for k, v in static.items() if b"%" not in k[1] and b"?" not in k[1]}
         self._frozen = (static, dynamic, bool(self._mws), exact)
@@ -951,6 +981,21 @@ class Hayabusa:
 
     def _mws_for(self, path):
         return tuple(fn for pat, fn in self._mws if _mw_matches(pat, path))
+
+    def _route_mws(self, p, rx):
+        """the middleware of a dynamic route, decided once where its pattern decides it: a tuple when every path it
+        matches gets the same, else [(pattern, or None for always, fn)] to check per request. Checking every
+        pattern on every request cost 10 us with 50 of them."""
+        m = _PARAM.search(p)
+        lit = p[:m.start()] if m else p  # every path the route matches starts with this
+        out, fixed = [], True
+        for pat, fn in self._mws:
+            if pat is None or pat == "*" or (pat.endswith("/*") and lit.startswith(pat[:-1])):
+                out.append((None, fn))
+            elif pat.endswith("/*") and pat[:-2].startswith(lit) or not pat.endswith("/*") and pat.startswith(lit) and rx.match(pat):
+                out.append((pat, fn))  # some of its paths only ("/:x/*" under "/api/*", "/users/:id" and "/users/7")
+                fixed = False
+        return tuple(fn for _, fn in out) if fixed else out
 
     def _chain(self, c, mws, i, handler):
         if i == len(mws):
@@ -988,10 +1033,12 @@ class Hayabusa:
             return hit[0], hit[1], raw.decode("utf-8", "replace"), query, {}
         path = raw.decode("utf-8", "replace")
         segs, rest = dynamic.get(method, _NO_ROUTES)
-        for rx, fn in segs.get(path[1:].partition("/")[0], rest) if segs else rest:
+        for rx, fn, mws in segs.get(path[1:].partition("/")[0], rest) if segs else rest:
             m = rx.match(path)
             if m:
-                return fn, (self._mws_for(path) if has_mw else ()), path, query, m.groupdict()
+                if type(mws) is not tuple:
+                    mws = tuple(f for pat, f in mws if pat is None or _mw_matches(pat, path))
+                return fn, mws, path, query, m.groupdict()
         return self._not_found, (self._mws_for(path) if has_mw else ()), path, query, {}
 
     def _run(self, route, method, head, body):
@@ -1395,10 +1442,11 @@ class Hayabusa:
             except BaseException as e:
                 res = (2, e)
             done.append((st, res))
-            try:
-                wake_w.send(b"\0")
-            except OSError:  # buffer full: the loop is already due to wake
-                pass
+            if len(done) == 1:  # else an earlier result's wake is pending, and the loop takes every result it finds
+                try:
+                    wake_w.send(b"\0")
+                except OSError:  # buffer full: the loop is already due to wake
+                    pass
 
         def start_pull(st):
             st.pulling = True

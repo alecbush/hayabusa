@@ -72,6 +72,11 @@
 ### Performance
 
 - A request tries only the dynamic routes whose first path segment can match it (`/users/:id` is tried for `/users/...` only). Finding the last of 500 routes took 57 µs per request, and now takes about 1 µs. Routes are still tried in the order they were added.
+- The middleware of a dynamic route is worked out once, when the app starts, wherever its pattern decides it. Every request used to check every `app.use()` pattern: 10 µs per request with 50 of them, now under 1 µs.
+- Static files over 256 KB stream from the thread pool. Until now, files up to 4 MB were read on the event loop: while 6 clients downloaded a 3 MB file, other requests on the worker waited 21 ms (median), and now wait 0.5 ms, with the same download rate. Single-range bodies are read without extra copies.
+- `c.json()` remembers how to convert each type of value it has met (dates, `Decimal`, `UUID`, bytes): 20 rows, each with a datetime and a Decimal, take 27 µs instead of 43 µs.
+- Model queries that differ only in `limit()` / `offset()` share their compiled SQL. Every page was a shape of its own, so paging through a table recompiled each query and kept emptying the cache.
+- A `@threaded` handler that finishes while other results wait for the loop no longer wakes it once more: about 40% more `@threaded` requests per second on one worker.
 - `secure_headers()` checks and encodes its headers once, when it is created, instead of on every request: about 2.5 µs less per request. An invalid `csp` now raises `ValueError` there, not a 500 on every request.
 
 ### Added

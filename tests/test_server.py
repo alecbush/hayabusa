@@ -335,6 +335,22 @@ class InProcess(unittest.TestCase):
     def test_deeply_nested_json_is_a_bad_request(self):
         self._deep_json()
 
+    def test_json_of_database_values(self):
+        import datetime, decimal, uuid
+        from hayabusa.server import _dumps
+
+        class Row:
+            def to_dict(self):
+                return {"r": 1}
+        u = uuid.UUID(int=1)
+        v = [datetime.datetime(2024, 1, 2, 3, 4, 5), datetime.date(2024, 1, 2), datetime.time(3, 4),
+             decimal.Decimal("1.10"), u, b"\x00\xff", bytearray(b"a"), Row()]
+        want = ('["2024-01-02T03:04:05","2024-01-02","03:04:00","1.10","%s","AP8=","YQ==",{"r":1}]' % u).encode()
+        for _ in range(2):  # the second time from the converters learned by type
+            self.assertEqual(_dumps(v), want)
+        with self.assertRaises(TypeError):
+            _dumps([object()])
+
     def test_push_in_process(self):
         st, h, b = app.request("/push")
         self.assertEqual((st, h["content-type"], h["transfer-encoding"]), (200, "text/event-stream", "chunked"))
@@ -385,6 +401,21 @@ class InProcess(unittest.TestCase):
         self.assertIn(body, out)
         self.assertTrue(out.endswith(b"hello"), out[-200:])  # the pipelined request after it
         self.assertLess(most, len(head) + 5000 + 2000)  # one chunk at most; it held the whole body: quadratic copying
+
+    def test_middleware_decided_per_route_matches_per_path(self):
+        a = Hayabusa()
+        pats = [None, "*", "/api/*", "/api", "/ap/*", "/api/users/*", "/api/users/7", "/files/a/*", "/x", "/a:b/*", "/a"]
+        for pat in pats:
+            mw = (lambda pat: lambda c, next: next())(pat)
+            a.use(mw) if pat is None else a.use(pat, mw)
+        for p in ("/api/users/:id", "/api/:part", "/:any/users/:id", "/files/*", "/ap:x/*", "/a:b/:c", "/:x", "/a:"):
+            a.get(p, lambda c: c.text("x"))
+        a._freeze()
+        paths = ["/api/users/7", "/api/users/8", "/api/x", "/apix/users/1", "/api/users", "/files/a/b", "/files/b",
+                 "/api", "/ap/q", "/apq/w", "/a:b/z", "/afoo/z", "/x", "/a", "/zzz/users/7", "/a:"]
+        for path in paths:
+            route = a._dispatch(b"GET", path.encode())
+            self.assertEqual(route[1], a._mws_for(path), path)
 
     def test_routes_are_tried_in_order_within_their_first_segment(self):
         a = Hayabusa()

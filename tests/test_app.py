@@ -145,6 +145,7 @@ class AppTests(unittest.TestCase):
         write(self.dir, "static/sub/a.txt", "A")
         write(self.dir, "static/.env", "SECRET")
         write(self.dir, "static/big.bin", "x" * (5 << 20))
+        write(self.dir, "static/mid.txt", "".join(chr(97 + i % 26) for i in range(300_000)))
         write(self.dir, "secret.txt", "TOP")
         self.app = Hayabusa(root=self.dir)
         self.app.static("/static", "static")
@@ -185,7 +186,16 @@ class AppTests(unittest.TestCase):
         st, h2, b = self.app.request("/static/app.css", method="HEAD")
         self.assertEqual((st, h2["content-length"], b), (200, "6", b""))
         self.assertEqual(self.app.request("/static/sub/a.txt")[2], b"A")
-        st, h, b = self.app.request("/static/big.bin")  # above 4 MB: streamed, but with its exact length
+        mid = "".join(chr(97 + i % 26) for i in range(300_000)).encode()
+        import hayabusa.server as srv
+        c = srv.Context(srv.Req("GET", "/static/mid.txt", "", b"GET /static/mid.txt HTTP/1.1\r\nHost: t", b"", {}), self.app)
+        self.assertIsInstance(self.app._dispatch(b"GET", b"/static/mid.txt")[0](c)[1], srv._Sized)  # above 256 KB: streamed
+        self.assertEqual(self.app.request("/static/mid.txt")[2], mid)
+        st, h, b = self.app.request("/static/mid.txt", headers={"Range": "bytes=299990-"})
+        self.assertEqual((st, h["content-range"], b), (206, "bytes 299990-299999/300000", mid[299990:]))
+        st, h, b = self.app.request("/static/mid.txt", headers={"Range": "bytes=5-9"})  # one piece, read inline
+        self.assertEqual((st, h["content-length"], b), (206, "5", mid[5:10]))
+        st, h, b = self.app.request("/static/big.bin")  # streamed, but with its exact length
         self.assertEqual((st, h.get("transfer-encoding"), h["content-length"]), (200, None, str(5 << 20)))
         self.assertEqual(b, b"x" * (5 << 20))
         for bad in ("/static/", "/static/nope", "/static/sub", "/static/.env", "/static/../secret.txt",

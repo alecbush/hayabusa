@@ -257,8 +257,9 @@ class Query(typing.Generic[T]):
             out += " %s %s ON %s" % (how, _ref(dia, table, True), cond)
         return out
 
-    def _compile(self, comp, what=None):
-        """-> (the SELECT, a converter per column or None). what replaces the columns (count, keys)."""
+    def _compile(self, comp, what=None, limit=True):
+        """-> (the SELECT, a converter per column or None). what replaces the columns (count, keys).
+        limit=False leaves out LIMIT and OFFSET (Query._fetch adds them, so its cached SQL fits every page)."""
         dia = comp.dia
         convs, plain = None, ()
         if what is not None:
@@ -283,7 +284,7 @@ class Query(typing.Generic[T]):
             sql += " HAVING " + having
         if order:
             sql += " ORDER BY " + ", ".join(order)
-        return dia.limit(sql, self._limit, self._offset, bool(order)), convs
+        return (dia.limit(sql, self._limit, self._offset, bool(order)) if limit else sql), convs
 
     def _comp(self):
         """the compiler for this query. A table query learns its column types from the models bound on its tables,
@@ -346,27 +347,35 @@ class Query(typing.Generic[T]):
         dia = db.dialect
         model = self.model
         joined, after = self._included()
-        # Queries of one shape (same conditions, order and slice; only the compared values differ) share their SQL.
+        # Queries of one shape (same conditions and order; only the compared values and the page differ) share
+        # their SQL. LIMIT and OFFSET are added per query: in the key, every page was a shape of its own.
         leaves = []
         key = tuple(x._key(leaves) for x in self._where)
         okey = _order_key(self._order)
         hit = None
         if None not in key and okey is not None:
-            key = (model, key, okey, self._limit, self._offset, self._distinct, tuple(joined))
+            key = (model, key, okey, self._distinct, tuple(joined))
             hit = dia._sql.get(key)
         else:
             key = None
+        page = (self._limit, self._offset)
         if hit:
-            sql, fields = hit
-            res = db._execute(sql, [dia.to_db(f, x.rhs) for f, x in zip(fields, leaves)])
+            sql, fields, pages = hit
+            full = pages.get(page)
+            if full is None:  # the same string each time a page repeats: the driver's statement cache finds it faster
+                if len(pages) >= 64:  # shortcut: forget the pages rather than track recency
+                    pages.clear()
+                full = pages[page] = dia.limit(sql, self._limit, self._offset, bool(self._order))
+            res = db._execute(full, [dia.to_db(f, x.rhs) for f, x in zip(fields, leaves)])
         else:
             comp = _Compiler(model, db)
-            sql, _ = self._compile(comp)
-            if key is not None and hit is None:
-                if len(dia._sql) >= 512:  # every distinct LIMIT and OFFSET is a shape of its own
+            sql, _ = self._compile(comp, limit=False)
+            full = dia.limit(sql, self._limit, self._offset, bool(self._order))
+            if key is not None:
+                if len(dia._sql) >= 512:  # shortcut: forget every shape rather than track recency
                     dia._sql.clear()
-                dia._sql[key] = (sql, [comp.resolve(x.lhs)[1] for x in leaves])
-            res = db._execute(sql, comp.params)
+                dia._sql[key] = (sql, [comp.resolve(x.lhs)[1] for x in leaves], {page: full})
+            res = db._execute(full, comp.params)
         meta = model._meta
         attrs = meta.attrs
         convs = _converters(meta, dia)

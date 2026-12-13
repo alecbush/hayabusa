@@ -588,9 +588,13 @@ class Suite:
                              for v in cached.values()))
         B.where(B.pages > 77).all()
         self.assertEqual(len(cached), n)                            # one more value, no more SQL
-        for page in range(600):  # every OFFSET is a shape of its own: the cache must stay bounded
-            B.where().order(B.id).offset(page).limit(1).all()
-        self.assertLessEqual(len(cached), 512)
+        ids = [b.id for b in B.where().order(B.id).all()]
+        n = len(cached)
+        for page in range(600):  # every page shares one SQL, its LIMIT and OFFSET added per query
+            self.assertEqual([b.id for b in B.where().order(B.id).offset(page % 4).limit(1).all()], ids[page % 4:][:1])
+            B.where().order(B.id).offset(page).limit(2).all()
+        self.assertEqual(len(cached), n)
+        self.assertTrue(all(len(v[2]) <= 64 for v in cached.values()))  # the pages remembered per shape stay bounded
 
     def test_or_not_and_columns_of_related_rows(self):
         T, B = titles, Book
