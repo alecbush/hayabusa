@@ -14,7 +14,7 @@ import json
 import time
 from urllib.parse import urlsplit
 
-from .server import HTTPException
+from .server import Context, HTTPException
 
 __all__ = ["cors", "csrf", "secure_headers", "session", "sign", "unsign"]
 
@@ -23,14 +23,21 @@ def secure_headers(hsts=True, frame="DENY", referrer="strict-origin-when-cross-o
     """response headers that turn on browser protections. hsts only reaches browsers over HTTPS and tells
     them to refuse plain HTTP for a year, so leave it on only for sites that are HTTPS-only.
     csp: a Content-Security-Policy string, e.g. "default-src 'self'"."""
+    built = Context(None)  # the header lines, checked and encoded once: doing it per request cost 4-5 us
+    built.header("X-Content-Type-Options", "nosniff")
+    built.header("X-Frame-Options", frame)
+    built.header("Referrer-Policy", referrer)
+    if hsts:
+        built.header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    if csp:
+        built.header("Content-Security-Policy", csp)
+    lines = tuple(built._hdrs)
+
     def mw(c, next):  # headers go on before next() so error responses carry them too
-        c.header("X-Content-Type-Options", "nosniff")
-        c.header("X-Frame-Options", frame)
-        c.header("Referrer-Policy", referrer)
-        if hsts:
-            c.header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
-        if csp:
-            c.header("Content-Security-Policy", csp)
+        if c._hdrs is None:
+            c._hdrs = list(lines)
+        else:
+            c._hdrs.extend(lines)
         return next()
     return mw
 

@@ -18,6 +18,7 @@
 - Chunked trailers are capped at 8 KB in total. Many small trailer lines sent slowly used to cost 30 s of CPU on one worker, because each read parsed them all again.
 - A multipart part with an unknown `charset` no longer answers 500.
 - **A slow WebSocket or server-sent-events reader no longer costs a copy of its whole send queue per message.** The queue (up to `ws_max_pending`, 4 MB) was rebuilt on every frame and every partial send: about 1 ms per loop turn for each client near the cap, so a few dozen slow readers of a busy topic slowed the whole worker. It now grows and shrinks in place.
+- **A chunked upload no longer costs time that grows with the square of its size.** Every read appended to the whole body received so far, so one 50 MB upload took 11 s of a worker's CPU, and a 9 MB one sent in 2 KB pieces took 1.8 s, against 0.1 s and 0.3 s now. The buffer now keeps only the unfinished chunk, and a chunk of known size is collected in pieces, as a Content-Length body is. Decoded chunks still count against `max_buffered`.
 - Repeated `Cookie` headers, as some HTTP/2 proxies send them, are joined with `; `. They were joined with `, `, which merged two cookies into one value and broke the session cookie.
 - **A WebSocket message still arriving counts against `max_buffered` and gets `request_timeout`**, as an upload does. A client sending the start of a large frame and then one byte now and then kept about 1 MB per connection forever, outside the budget. Over the budget it is closed with 1013, past the time limit with 1008. The count is also no longer pushed below zero when such a connection drops.
 - A WebSocket message split into more than 1,024 fragments is refused (close code 1009). Empty fragments never counted toward `max_message`, so one client could make a worker's memory grow without end.
@@ -67,6 +68,11 @@
 - A decimal with too many digits (`"1e30"`) is a `ValidationError`, not `decimal.InvalidOperation`. A deeply nested JSON body is a 400, not a 500. On SQLite, a date given as text in `where()` and a `Decimal` in a computed expression work.
 - A literal `%` in SQL works on MySQL, with or without parameters (`LIKE 'a%' AND id = :id`).
 - The pub/sub relay between workers takes messages up to 200 KB (it was 512 KB, more than one datagram on a stock Linux kernel, so larger ones were lost without a word). A message the relay cannot take is logged.
+
+### Performance
+
+- A request tries only the dynamic routes whose first path segment can match it (`/users/:id` is tried for `/users/...` only). Finding the last of 500 routes took 57 µs per request, and now takes about 1 µs. Routes are still tried in the order they were added.
+- `secure_headers()` checks and encodes its headers once, when it is created, instead of on every request: about 2.5 µs less per request. An invalid `csp` now raises `ValueError` there, not a 500 on every request.
 
 ### Added
 

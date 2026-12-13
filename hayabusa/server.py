@@ -612,6 +612,15 @@ def _compile(path):
     return re.compile("".join(out))
 
 
+_NO_ROUTES = ({}, ())
+
+
+def _first_segment(path):
+    """'/users/:id' -> 'users', the first segment every path the route matches has; None when it varies ('/:x/y')"""
+    seg, slash, _ = path[1:].partition("/")
+    return seg if path[:1] == "/" and slash and ":" not in seg and "*" not in seg else None
+
+
 def _mw_matches(pat, path):
     if pat is None or pat == "*" or pat == path:
         return True
@@ -917,7 +926,7 @@ class Hayabusa:
 
     # -- dispatch --------------------------------------------------------------
     def _freeze(self):
-        static, dynamic = {}, {}
+        static, dyn = {}, {}
         for m, p, fn in self._routes:
             rx = _compile(p)
             for mm in ([m] if m != "ALL" else ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "QUERY"]):
@@ -925,7 +934,15 @@ class Hayabusa:
                 if rx is None:
                     static.setdefault((mb, p.encode()), (fn, self._mws_for(p), p))
                 else:
-                    dynamic.setdefault(mb, []).append((rx, fn))
+                    dyn.setdefault(mb, []).append((_first_segment(p), rx, fn))
+        # method -> ({first path segment: routes that may match it}, routes for any other first segment): a request
+        # tries only the routes that can match it, in the order they were added (matching all of them took 57 us
+        # per request for the last of 500)
+        dynamic = {}
+        for mb, rs in dyn.items():
+            segs = {s for s, _, _ in rs if s is not None}
+            dynamic[mb] = ({s: [(rx, fn) for t, rx, fn in rs if t is None or t == s] for s in segs},
+                           [(rx, fn) for t, rx, fn in rs if t is None])
         # targets that are exactly a static path: no query, no %-escape to decode first
         exact = {k: v for k, v in static.items() if b"%" not in k[1] and b"?" not in k[1]}
         self._frozen = (static, dynamic, bool(self._mws), exact)
@@ -970,7 +987,8 @@ class Hayabusa:
         if hit is not None:
             return hit[0], hit[1], raw.decode("utf-8", "replace"), query, {}
         path = raw.decode("utf-8", "replace")
-        for rx, fn in dynamic.get(method, ()):
+        segs, rest = dynamic.get(method, _NO_ROUTES)
+        for rx, fn in segs.get(path[1:].partition("/")[0], rest) if segs else rest:
             m = rx.match(path)
             if m:
                 return fn, (self._mws_for(path) if has_mw else ()), path, query, m.groupdict()
@@ -1102,7 +1120,7 @@ class Hayabusa:
                 if lh[te + 20:e if e >= 0 else None].strip() != b"chunked":
                     return self._fail(st, out, 501)
                 if st.chunk is None:
-                    st.chunk = []
+                    st.chunk = [None, 0, [], 0, 0, 0]  # _dechunk's state, then the framing bytes dropped so far
                 try:
                     r = _dechunk(buf, end, self.max_body, st.chunk)
                 except OverflowError:
@@ -1110,9 +1128,17 @@ class Hayabusa:
                 except ValueError:
                     return self._fail(st, out, 400)
                 if r is None:
-                    if len(buf) - end > 2 * self.max_body + 65536:  # framing many times the body: tiny chunks
+                    ch = st.chunk
+                    gone = ch[1] - end
+                    if gone > 0:  # keep only the head and the unfinished chunk: appending to the whole body on
+                        buf = buf[:end] + buf[ch[1]:]  # every read made a chunked upload cost quadratic time
+                        ch[0] = ch[1] = end
+                        ch[4] = ch[4] and ch[4] - gone
+                        ch[5] += gone
+                    if ch[5] + len(buf) - end > 2 * self.max_body + 65536:  # framing many times the body: tiny chunks
                         return self._fail(st, out, 413)
                     self._maybe_continue(st, out, lh)
+                    st.need = ch[4]  # a chunk of known size: the loop collects the rest in pieces, then calls us
                     break
                 st.chunk = None
                 body, end = r
@@ -1193,7 +1219,7 @@ class Hayabusa:
     @staticmethod
     def _fail(st, out, status):
         out.append(_error(status))
-        st.buf = b""
+        st.buf, st.chunk = b"", None
         st.linger = True  # the client may still be sending: let it read the error before we close
         return b"".join(out), True
 
@@ -1393,8 +1419,8 @@ class Hayabusa:
         # request bytes all connections hold now: kept as they change, and recounted exactly every second
         held = [0]
 
-        def cost(st):
-            return st.size if st.parts else len(st.buf)
+        def cost(st):  # (decoded chunks of an unfinished chunked body are held too)
+            return (st.size if st.parts else len(st.buf)) + (st.chunk[3] if st.chunk else 0)
 
         def linger_close(st, data=b""):
             """send a final reply, stop writing, and read-and-discard input for up to 2 s before closing.
@@ -1405,10 +1431,10 @@ class Hayabusa:
                     st.s.send(data)
                 st.s.shutdown(socket.SHUT_WR)
             except OSError:
-                st.parts, st.buf = [], b""  # already subtracted above
+                st.parts, st.buf, st.chunk = [], b"", None  # already subtracted above
                 drop(st)
                 return
-            st.parts, st.need, st.size, st.buf, st.pend = [], 0, 0, b"", b""
+            st.parts, st.need, st.size, st.buf, st.pend, st.chunk = [], 0, 0, b"", b"", None
             st.linger, st.last = True, now
             if st.stream is None:
                 try:
@@ -1422,7 +1448,7 @@ class Hayabusa:
             conns.discard(st)
             if st.push is not None:
                 st.push._gone()
-            st.parts, st.need, st.size = [], 0, 0
+            st.parts, st.need, st.size, st.chunk = [], 0, 0, None
             ws = st.ws
             if ws is not None and not getattr(ws, "_gone", False):
                 ws._gone = True
@@ -1651,8 +1677,8 @@ class Hayabusa:
                         st.parts.append(data)
                         st.size += len(data)
                         st.last = now
-                        held[0] += st.size - before
-                        before = st.size
+                        held[0] += cost(st) - before
+                        before = cost(st)
                         if st.size < st.need and st.size > self.max_header and held[0] > max_buffered:
                             st.close = True  # this worker holds too many request bodies: shed load, don't get OOM-killed
                             linger_close(st, _error(503))
@@ -2280,13 +2306,13 @@ def _dechunk(buf, p, limit, state=None):
     instead of being parsed again from the start (which made many tiny chunks cost quadratic time)."""
     body_start = p
     if state and state[0] == p:
-        _, p, parts, total = state
+        _, p, parts, total = state[:4]
     else:
         parts, total = [], 0
 
-    def wait(at):  # incomplete: remember the complete chunks so far, and where the next one starts
-        if state is not None:
-            state[:] = [body_start, at, parts, total]
+    def wait(at, need=0):  # incomplete: remember the complete chunks so far, where the next one starts, and
+        if state is not None:  # the buffer length that completes it (0: its size line is not complete yet)
+            state[:5] = [body_start, at, parts, total, need]  # [:5]: entries after these belong to the caller
         return None
     while True:
         start = p
@@ -2324,7 +2350,7 @@ def _dechunk(buf, p, limit, state=None):
         if total + n > limit:
             raise OverflowError
         if len(buf) < p + n + 2:
-            return wait(start)
+            return wait(start, p + n + 2)
         if buf[p + n:p + n + 2] != b"\r\n":
             raise ValueError("chunk missing CRLF")
         total += n

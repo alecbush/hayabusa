@@ -422,6 +422,12 @@ class AppTests(unittest.TestCase):
         st, h, _ = self.app.request("/nope")
         self.assertEqual((st, h["x-frame-options"], h["content-security-policy"]), (404, "DENY", "default-src 'self'"))
         self.assertIn("max-age", h["strict-transport-security"])
+        self.app.get("/sh", lambda c: c.text("x", headers={"X-Extra": "1"}))
+        for _ in range(2):  # the prebuilt lines are copied, not shared between requests
+            st, h, _ = self.app.request("/sh")
+            self.assertEqual((st, h["x-content-type-options"], h["x-extra"]), (200, "nosniff", "1"))
+        with self.assertRaises(ValueError):  # checked when the middleware is made, not on every request
+            mw.secure_headers(csp="default-src 'self'\r\nSet-Cookie: x=1")
 
     def test_cors(self):
         self.app.use("/api/*", mw.cors(origins=["https://a.example"], credentials=True))

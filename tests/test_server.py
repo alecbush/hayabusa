@@ -361,6 +361,51 @@ class InProcess(unittest.TestCase):
         with self.assertRaises(ValueError):  # trailers are parsed again on every read, so they are capped in total
             _dechunk(b"0\r\n" + b"T: 1\r\n" * 2000, 0, 10, [])
 
+    def test_chunked_upload_holds_only_the_unfinished_chunk(self):
+        from hayabusa.server import _Conn
+        head = b"POST /raw HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+        chunks = [b"%x\r\n%s\r\n" % (n, bytes([97 + n % 26]) * n) for n in (1, 7, 3) + (5000,) * 30 + (5,)]
+        raw = head + b"".join(chunks) + b"0\r\nT: 1\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\n"
+        st, out, most = _Conn(), b"", 0
+        for i in range(0, len(raw), 1000):  # what the loop does with each read
+            data = raw[i:i + 1000]
+            if st.need:  # a chunk of known size: pieces are collected, not appended to the buffer
+                st.size = st.size or len(st.buf)
+                st.parts.append(data)
+                st.size += len(data)
+                if st.size < st.need:
+                    continue
+                st.buf, st.parts, st.need, st.size = b"".join([st.buf] + st.parts), [], 0, 0
+            else:
+                st.buf += data
+            most = max(most, len(st.buf))
+            out += app._process(st)[0]
+        body = b"".join(c.split(b"\r\n")[1] for c in chunks)
+        self.assertIn(b"Content-Length: %d" % len(body), out)
+        self.assertIn(body, out)
+        self.assertTrue(out.endswith(b"hello"), out[-200:])  # the pipelined request after it
+        self.assertLess(most, len(head) + 5000 + 2000)  # one chunk at most; it held the whole body: quadratic copying
+
+    def test_routes_are_tried_in_order_within_their_first_segment(self):
+        a = Hayabusa()
+        for i in range(100):
+            a.get("/r%d/:id" % i, lambda c, i=i: c.text("r%d" % i))
+        a.get("/users/:id{[0-9]+}", lambda c: c.text("user"))
+        a.get("/:a/:b", lambda c: c.text("any"))
+        a.get("/users/:name", lambda c: c.text("name"))  # added after "/:a/:b", which matches first
+        a.get("/files/*", lambda c: c.text("files"))
+        a.all("/x:y/:z", lambda c: c.text("colon"))
+        self.assertEqual(a.request("/users/1")[2], b"user")
+        self.assertEqual(a.request("/users/bob")[2], b"any")
+        self.assertEqual(a.request("/files/a/b")[2], b"files")
+        self.assertEqual(a.request("/files")[0], 404)
+        self.assertEqual(a.request("/r99/5")[2], b"r99")
+        self.assertEqual(a.request("/r99")[0], 404)
+        self.assertEqual(a.request("/r99x/5")[2], b"any")  # a first segment no route names: the shared routes
+        self.assertEqual(a.request("/xay/1", method="POST")[2], b"colon")  # ":y" inside the first segment
+        self.assertEqual(a.request("/x:y/1", method="POST")[2], b"colon")
+        self.assertEqual(a.request("/caf%C3%A9/1")[2], b"any")
+
     def test_routes_and_types(self):
         self.assertEqual(app.request("/")[::2], (200, b"hello"))
         st, h, b = app.request("/lambda")
@@ -486,6 +531,9 @@ class Server(unittest.TestCase):
         body = b"4\r\n{\"a\"\r\n3;ext=1\r\n:1}\r\n0\r\nX-Trailer: t\r\n\r\n"
         r = raw_request(b"POST /raw HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n" + body)
         self.assertTrue(r.endswith(b'{"a":1}'), r)
+        big = b"".join(b"3000\r\n" + bytes([97 + i % 26]) * 0x3000 + b"\r\n" for i in range(160))  # 2 MB, across reads
+        r = raw_request(b"POST /raw HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n" + big + b"0\r\n\r\n")
+        self.assertTrue(r.endswith(b"".join(bytes([97 + i % 26]) * 0x3000 for i in range(160))), r[:200])
         for bad in (b"zz\r\nab\r\n0\r\n\r\n", b"2\r\nabc\r\n0\r\n\r\n", b"+2\r\nab\r\n0\r\n\r\n"):
             r = raw_request(b"POST /raw HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n" + bad)
             self.assertEqual(status_of(r), 400, bad)
