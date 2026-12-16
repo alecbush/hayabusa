@@ -561,7 +561,7 @@ assert app.request("/app/missing.js")[0] == 404
 
 ## Concurrency: inline vs `@threaded`
 
-Each worker process runs one event loop (epoll / kqueue / select) plus a thread pool (`threads`, default 64, started on demand).
+Each worker process runs one event loop (epoll / kqueue / select) plus a thread pool (`threads`, default 512, started on demand).
 
 - **Inline (default)**: the handler runs on the event loop. Fastest, but while it runs the worker serves nobody else. If the loop does not turn for `worker_timeout` seconds (default 30), the master kills and replaces the worker (all its connections drop).
 - **`@threaded`**: the handler and its middleware run on a pool thread; the loop keeps serving. Costs a thread hand-off (~30% fewer requests/s for trivial handlers).
@@ -767,7 +767,7 @@ Both block in the calling (master) process until SIGTERM or SIGINT (also SIGBREA
 | `max_conn` | 10000 (500 on Windows) | Connections per worker; extra connections are accepted and closed at once. |
 | `grace` | 10.0 | On shutdown, seconds in-flight requests and streams get to finish; workers still alive `grace + 2` s after the signal are killed. |
 | `access_log` | `False` | `True`: one line per request to stdout, `METHOD target status bytes` (bytes = 0 for streams), flushed once a second. |
-| `threads` | 64 | Max pool threads per worker (for `@threaded` and `c.stream`). Max DB connections = workers x threads. Lower (about 8) for many very short queries. |
+| `threads` | 512 | Max pool threads per worker (for `@threaded` and `c.stream`), started on demand; ~20 KB each when idle. If a thread cannot start, the worker logs it and keeps the threads it has. DB connections are capped separately (`max_connections`, 32 per process). Lower (about 8) for many very short queries and no long waits. |
 | `max_buffered` | 16 MiB | Per worker: request-body bytes held at once (over it, large uploads get 503) and unsent response bytes (over it, clients stalled > 1 s are dropped, largest first). Peak memory per worker is about 3 x this + 20 MB. |
 | `ws_ping` | 20.0 | WebSocket keepalive interval/timeout (seconds). |
 | `ws_max_pending` | 4 MiB | Max bytes queued to one WebSocket client before it is dropped. |

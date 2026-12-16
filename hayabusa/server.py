@@ -489,7 +489,7 @@ class Context:
     def stream(self, iterable, content_type="text/plain; charset=UTF-8", status=None, headers=None, length=None):
         """stream a generator of str/bytes chunks (chunked transfer encoding; with length=, the exact byte count,
         a Content-Length instead: then the generator must yield exactly that many bytes, or raise to drop the connection).
-        Chunks are pulled on the worker's thread pool (listen(threads=), default 64), so a generator may
+        Chunks are pulled on the worker's thread pool (listen(threads=), default 512), so a generator may
         wait (sleep, poll, block on I/O) without stalling other requests. Code inside it runs on a
         thread: use thread-safe resources (the ORM gives each thread its own connection)."""
         return self._out(iterable if length is None else _Sized(iterable, length), _ctype(content_type), status, headers)
@@ -1329,7 +1329,7 @@ class Hayabusa:
               workers=workers, **opts)
 
     def _loop(self, ls, idle_timeout=15.0, request_timeout=30.0, write_timeout=30.0,
-              max_conn=None, grace=10.0, stop_event=None, access_log=False, threads=64,
+              max_conn=None, grace=10.0, stop_event=None, access_log=False, threads=512,
               max_buffered=16 * 1024 * 1024, ws_ping=20.0, ws_max_pending=4 * 1024 * 1024, pubsub=None,
               heartbeat=None, orphaned=None, accept_lock=None):
         """one worker: serve until told to stop, then drain in-flight requests (up to `grace` seconds).
@@ -1561,8 +1561,14 @@ class Hayabusa:
                 busy += len(jobs)
                 jobs.clear()
                 while len(pool) < min(busy, threads):
-                    pool.append(threading.Thread(target=pool_thread, name="hayabusa-%d" % len(pool), daemon=True))
-                    pool[-1].start()
+                    t = threading.Thread(target=pool_thread, name="hayabusa-%d" % len(pool), daemon=True)
+                    try:
+                        t.start()
+                    except RuntimeError:  # out of memory or a thread limit (small box, ulimit -u, pids cgroup)
+                        log.warning("cannot start pool thread %d; this worker keeps %d threads", len(pool) + 1, len(pool))
+                        threads = max(len(pool), 1)  # (with none, the next turn tries again)
+                        break
+                    pool.append(t)
             if hub.batch:
                 hub.drain()
             events = sel.select(0.25 if stopping else 1.0)

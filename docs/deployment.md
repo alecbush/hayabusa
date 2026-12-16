@@ -28,7 +28,7 @@ Arguments to `app.listen()` override the environment. All of them are optional.
 | Argument | Default | Meaning |
 |---|---|---|
 | `port`, `host`, `workers` | see above | |
-| `threads` | 64 | most threads per worker for `@threaded` handlers and streams; see [how many](concurrency.md#how-many-threads) |
+| `threads` | 512 | most threads per worker for `@threaded` handlers and streams, started as needed; see [how many](concurrency.md#how-many-threads) |
 | `worker_timeout` | 30 s | replace a worker whose event loop has been stuck this long; 0 disables |
 | `request_timeout` | 30 s | time a client has to send a complete request |
 | `idle_timeout` | 15 s | time a keep-alive connection may sit idle |
@@ -206,7 +206,7 @@ Each server is independent, so add servers behind the load balancer. Two things 
 
 - **WebSocket publish/subscribe** reaches the workers of one server. Bridge servers through a broker ([WebSockets](websockets.md#publish-and-subscribe)).
 - **In-memory caches** exist per worker. Use a shared cache when values must agree.
-- **Database connections** add up: `servers x workers x (threads + 1)` by default. Cap them per worker with `max_connections` in the database URL ([Connections](database.md#connections-threads-and-processes)), or put a pooler such as PgBouncer in front.
+- **Database connections** add up: `servers x workers x 32` by default. Cap them per worker with `max_connections` in the database URL ([Connections](database.md#connections-threads-and-processes)), or put a pooler such as PgBouncer in front.
 - **Migrations** may run on every server at start: a database lock makes them take turns on PostgreSQL, MySQL and SQL Server ([Migrations](migrations.md)).
 
 Sessions are signed cookies and need no shared store.

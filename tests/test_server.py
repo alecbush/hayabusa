@@ -861,6 +861,36 @@ class Recovery(unittest.TestCase):
                 x.close()
             _kill(pid)
 
+    def test_a_thread_that_cannot_start_caps_the_pool(self):
+        port = PORT + 11
+
+        def target():
+            import threading
+            start = threading.Thread.start
+
+            def limited(t):  # as on a small box: the third pool thread finds no memory
+                if t.name.startswith("hayabusa-") and t.name != "hayabusa-orphan-guard" and int(t.name[9:]) >= 2:
+                    raise RuntimeError("can't start new thread")
+                start(t)
+            threading.Thread.start = limited
+            serve(app, port=port, workers=1)
+        pid = _start(port, target)
+        socks = []
+        try:
+            for _ in range(4):  # 2 run, 2 wait for a thread
+                socks.append(socket.create_connection(("127.0.0.1", port)))
+                socks[-1].sendall(b"GET /tquick HTTP/1.1\r\nHost: x\r\n\r\n")
+            for x in socks:
+                x.settimeout(3)
+                self.assertEqual(status_of(x.recv(65536)), 200)
+            keep = socks[0]  # same worker, same connection: it did not crash
+            keep.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            self.assertEqual(status_of(keep.recv(65536)), 200)
+        finally:
+            for x in socks:
+                x.close()
+            _kill(pid)
+
     def test_workers_that_cannot_start_stop_the_server(self):
         port = PORT + 6
 

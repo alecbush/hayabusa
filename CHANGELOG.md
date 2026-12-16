@@ -27,6 +27,12 @@
 - `examples/chat`: sign-in hashes the password for unknown user names too, as its comment promised (the reply time told which names exist), and runs on the thread pool, so scrypt no longer stalls the worker.
 - `Schema.parse()` and `Schema.partial()` answer 422, not 500 with a traceback, when a schema that contains itself is sent nested very deep.
 
+### Changed
+
+- **Hundreds of slow requests at once.** `threads` defaults to 512 per worker instead of 64, so two workers run 1,024 `@threaded` requests that wait on another service (an AI model, say) at the same time instead of 128. Idle threads cost about 20 KB each. On 1 CPU and 512 MB, 1,000 concurrent 10-second calls finished in 10.8 s using 117 MB; with 64 threads, 500 two-second calls took 10.2 s instead of 2.4 s.
+- **Database connections are capped at 32 per process by default** (`max_connections`), instead of one per thread with no limit, so more threads do not mean more connections: 600 concurrent requests that query PostgreSQL and then wait 3 s used 64 connections on two workers. A thread keeps its connection between queries until another thread needs one, without taking a lock. `?max_connections=0` restores one connection per thread; SQLite keeps that by default.
+- A pool thread that cannot start (out of memory, a process limit) no longer crashes the worker: it logs the error and keeps the threads it has.
+
 ### Fixed
 
 - **A full thread pool no longer crashes the worker.** When every pool thread was busy for longer than `request_timeout`, the waiting `@threaded` request got 503 as designed, but once a thread reached it the worker raised `TypeError` and exited, dropping every request in flight on it. 200 concurrent 40-second upstream calls on 2 workers x 64 threads finished 2 of 200; now the 128 that had a thread finish and the other 72 get 503.

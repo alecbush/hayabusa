@@ -1,6 +1,8 @@
 """Many concurrent slow outbound calls (an AI API, say) must not block each other or fast routes.
 
-    python bench/slow_calls.py [concurrent=500] [upstream_seconds=2] [threads=64] [workers=2]
+    python bench/slow_calls.py [concurrent=500] [upstream_seconds=2] [threads=default] [workers=2]
+    python bench/slow_calls.py app [threads] [workers]     # the app alone, e.g. in a small container;
+    EXTERNAL=1 python bench/slow_calls.py ...              # then this drives an app that is already running
 
 Starts a fake upstream that answers after upstream_seconds, a Hayabusa app whose @threaded /ai handler
 calls it with urllib, then fires `concurrent` /ai requests at once while a probe times the inline /fast
@@ -16,9 +18,12 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+APP_ONLY = sys.argv[1:2] == ["app"]
+if APP_ONLY:
+    sys.argv[1:2] = ["0", "0"]
 N = int(sys.argv[1]) if len(sys.argv) > 1 else 500
 DELAY = float(sys.argv[2]) if len(sys.argv) > 2 else 2.0
-THREADS = int(sys.argv[3]) if len(sys.argv) > 3 else 64
+THREADS = sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] != "default" else None
 WORKERS = int(sys.argv[4]) if len(sys.argv) > 4 else 2
 UP, APP = 8091, 8090
 
@@ -36,8 +41,8 @@ def ai(c):
     with urllib.request.urlopen(req, timeout=120) as r:
         return c.json(json.loads(r.read()))
 
-app.listen(port=%d, host="127.0.0.1", workers=%d, threads=%d)
-''' % (UP, APP, WORKERS, THREADS)
+app.listen(port=%d, host="127.0.0.1", workers=%d%s)
+''' % (UP, APP, WORKERS, ", threads=" + THREADS if THREADS else "")
 
 
 class Upstream(BaseHTTPRequestHandler):
@@ -72,7 +77,8 @@ def main():
     up = ThreadingHTTPServer(("127.0.0.1", UP), Upstream)
     up.daemon_threads = True
     threading.Thread(target=up.serve_forever, daemon=True).start()
-    proc = subprocess.Popen([sys.executable, "-c", APP_SRC], stderr=open(os.environ.get("APP_LOG", os.devnull), "w"), start_new_session=True)
+    proc = None if os.environ.get("EXTERNAL") else subprocess.Popen(
+        [sys.executable, "-c", APP_SRC], stderr=open(os.environ.get("APP_LOG", os.devnull), "w"), start_new_session=True)
     try:
         for _ in range(100):
             try:
@@ -106,16 +112,20 @@ def main():
         ok = sum(1 for r in results if r[0])
         lat = sorted(r[1] for r in results)
         fast.sort()
-        print("threads=%d workers=%d: %d/%d ok, batch %.1fs (upstream %.1fs), /ai p50 %.1fs max %.1fs, "
+        print("threads=%s workers=%d: %d/%d ok, batch %.1fs (upstream %.1fs), /ai p50 %.1fs max %.1fs, "
               "/fast p50 %.1fms p99 %.1fms max %.1fms" % (
-                  THREADS, WORKERS, ok, N, wall, DELAY, statistics.median(lat), lat[-1],
+                  THREADS or "default", WORKERS, ok, N, wall, DELAY, statistics.median(lat), lat[-1],
                   statistics.median(fast) * 1e3, fast[int(len(fast) * .99)] * 1e3, fast[-1] * 1e3))
         bad = [r[2] for r in results if not r[0]]
         if bad:
             print("failures:", sorted(set(map(str, bad)))[:5])
     finally:
-        os.killpg(proc.pid, 9)
+        if proc:
+            os.killpg(proc.pid, 9)
 
 
 if __name__ == "__main__":
-    main()
+    if APP_ONLY:
+        exec(APP_SRC)
+    else:
+        main()

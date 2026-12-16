@@ -95,7 +95,7 @@ You can give options as URL query parameters (`?max_connections=10`) or as keywo
 
 | Option | Applies to | Default | Meaning |
 |---|---|---|---|
-| `max_connections` | all | `0` | Maximum connections per process. `0` means one connection per thread that queries, with no limit. With N > 0, a thread holds a connection only while a statement, a `transaction()` block or a migration runs. Between those, another thread can take the connection over. On SQLite, N > 0 also sets `check_same_thread=False`. |
+| `max_connections` | all | `32` (SQLite: `0`) | Maximum connections per process. `0` means one connection per thread that queries, with no limit. With N > 0, a thread holds a connection only while a statement, a `transaction()` block or a migration runs. Between those, another thread can take the connection over. On SQLite, N > 0 also sets `check_same_thread=False`. |
 | `pool_timeout` | all | `5` | Seconds to wait for a free connection when all `max_connections` are in use. When the wait runs out, `Unavailable("no free database connection after 5 s (max_connections=N)")` is raised. |
 | `timeout` | SQLite | `5` | The `sqlite3` busy timeout, in seconds: how long a statement waits for a lock that another connection holds. |
 | `journal_mode` | SQLite | `"wal"` | `"wal"` sets `PRAGMA journal_mode = WAL`. Any other non-empty value sets `DELETE`. A falsy value, given as a keyword argument (`journal_mode=""`), leaves the journal mode unchanged. In-memory databases are never changed. |
@@ -234,9 +234,9 @@ rename(ann.id, "Ann")
 
 #### Connections, threads and processes
 
-- **Threads:** each thread has its own connection, opened on its first query. You need no lock around queries. With `max_connections=N`, threads share at most N connections per process (see [Options](#options)).
+- **Threads:** a thread uses one connection at a time, and no other thread uses it meanwhile. You need no lock around queries. Threads share at most `max_connections` connections per process (see [Options](#options)); a thread keeps its connection between queries unless another thread needs one.
 - **Worker processes:** after `os.fork()`, the child drops the connection it inherited, without closing it, and opens a new one on its first query. This uses `os.register_at_fork`. A connection opened in the master process, for example by `migrate()` under `if __name__ == "__main__":` before `app.listen()`, therefore never serves a worker. Spawned workers (Windows, or `HAYABUSA_SPAWN=1`) import the modules again and get their own `Database` objects.
-- **Total connections:** by default, one connection per thread that queries. Each worker can open `threads + 1` (65 with the default `threads=64`). Across a deployment that is servers × workers × (threads + 1). Cap it with `max_connections`.
+- **Total connections:** at most `max_connections` (32 by default) per process, so servers × workers × 32 across a deployment. SQLite defaults to one connection per thread.
 - **Broken connections:** a connection that has dropped is closed and replaced on the next query. The failing statement raises `Unavailable`. A statement is never retried.
 - **Fail fast:** after a connect attempt fails, every connect attempt for the next `FAIL_FAST_SECONDS` seconds (`2.0`) raises `Unavailable("database unavailable (recent connect failure)")` at once. The failed attempt itself raises `Unavailable("cannot connect to the database: ...")`; a missing driver stays an `ImportError`.
 - **`db.close()`** closes the calling thread's connection only. The next query in that thread opens a new connection.

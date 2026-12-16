@@ -52,7 +52,7 @@ Give options as URL query parameters (`?max_connections=10`) or as keyword argum
 
 | Option | Database | Default | Meaning |
 |---|---|---|---|
-| `max_connections` | all | `0` | Most connections one process opens. `0`: one per thread that queries. See [Connections](#connections-threads-and-processes). |
+| `max_connections` | all | `32`, SQLite `0` | Most connections one process opens. `0`: one per thread that queries, no limit. See [Connections](#connections-threads-and-processes). |
 | `pool_timeout` | all | `5` | Seconds to wait for a free connection when all `max_connections` are busy, then `Unavailable`. |
 | `timeout` | SQLite | `5` | Seconds a statement waits for another connection's lock. |
 | `journal_mode` | SQLite | `"wal"` | `"wal"` sets WAL mode, any other value `DELETE`; `journal_mode=""` leaves it alone. |
@@ -340,9 +340,9 @@ with db.transaction():
 
 ## Connections, threads and processes
 
-- **Threads.** Each thread has its own connection, opened on first use. `@threaded` handlers need no locking around queries.
+- **Threads.** A thread uses one connection at a time, and no other thread uses it meanwhile. `@threaded` handlers need no locking around queries.
 - **Worker processes.** Each worker opens its own connections. A connection opened in the master before the workers start (by `migrate()` under `if __name__ == "__main__":`, for instance) is dropped in every worker and never shared.
-- **How many.** By default one connection per thread that queries: up to `threads + 1` per worker (65 with the default `threads=64`), so servers × workers × 65 in all. `?max_connections=N` caps one process at N: a thread then holds a connection only while a statement or a transaction runs, and threads take turns. When all N are busy, a query waits up to `pool_timeout` seconds and then raises `Unavailable`.
+- **How many.** At most `max_connections` per process: 32 by default, so servers × workers × 32 in all (two workers stay under PostgreSQL's default limit of 100). A thread holds a connection only while a statement or a transaction runs; between them it keeps it unless another thread needs one, so while a request waits on another service, other threads may use its connection. When all are busy, a query waits up to `pool_timeout` seconds and then raises `Unavailable`. `?max_connections=0` gives each thread that queries its own connection, with no limit; SQLite works that way by default.
 - **Broken connections** are closed and replaced on the next query. The statement that hit the break raises `Unavailable`. Statements are never retried, because repeating a write is not always safe.
 - **Fail fast.** A failed connect raises `Unavailable`, and for the next two seconds further connects fail at once with `Unavailable("database unavailable (recent connect failure)")`, so requests do not each wait for the timeout while the database is down.
 - **`db.close()`** closes the calling thread's connection. Its next query opens a new one.

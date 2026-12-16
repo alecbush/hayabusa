@@ -1,4 +1,4 @@
-"""Database: connections (one per thread, or max_connections per process), execution, transactions"""
+"""Database: connections (max_connections per process, or one per thread), execution, transactions"""
 import contextlib
 import datetime
 import functools
@@ -15,6 +15,7 @@ from .dialects import MSSQLDialect, MySQLDialect, OracleDialect, PostgresDialect
 from .errors import Conflict, DbError, Unavailable
 
 FAIL_FAST_SECONDS = 2.0  # after a failed connect, fail at once for this long instead of waiting again
+MAX_CONNECTIONS = 32  # default max_connections per process for server databases: see docs/database.md
 
 
 class Result:
@@ -25,11 +26,20 @@ class Result:
 
 
 class _Held:
-    """one thread's connection. busy counts the statements, transactions and pins using it right now."""
-    __slots__ = ("c", "busy", "thread", "__weakref__")
+    """one thread's connection. busy counts the statements, transactions and pins using it right now.
+    With max_connections, free holds one token while the connection is idle: the owner and a thread that
+    would take it over both pop it (atomic), so the owner's common case needs no lock."""
+    __slots__ = ("c", "busy", "thread", "free", "__weakref__")
 
     def __init__(self):
-        self.c, self.busy, self.thread = None, 0, threading.current_thread()
+        self.c, self.busy, self.thread, self.free = None, 0, threading.current_thread(), []
+
+
+def _take(h):
+    try:
+        return h.free.pop()
+    except IndexError:
+        return False
 
 
 def _weak_hook(obj, name):
@@ -44,7 +54,7 @@ def _weak_hook(obj, name):
 
 
 class Database:
-    """one database: a URL, a dialect, and one connection per thread"""
+    """one database: a URL, a dialect, and up to max_connections connections shared by its threads"""
 
     def __init__(self, url: str, **options: typing.Any) -> None:
         u = urlsplit(url)
@@ -52,7 +62,9 @@ class Database:
         self.scheme = u.scheme.split("+")[0]
         self.options = dict(parse_qsl(u.query), **options)
         self._tl = threading.local()
-        self._max = int(self.options.get("max_connections", 0))  # per process; 0 = one per thread, no limit
+        # per process; 0 = one per thread, no limit. SQLite has no server whose connection limit a burst could exhaust
+        self._max = int(self.options.get("max_connections", 0 if self.scheme == "sqlite" else MAX_CONNECTIONS))
+        self._waiters = 0  # threads in the slow path of _conn(), which _release() must wake
         self._wait = float(self.options.get("pool_timeout", 5))
         self._cv = threading.Condition()
         self._held = set()  # with max_connections: the threads that hold (or are opening) a connection
@@ -169,6 +181,7 @@ class Database:
         self._tl = threading.local()
         self._cv = threading.Condition()  # the parent's may have been held by a thread that does not exist here
         self._held = set()
+        self._waiters = 0
 
     def _connect(self):
         if time.monotonic() < self._down_until:  # the server just refused or timed out: don't make
@@ -212,35 +225,48 @@ class Database:
             tl.lost = True
             self.close()
             raise Unavailable(_LOST)
+        c = h.c
+        if c is not None and not getattr(c, "broken", False):
+            if h.busy:  # nested in a transaction or a pin: this thread holds it already
+                h.busy += 1
+                return c
+            if _take(h):  # still ours: no other thread took it over while it was idle
+                h.busy = 1
+                return c
         with self._cv:
-            if h.c is not None and getattr(h.c, "broken", False):
-                with contextlib.suppress(Exception):
-                    h.c.close()
-                h.c = None
-                self._held.discard(h)
-            end = time.monotonic() + self._wait
-            while h.c is None:
-                if h in self._held:  # its place is still reserved (close() while in use): reconnect in it
-                    break
-                if len(self._held) < self._max:
-                    self._held.add(h)  # reserves the place; the connection is opened below, outside the lock
-                    break
-                v = next((v for v in self._held if not v.busy or not v.thread.is_alive()), None)
-                if v is not None:  # an idle connection, or one whose thread ended: take it over
-                    self._held.discard(v)
-                    self._held.add(h)
-                    c, v.c = v.c, None
-                    if v.busy and c is not None:  # its thread died in mid-use: the session state is unknown
-                        with contextlib.suppress(Exception):
-                            c.close()
-                        c = None
-                    h.c = c
-                    break
-                left = end - time.monotonic()
-                if left <= 0:
-                    raise Unavailable("no free database connection after %g s (max_connections=%d)"
-                                        % (self._wait, self._max))
-                self._cv.wait(left)
+            self._waiters += 1  # before looking: a _release() from now on sees it and wakes us
+            try:
+                h.free.clear()  # deciding for h here; others take connections over only under this lock
+                if h.c is not None and getattr(h.c, "broken", False):
+                    with contextlib.suppress(Exception):
+                        h.c.close()
+                    h.c = None
+                    self._held.discard(h)
+                end = time.monotonic() + self._wait
+                while h.c is None:
+                    if h in self._held:  # its place is still reserved (close() while in use): reconnect in it
+                        break
+                    if len(self._held) < self._max:
+                        self._held.add(h)  # reserves the place; the connection is opened below, outside the lock
+                        break
+                    v = next((v for v in self._held if not v.thread.is_alive() or _take(v)), None)
+                    if v is not None:  # an idle connection, or one whose thread ended: take it over
+                        self._held.discard(v)
+                        self._held.add(h)
+                        c, v.c = v.c, None
+                        if v.busy and c is not None:  # its thread died in mid-use: the session state is unknown
+                            with contextlib.suppress(Exception):
+                                c.close()
+                            c = None
+                        h.c = c
+                        break
+                    left = end - time.monotonic()
+                    if left <= 0:
+                        raise Unavailable("no free database connection after %g s (max_connections=%d)"
+                                          % (self._wait, self._max))
+                    self._cv.wait(left)
+            finally:
+                self._waiters -= 1
             h.busy += 1
             if h.c is not None:
                 return h.c
@@ -257,11 +283,13 @@ class Database:
 
     def _release(self):
         if self._max:
-            with self._cv:
-                h = self._tl.h
-                h.busy -= 1
-                if not h.busy:
-                    self._cv.notify()
+            h = self._tl.h
+            h.busy -= 1
+            if not h.busy:
+                h.free.append(True)  # before reading _waiters: a thread that starts waiting later sees the token
+                if self._waiters:
+                    with self._cv:
+                        self._cv.notify()
 
     @contextlib.contextmanager
     def _pin(self):
@@ -309,6 +337,7 @@ class Database:
                     h.c.close()
                 h.c = None
                 if not h.busy:  # in use: the place stays reserved for the reconnect
+                    h.free.clear()
                     self._held.discard(h)
                     self._cv.notify()
 

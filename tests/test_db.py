@@ -1374,6 +1374,33 @@ class ConnectionLimitTests(unittest.TestCase):
         self.assertEqual(self.run_threads(db, 12, lambda i: pids.add(db.sql("SELECT pg_backend_pid()").scalar())), [])
         self.assertLessEqual(len(pids), 3)  # counted by the server
 
+    def test_no_connection_is_used_by_two_threads_at_once(self):
+        # many more threads than connections, taking each other's over without a lock on the owner's side
+        path = os.path.join(tempfile.mkdtemp(), "race.db").replace(os.sep, "/")
+        db = Database("sqlite:///%s?max_connections=3&pool_timeout=30" % path)
+        in_use, clash = set(), []
+
+        def fn(i):
+            for j in range(300):
+                with db._pin():
+                    c = id(db._tl.h.c)
+                    if c in in_use:
+                        clash.append(c)
+                    in_use.add(c)
+                    time.sleep(0)  # let another thread run while this one holds it
+                    in_use.discard(c)
+        self.assertEqual(self.run_threads(db, 24, fn), [])
+        self.assertEqual(clash, [])
+        self.assertLessEqual(len(db._held), 3)
+        self.assertEqual(db.sql("SELECT 1").scalar(), 1)
+        db.close()
+
+    def test_server_databases_are_capped_by_default(self):
+        from hayabusa.db.pool import MAX_CONNECTIONS
+        self.assertEqual(Database("postgresql://h/d")._max, MAX_CONNECTIONS)
+        self.assertEqual(Database("postgresql://h/d?max_connections=0")._max, 0)  # one per thread, as before
+        self.assertEqual(Database("sqlite://")._max, 0)
+
     def test_waits_then_fails_when_every_connection_is_in_use(self):
         import tempfile
         import threading

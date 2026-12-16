@@ -64,14 +64,14 @@ Threaded handlers in one worker run at the same time, so code they share must be
 
 ### How many threads
 
-The pool has up to 64 threads per worker by default (`app.listen(threads=64)`); threads start as requests need them. Each thread that has used the database holds one connection, so the most connections an app opens is `workers x threads`. Lower `threads` if your database allows fewer.
+The pool has up to 512 threads per worker by default (`app.listen(threads=512)`); threads start as requests need them and stay for the next burst. An idle thread costs about 20 KB of memory. Database connections are capped separately, at 32 per worker by default ([Connections](database.md#connections-threads-and-processes)), so a thread that waits on another service holds no connection.
 
 The right number depends on how long handlers wait:
 
-- **Long waits** (a slow service, a report query, `time.sleep()`): a waiting thread costs nothing, and each one is a request in progress. Keep the default, or raise it.
-- **Short waits** (queries that return in under a millisecond): use fewer threads, about 8. Threads that all have work take turns on Python's interpreter lock, and every turn costs a switch. In the [PostgreSQL benchmark](benchmarks.md#postgresql) the ORM ran 13,500 updates per second with 8 threads per worker and 8,900 with the default 64.
+- **Long waits** (an AI model, a slow service, `time.sleep()`): a waiting thread costs next to nothing, and each one is a request in progress. With the default, two workers run 1,024 such requests at once. On a box with 1 CPU and 512 MB, 1,000 concurrent requests that each waited 10 s on another service all finished in 10.8 s, using 117 MB, while a plain route kept answering in under 3 ms for 99% of requests (`bench/slow_calls.py`).
+- **Short waits** (queries that return in under a millisecond), when nothing waits long: fewer threads, about 8, do more. Threads that all have work take turns on Python's interpreter lock, and every turn costs a switch. In the [PostgreSQL benchmark](benchmarks.md#postgresql) the ORM ran 13,500 updates per second with 8 threads per worker and 8,900 with 64.
 
-If you do not know, keep the default: too many threads cost some throughput, too few make requests queue.
+If you do not know, keep the default: too many threads cost some throughput, too few make requests queue. If the system refuses a new thread (memory, `ulimit -u`, a container's process limit), the worker logs it and goes on with the threads it has.
 
 ## Workers
 
@@ -91,7 +91,7 @@ If you do not know, keep the default: too many threads cost some throughput, too
 - **Memory.** Each worker holds at most `max_buffered` bytes of request bodies (16 MB by default) and answers 503 beyond that, instead of growing until the system kills it. Unsent responses have the same budget: beyond it, the clients that have not read for a second are dropped, largest response first. Send large files with `app.static()` or `c.stream()`, which hold one chunk at a time.
 - **Shutdown.** A worker still busy 2 seconds after `grace` is killed, so a stuck handler cannot keep the server from stopping.
 
-A `@threaded` handler that never returns holds one pool thread forever, because Python cannot kill a thread. Once its client has gone and the connection has been quiet for `idle_timeout`, the connection is closed, but the thread stays busy. When every thread is busy, a `@threaded` request that has waited `request_timeout` for one gets 503. Give outgoing calls a timeout. The ORM does by default: 5 seconds to connect and 10 seconds per query on PostgreSQL.
+A `@threaded` handler that never returns holds one pool thread forever, because Python cannot kill a thread. Once its client has gone and the connection has been quiet for `idle_timeout`, the connection is closed, but the thread stays busy. When every thread is busy, a `@threaded` request that has waited `request_timeout` for one gets 503, and the worker goes on serving. Give outgoing calls a timeout. The ORM does by default: 5 seconds to connect and 10 seconds per query on PostgreSQL.
 
 ## What about `async`?
 
