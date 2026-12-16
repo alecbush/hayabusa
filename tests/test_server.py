@@ -847,6 +847,15 @@ class Recovery(unittest.TestCase):
             self.assertEqual(status_of(r), 503)
             self.assertLess(time.time() - t, 3)
             self.assertEqual(status_of(raw_request(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", port)), 200)
+            keep = socket.create_connection(("127.0.0.1", port))
+            socks.append(keep)
+            for x in socks[:2]:  # the stuck handlers finish; then a pool thread reaches the request shed with 503
+                x.settimeout(7)
+                self.assertIn(b"late", x.recv(65536))
+            time.sleep(0.5)
+            keep.settimeout(3)  # a worker that crashed on the shed request would have closed this connection
+            keep.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            self.assertEqual(status_of(keep.recv(65536)), 200)
         finally:
             for x in socks:
                 x.close()

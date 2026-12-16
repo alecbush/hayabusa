@@ -29,6 +29,7 @@
 
 ### Fixed
 
+- **A full thread pool no longer crashes the worker.** When every pool thread was busy for longer than `request_timeout`, the waiting `@threaded` request got 503 as designed, but once a thread reached it the worker raised `TypeError` and exited, dropping every request in flight on it. 200 concurrent 40-second upstream calls on 2 workers x 64 threads finished 2 of 200; now the 128 that had a thread finish and the other 72 get 503.
 - A fork no longer frees the database connections of the parent's other threads in the child. Freeing one (psycopg's `PQfinish`) ended the parent's session on the socket it still used. The child now keeps every inherited connection, unclosed, as it already kept the forking thread's.
 - A `Database` can be garbage collected: its fork hook held it, and its connections, forever.
 - A datetime column compared with a `date` (`Ev.at >= date(2024, 1, 2)`) no longer raises `AttributeError` on SQLite, MySQL and Oracle.

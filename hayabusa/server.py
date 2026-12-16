@@ -1593,7 +1593,8 @@ class Hayabusa:
                         busy -= 1
                         st.pulling = False
                         if st.dead:  # the client left while a thread was busy for it
-                            it = val[1] if kind == 3 else st.stream if kind == 0 else None
+                            # a _Job shed with 503 is no generator (its .close is a bool): nothing to close
+                            it = val[1] if kind == 3 else st.stream if kind == 0 and type(st.stream) is not _Job else None
                             if hasattr(it, "close"):
                                 it.close()
                             st.stream = None
