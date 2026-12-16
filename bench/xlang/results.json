@@ -5,42 +5,42 @@
   {
    "framework": "hayabusa",
    "server": "built in",
-   "/text": 82878,
-   "/text p99 ms": 9.67,
-   "/json": 89688,
-   "/json p99 ms": 1.71,
-   "/html": 39682,
-   "/html p99 ms": 3.24
+   "/text": 103071,
+   "/text p99 ms": 1.49,
+   "/json": 101286,
+   "/json p99 ms": 1.39,
+   "/html": 51815,
+   "/html p99 ms": 2.38
   },
   {
    "framework": "hayabusa + Rust core",
    "server": "built in",
-   "/text": 197233,
-   "/text p99 ms": 0.85,
-   "/json": 171573,
-   "/json p99 ms": 0.86,
-   "/html": 69569,
-   "/html p99 ms": 1.92
+   "/text": 222656,
+   "/text p99 ms": 0.72,
+   "/json": 196926,
+   "/json p99 ms": 0.87,
+   "/html": 80502,
+   "/html p99 ms": 1.64
   },
   {
    "framework": "go fiber v2",
    "server": "built in (fasthttp)",
-   "/text": 156278,
-   "/text p99 ms": 1.41,
-   "/json": 127703,
-   "/json p99 ms": 3.61,
-   "/html": 17673,
-   "/html p99 ms": 11.71
+   "/text": 161216,
+   "/text p99 ms": 1.49,
+   "/json": 138804,
+   "/json p99 ms": 4.0,
+   "/html": 19083,
+   "/html p99 ms": 11.04
   },
   {
    "framework": "fastify 5",
    "server": "node 22, 2 cluster workers",
-   "/text": 85449,
-   "/text p99 ms": 2.31,
-   "/json": 89493,
-   "/json p99 ms": 1.65,
-   "/html": 54977,
-   "/html p99 ms": 2.27
+   "/text": 101394,
+   "/text p99 ms": 1.96,
+   "/json": 99512,
+   "/json p99 ms": 1.38,
+   "/html": 62297,
+   "/html p99 ms": 1.96
   }
  ]
 }
