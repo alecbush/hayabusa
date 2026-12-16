@@ -1,0 +1,46 @@
+{
+ "python": "3.13.18",
+ "cpus": 4,
+ "rows": [
+  {
+   "framework": "hayabusa",
+   "server": "built in",
+   "/text": 82878,
+   "/text p99 ms": 9.67,
+   "/json": 89688,
+   "/json p99 ms": 1.71,
+   "/html": 39682,
+   "/html p99 ms": 3.24
+  },
+  {
+   "framework": "hayabusa + Rust core",
+   "server": "built in",
+   "/text": 197233,
+   "/text p99 ms": 0.85,
+   "/json": 171573,
+   "/json p99 ms": 0.86,
+   "/html": 69569,
+   "/html p99 ms": 1.92
+  },
+  {
+   "framework": "go fiber v2",
+   "server": "built in (fasthttp)",
+   "/text": 156278,
+   "/text p99 ms": 1.41,
+   "/json": 127703,
+   "/json p99 ms": 3.61,
+   "/html": 17673,
+   "/html p99 ms": 11.71
+  },
+  {
+   "framework": "fastify 5",
+   "server": "node 22, 2 cluster workers",
+   "/text": 85449,
+   "/text p99 ms": 2.31,
+   "/json": 89493,
+   "/json p99 ms": 1.65,
+   "/html": 54977,
+   "/html p99 ms": 2.27
+  }
+ ]
+}

@@ -1,6 +1,6 @@
 #!/bin/bash
 # hayabusa vs Starlette vs Go net/http (Fiber stand-in) vs Node http cluster (Fastify stand-in).
-# 2 workers / 2 cores each, keep-alive, 64 connections, best of 3 x 3s. Real Fiber/Fastify apps: xlang/fiber, xlang/fastify.
+# 2 workers / 2 cores each, keep-alive, 64 connections, best of 3 x 3s. Real Fiber/Fastify comparison: xlang/run.py.
 cd "$(dirname "$0")"
 best() { for i in 1 2 3; do "$@"; done | sed 's/,//g' | sort -n -r | head -1; }
 stopall() { pkill -f app_hayabusa.py; pkill -f uvicorn; pkill gonethttp; pkill -f node-cluster; pkill -f fiberbench; pkill -f "fastify/server.js"; sleep 2; }
