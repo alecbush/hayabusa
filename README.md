@@ -187,7 +187,7 @@ def order(c):
 from decimal import Decimal
 from hayabusa.db import Database, Model, col, migrate, ref
 
-db = Database("postgresql://app:secret@db/app")  # or sqlite:///app.db, mysql://, mssql://, oracle://
+db = Database("postgresql://app:secret@db/app")  # or mysql://..., sqlite:///app.db
 
 class Author(Model):
     name: str = col(max_length=100)

@@ -2,6 +2,8 @@
 
 `Database` is one database: its URL, its connections, native SQL, queries on tables by name, and transactions. Models read and write through the database they are bound to (see [Models](models.md)).
 
+Supported databases: **PostgreSQL**, **MySQL** (and MariaDB) and **SQLite**. Each change is tested against all three.
+
 ```python
 from hayabusa.db import Database, fn, ident, sql
 
@@ -37,8 +39,6 @@ Creating a `Database` does not connect. Each thread opens its own connection on 
 | SQLite | `sqlite:///app.db` (relative to the current directory), `sqlite:////var/data/app.db` (absolute) | none |
 | PostgreSQL | `postgresql://user:password@host:5432/dbname?sslmode=verify-full` (or `postgres://`) | `psycopg[binary]` 3.2 or newer |
 | MySQL, MariaDB | `mysql://user:password@host:3306/dbname` (or `mariadb://`) | `pymysql` (or `mysqlclient`) |
-| SQL Server | `mssql://user:password@host:1433/dbname` (or `sqlserver://`) | `pyodbc` and an ODBC driver |
-| Oracle | `oracle://user:password@host:1521/service_name` | `oracledb` |
 
 - A `+driver` suffix is ignored: `postgresql+psycopg://...` is `postgresql://...`.
 - User names and passwords are percent-decoded: write `p%40ss` for `p@ss`.
@@ -56,14 +56,11 @@ Give options as URL query parameters (`?max_connections=10`) or as keyword argum
 | `pool_timeout` | all | `5` | Seconds to wait for a free connection when all `max_connections` are busy, then `Unavailable`. |
 | `timeout` | SQLite | `5` | Seconds a statement waits for another connection's lock. |
 | `journal_mode` | SQLite | `"wal"` | `"wal"` sets WAL mode, any other value `DELETE`; `journal_mode=""` leaves it alone. |
-| `connect_timeout` | PostgreSQL, MySQL, SQL Server | `5` | Seconds to wait for a connection (at least 2 on PostgreSQL). |
-| `query_timeout` | PostgreSQL, MySQL, SQL Server, Oracle | `10` | A statement that runs longer fails, so a stuck query or a silently dropped connection cannot hold a thread forever. `0` disables it. Migrations (`migrate()`, `upgrade()`, `downgrade()`) run without it. PostgreSQL: `statement_timeout` and the TCP keepalive time. MySQL: pymysql's read and write timeouts (none with mysqlclient). SQL Server: the ODBC query timeout. Oracle: `call_timeout`. |
+| `connect_timeout` | PostgreSQL, MySQL | `5` | Seconds to wait for a connection (at least 2 on PostgreSQL). |
+| `query_timeout` | PostgreSQL, MySQL | `10` | A statement that runs longer fails, so a stuck query or a silently dropped connection cannot hold a thread forever. `0` disables it. Migrations (`migrate()`, `upgrade()`, `downgrade()`) run without it. PostgreSQL: `statement_timeout` and the TCP keepalive time. MySQL: pymysql's read and write timeouts (none with mysqlclient). |
 | `sslmode` | PostgreSQL | `"prefer"` | `disable`, `prefer`, `require`, `verify-ca`, `verify-full`. `prefer` encrypts when the server offers TLS but checks nothing: use `verify-full` across any network you do not control. |
 | `ssl`, `sslca` | MySQL | off | `ssl=1`: TLS, the server's certificate and name checked against the system CAs. `sslca=/path/ca.pem`: checked against that CA. `ssl=insecure`: TLS without checks. Needs `pymysql`. |
-| `ssl` | Oracle | off | `ssl=1` connects with TCPS (TLS). |
 | `sslrootcert` | PostgreSQL | system CAs with `verify-full` | A CA file to check the server's certificate against. |
-| `driver` | SQL Server | `"ODBC Driver 18 for SQL Server"` | The ODBC driver name. |
-| `encrypt`, `trust_server_certificate` | SQL Server | `"yes"`, `"no"` | ODBC settings of the same names. |
 
 There are no options for isolation level, statement caching or retries.
 
@@ -74,7 +71,7 @@ There are no options for isolation level, statement caching or retries.
 | `db.url` | The URL as given. |
 | `db.scheme` | The URL scheme without `+driver`. |
 | `db.options` | URL query parameters merged with keyword options. |
-| `db.dialect.name` | `"sqlite"`, `"postgresql"`, `"mysql"`, `"mssql"` or `"oracle"`. |
+| `db.dialect.name` | `"sqlite"`, `"postgresql"` or `"mysql"`. |
 | `db.models` | The models passed to `bind()`, in order. |
 
 ## Binding models
@@ -117,7 +114,7 @@ Table queries take names, never SQL text:
 
 Names are checked and quoted, and a name that is not one of these forms raises `ValueError`. Values are always sent as bound parameters. Together this means a table query cannot be changed by user input. For anything a name cannot say, put in a [`sql(...)` fragment](#fragments).
 
-Quoted names keep their case. On PostgreSQL and Oracle a table created without quotes (`CREATE TABLE Books`) is stored as `books` or `BOOKS` respectively; name it as it is stored.
+Quoted names keep their case. On PostgreSQL a table created without quotes (`CREATE TABLE Books`) is stored as `books`; name it as it is stored.
 
 ### Columns in conditions
 
@@ -216,10 +213,6 @@ The conflict columns need a unique constraint or unique index. The SQL depends o
 |---|---|---|
 | PostgreSQL, SQLite | `INSERT ... ON CONFLICT (cols) DO UPDATE SET ...` / `DO NOTHING` | Raises `DbError` if the columns are not unique. |
 | MySQL, MariaDB | `INSERT ... ON DUPLICATE KEY UPDATE ...` | Matches on **any** unique key of the table, not only the given columns. An updated row counts as 2 in the row count. |
-| SQL Server | `MERGE ... WITH (HOLDLOCK)` | |
-| Oracle | `MERGE ... USING (SELECT ... FROM dual)` | |
-
-On SQL Server a table query's upsert cannot write an `IDENTITY` column (the usual `id`), even with the value it has; leave it out. `Model.upsert` can.
 
 A table query cannot check that the conflict columns are a unique key. [`Model.upsert`](models.md#upsert) does check, validates the row, and returns it.
 
@@ -267,14 +260,14 @@ Parameters:
 - A table or column name cannot be a bound parameter. When one comes from a variable, pass `ident(name)`: it is checked (letters, digits, `_` and dots only) and quoted. `db.sql("SELECT * FROM :t ORDER BY :c", t=ident(table), c=ident(column))`.
 - A `sql(...)` fragment or a model column as a parameter is put in as SQL.
 - A name in the SQL without a value, or a value whose name is not in the SQL, raises `ValueError`.
-- `:name` inside a quoted string is left alone, and so are PostgreSQL casts (`price::text`) and Oracle's `:1`.
+- `:name` inside a quoted string is left alone, and so are PostgreSQL casts (`price::text`).
 - The style is the same on every database. The driver's own placeholders (`?`, `$1`, `%s`) are not used.
 
 Never build the text with an f-string or `%` from request data: `db.sql(f"... {name}")` arrives as plain text and is open to injection. Use a parameter.
 
 Results:
 
-- Dict keys are the names the database reports. Alias computed and clashing columns (`COUNT(*) AS n`). Two columns with the same name raise `ValueError`. Oracle reports unquoted names in capitals.
+- Dict keys are the names the database reports. Alias computed and clashing columns (`COUNT(*) AS n`). Two columns with the same name raise `ValueError`.
 - Values are the driver's, not converted, unless you map the rows to a model.
 
 ### Rows as models
@@ -308,7 +301,7 @@ A fragment's parameters follow the rules above. A model column as a parameter (`
 db.sql({"postgresql": "SELECT now()", "sqlite": "SELECT datetime('now')", "*": "SELECT CURRENT_TIMESTAMP"}).scalar()
 ```
 
-The keys are `db.dialect.name` values (`"sqlite"`, `"postgresql"`, `"mysql"`, `"mssql"`, `"oracle"`); `"*"` is the fallback. No entry for the database raises `ValueError`.
+The keys are `db.dialect.name` values (`"sqlite"`, `"postgresql"`, `"mysql"`); `"*"` is the fallback. No entry for the database raises `ValueError`.
 
 ### The driver's connection
 
@@ -318,7 +311,7 @@ with db.connection() as raw:           # psycopg.Connection, sqlite3.Connection,
         cur.execute("LISTEN jobs")
 ```
 
-`db.connection()` hands over this thread's own driver connection for what nothing here covers: `COPY`, `LISTEN`, bulk loaders. It is the connection the rest of the thread's queries use, so inside `db.transaction()` it is part of that transaction. Outside one, committing is yours on MySQL, SQL Server and Oracle; PostgreSQL and SQLite connections are in autocommit mode.
+`db.connection()` hands over this thread's own driver connection for what nothing here covers: `COPY`, `LISTEN`, bulk loaders. It is the connection the rest of the thread's queries use, so inside `db.transaction()` it is part of that transaction. Outside one, committing is yours on MySQL; PostgreSQL and SQLite connections are in autocommit mode. A transaction begun on the connection (or, on MySQL, a write not committed) that is still open when the block ends is rolled back, with a `DbError`, so it cannot reach the next request that gets the connection. On MySQL that check needs `pymysql`; with `mysqlclient`, commit before the block ends.
 
 ## Transactions
 
@@ -335,8 +328,32 @@ with db.transaction():
 - A transaction belongs to the current thread. Other threads are not inside it.
 - Outside a block, each statement commits on its own.
 - `@db.transaction()` also works as a decorator: each call runs in its own transaction.
-- MySQL and Oracle commit schema changes (`CREATE`, `ALTER`, `DROP`) at once, even inside a block.
+- MySQL commits schema changes (`CREATE`, `ALTER`, `DROP`) at once, even inside a block.
 - There is no isolation-level argument. Run `db.sql("SET TRANSACTION ISOLATION LEVEL ...").run()` first in the block where the database supports it.
+- Begin transactions with `db.transaction()` only. A `BEGIN` run by hand (`execute_raw("BEGIN")`, or on `db.connection()`) that is still open when its connection goes back to the pool is rolled back, and the statement raises `DbError`: otherwise its uncommitted rows and locks would reach the next request on that connection.
+
+### Per-request settings and row-level security
+
+A block keeps its connection from start to end, and settings made with `SET LOCAL` (or `set_config(..., true)`) end with it. That makes per-user settings safe: two requests never see each other's value, however many threads share the connections. This is how to drive PostgreSQL row-level security from the signed-in user:
+
+```python
+@app.get("/notes")
+@threaded
+def notes(c):
+    with db.transaction():
+        db.sql("SELECT set_config('app.user_id', :u, true)", u=str(c.get("session")["user_id"])).scalar()
+        return c.json(Note.all())       # the policy on notes reads current_setting('app.user_id', true)
+```
+
+```sql
+ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+CREATE POLICY own ON notes USING (owner_id::text = current_setting('app.user_id', true));
+```
+
+- Connect as a role that is not the table's owner and not a superuser: both skip row-level security (unless the table has `FORCE ROW LEVEL SECURITY`).
+- Never set per-user state for the whole session (`SET` without `LOCAL`, `set_config(..., false)`, a temporary table) outside a block. It stays on the connection, and the next request that gets the connection sees it: in a test of 100 threads on 4 connections, 98 read another thread's value.
+- The same holds for `SET search_path` in schema-per-tenant designs: use `SET LOCAL search_path` inside the block.
+- Tested with 300 threads on 4 connections, each reading and writing its own rows: no thread saw a row or a setting of another.
 
 ## Connections, threads and processes
 

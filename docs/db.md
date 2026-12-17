@@ -1,6 +1,6 @@
 # Database and models: `hayabusa.db`
 
-`hayabusa.db` is Hayabusa's database library. It works with PostgreSQL, SQLite, MySQL/MariaDB, SQL Server and Oracle. It has two parts:
+`hayabusa.db` is Hayabusa's database library. It works with PostgreSQL, MySQL/MariaDB and SQLite. It has two parts:
 
 - **[Database](database.md)**: one database. It holds the connections, runs transactions and native SQL (`db.sql(...)`), and queries tables by name (`db.table("books")`), returning plain dicts.
 - **[Models](models.md)**: classes mapped to tables, with columns declared by annotation. The class starts queries (`Book.where(...)`, `Book.get(...)`, `Book.create(...)`) and each instance is a row (`book.save()`, `book.delete()`).

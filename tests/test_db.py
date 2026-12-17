@@ -1,5 +1,5 @@
-"""Database and model tests. Runs the same suite against SQLite and PostgreSQL (local :5433), and checks the
-SQL generated for MySQL, SQL Server and Oracle.   python3 test_db.py"""
+"""Database and model tests. Runs the same suite against SQLite, PostgreSQL (local :5433) and, with
+HAYABUSA_TEST_MYSQL set, MySQL; checks the SQL generated for MySQL either way.   python3 test_db.py"""
 import contextlib
 import datetime as dt
 import decimal
@@ -13,8 +13,8 @@ from typing import Any
 from hayabusa.db import (
     _applied, _AppliedMigration, _Compiler, AlterColumn, apply_migrations, AutoField, col, ColumnExists, Conflict,
     create_table_sql, CreateTables, Database, DbError, diff, downgrade, drop_tables, DropColumn, DropTable, fn,
-    ident, Int, make_migration, many, migrate, Migration, Model, MSSQLDialect, MultipleFound, MySQLDialect, Not,
-    NotFound, NotLoaded, OracleDialect, PostgresDialect, PreconditionFailed, Query, ref, RenameColumn, RenameTable,
+    ident, Int, make_migration, many, migrate, Migration, Model, MultipleFound, MySQLDialect, Not,
+    NotFound, NotLoaded, PostgresDialect, PreconditionFailed, Query, ref, RenameColumn, RenameTable,
     RunPython, RunSQL, sql, SQLCheck, SQLiteDialect, table, TableExists, Unavailable, upgrade, ValidationError,
 )
 
@@ -32,8 +32,8 @@ def _pg_up():
 
 PG_UP = _pg_up()  # tests/pg_setup.sh starts the Postgres these cases expect
 needs_pg = unittest.skipUnless(PG_UP, "no Postgres on 127.0.0.1:5433 (run tests/pg_setup.sh)")
-# other servers, when their URL is given: HAYABUSA_TEST_MYSQL=mysql://..., HAYABUSA_TEST_MSSQL, HAYABUSA_TEST_ORACLE
-OTHER = {k: os.environ.get("HAYABUSA_TEST_" + k.upper()) for k in ("mysql", "mssql", "oracle")}
+# MySQL, when its URL is given: HAYABUSA_TEST_MYSQL=mysql://...
+OTHER = {k: os.environ.get("HAYABUSA_TEST_" + k.upper()) for k in ("mysql",)}
 
 
 class Publisher(Model):
@@ -346,24 +346,22 @@ class Suite:
         self.assertEqual(repr(Book.author.publisher.name), "Book.author.publisher.name")
 
     def test_query_timeout_ends_a_slow_statement_and_the_next_query_works(self):
-        slow = {"postgresql": "SELECT pg_sleep(3)", "mysql": "SELECT SLEEP(3)",
-                "mssql": "WAITFOR DELAY '00:00:03'; SELECT 1", "oracle": "BEGIN DBMS_SESSION.SLEEP(3); END;"}
+        slow = {"postgresql": "SELECT pg_sleep(3)", "mysql": "SELECT SLEEP(3)"}
         name = self.db.dialect.name
         if name not in slow:
             self.skipTest("SQLite has no server to time out")
         db = Database(self.url + ("&" if "?" in self.url else "?") + "query_timeout=1")
         try:
             t0 = time.monotonic()
-            with self.assertRaises(DbError):  # (Unavailable is a DbError): MySQL, SQL Server and Oracle once waited
+            with self.assertRaises(DbError):  # (Unavailable is a DbError): MySQL once waited
                 db.sql(slow[name])._execute()
             self.assertLess(time.monotonic() - t0, 2.5)
-            self.assertEqual(db.sql("SELECT 1 FROM dual" if name == "oracle" else "SELECT 1").scalar(), 1)
+            self.assertEqual(db.sql("SELECT 1").scalar(), 1)
         finally:
             db.close()
 
     def test_migrations_run_without_query_timeout(self):
-        sleep = {"postgresql": "SELECT pg_sleep(2)", "mysql": "SELECT SLEEP(2)", "mssql": "WAITFOR DELAY '00:00:02'",
-                 "oracle": "BEGIN DBMS_SESSION.SLEEP(2); END;"}
+        sleep = {"postgresql": "SELECT pg_sleep(2)", "mysql": "SELECT SLEEP(2)"}
         name = self.db.dialect.name
         if name not in sleep:
             self.skipTest("SQLite has no query_timeout")
@@ -375,7 +373,7 @@ class Suite:
             # an index on a big table takes minutes: on MySQL the client gave up, the server built it, unrecorded
             self.assertEqual(upgrade([Migration("qt_slow", RunSQL(sleep[name]))], db), ["qt_slow"])
             with self.assertRaises(DbError):  # and the limit is back for everything else
-                db.sql({"mssql": "WAITFOR DELAY '00:00:02'; SELECT 1"}.get(name, sleep[name]))._execute()
+                db.sql(sleep[name])._execute()
         finally:
             with contextlib.suppress(Exception):
                 db.sql("DELETE FROM %s WHERE %s = 'qt_slow'" % (q("orm_migrations"), q("name"))).run()
@@ -412,7 +410,7 @@ class Suite:
     # -- CRUD and types -------------------------------------------------------------------
     def test_aware_datetime_in_another_zone_is_stored_as_the_same_instant(self):
         when = dt.datetime(2026, 6, 1, 12, 0, tzinfo=dt.timezone(dt.timedelta(hours=2)))
-        Author.where(id=self.ann.id).update(joined=when)  # SQL Server and Oracle once kept 12:00 as UTC
+        Author.where(id=self.ann.id).update(joined=when)  # the zone must survive the round trip
         self.assertEqual(Author.get(self.ann.id).joined, when)
         self.assertEqual(Author.where(joined=when).count(), 1)
 
@@ -449,8 +447,6 @@ class Suite:
             Book.get(b.id)
 
     def test_save_writes_only_what_changed(self):
-        if self.db.dialect.name == "oracle":
-            self.skipTest("Oracle stores these quoted names in lower case: this test's raw SQL names them without quotes")
         mine, theirs = Book.get(self.b1.id), Book.get(self.b1.id)          # two requests load the same row
         mine.title = "Mine"
         theirs.pages = 555
@@ -511,7 +507,7 @@ class Suite:
         self.assertEqual(T(B.where(B.title.contains("100%"))), ["Go 100%"])
         self.assertEqual(T(B.where(B.title.contains("_"))), ["Rust_book"])            # _ is literal, not a wildcard
         self.assertEqual(T(B.where(B.title.icontains("RUST"))), ["Rust_book"])
-        if self.db.dialect.name in ("sqlite", "postgresql", "oracle"):  # MySQL, SQL Server: the collation decides
+        if self.db.dialect.name in ("sqlite", "postgresql"):  # MySQL: the collation decides
             self.assertEqual(T(B.where(B.title.contains("rust"))), [])                  # SQLite ignored case
         self.assertEqual(T(B.where(B.title.startswith("Z"))), ["Zig"])
         self.assertEqual(T(B.where(B.title.endswith("book"))), ["Rust_book"])
@@ -586,7 +582,7 @@ class Suite:
             self.assertEqual(titles(B.where(B.pages < B.price * 20)), ["Go 100%", "Rust_book"])
         n = len(cached)
         self.assertGreater(n, 5)                                    # plain comparisons were cached
-        self.assertFalse(any("LIKE" in v[0] or " IN " in v[0] or "NULL" in v[0].replace("(SELECT NULL)", "")  # (MSSQL paging)
+        self.assertFalse(any("LIKE" in v[0] or " IN " in v[0] or "NULL" in v[0]
                              for v in cached.values()))
         B.where(B.pages > 77).all()
         self.assertEqual(len(cached), n)                            # one more value, no more SQL
@@ -718,8 +714,6 @@ class Suite:
         self.assertEqual(Author.where(Author.joined <= dt.datetime(2024, 1, 1, 10)).count(), 1)  # on SQLite
 
     def test_update_delete_many(self):
-        if self.db.dialect.name == "oracle":
-            self.skipTest("on Oracle a str without max_length is a CLOB, which = and DISTINCT cannot compare")
         n = Book.where(Book.author.name == "Ann").update(price=Book.price * 2, active=True)
         self.assertEqual(n, 2)
         self.assertEqual(Book.get(self.b1.id).price, decimal.Decimal("25.00"))
@@ -751,8 +745,6 @@ class Suite:
             m._insert_links(th, near, far, obj, [rust.id + 1000])
 
     def test_many_to_many(self):
-        if self.db.dialect.name == "oracle":
-            self.skipTest("on Oracle a str without max_length is a CLOB, which = and DISTINCT cannot compare")
         go, rust = Label.create(name="go"), Label.create(name="rust")
         self.b1.labels.add(go, go, rust)                      # duplicates ignored
         self.b2.labels.add(rust)
@@ -845,11 +837,11 @@ class Suite:
         self.assertEqual(diff([ParentV4], db), {"missing_tables": [], "missing_columns": {}, "extra_columns": {}})
         self.assertEqual(diff([ParentV1], db)["missing_columns"], {"mig_parents": ["title", "qty"]})
         self.assertEqual(diff([ParentV1], db)["extra_columns"], {"mig_parents": ["label"]})
-        # a failing migration leaves nothing behind (MySQL and Oracle commit each DDL statement: no undo there)
+        # a failing migration leaves nothing behind (MySQL commits each DDL statement: no undo there)
         bad = steps + [Migration("0006_bad", RenameColumn(ParentV4, "label", "name"), RunSQL("SELECT nope"))]
         with self.assertRaises(DbError):
             apply_migrations(bad, db)
-        if db.dialect.name in ("postgresql", "sqlite", "mssql"):
+        if db.dialect.name in ("postgresql", "sqlite"):
             self.assertEqual(ParentV4.get(p.id).label, "first")       # rename rolled back
         self.assertNotIn("0006_bad", [m.name for m in Query(_AppliedMigration, db)])
         for tname in MIG_TABLES:
@@ -857,8 +849,6 @@ class Suite:
                 db.sql("DROP TABLE %s" % q(tname)).run()
 
     def test_migration_files(self):
-        if self.db.dialect.name == "oracle":
-            self.skipTest("Oracle stores these quoted names in lower case: this test's raw SQL names them without quotes")
         db, q = self.db, self.db.dialect.quote
         tables = ["mf_tickets", "mf_statuses", "orm_migrations"]
 
@@ -961,8 +951,6 @@ class Suite:
         self.assertEqual(upgrade(d, db), ["0002_two"])
         self.assertEqual(IxV2.where().one().title, "keep")
         IxV2.create(a=2 ** 40).delete()                                   # the column is a BIGINT now
-        if db.dialect.name == "oracle":
-            return  # Oracle narrows a NUMBER only in an empty column: the down migration is refused there
         self.assertEqual(downgrade(d, db), ["0002_two"])
         self.assertEqual(IxV1.where().one().name, "keep")
         self.assertEqual(downgrade(d, db, to="base"), ["0001_initial"])
@@ -972,8 +960,6 @@ class Suite:
             db.sql("DROP TABLE %s" % db.dialect.quote(tname)).run()
 
     def test_query_named_params(self):
-        if self.db.dialect.name == "oracle":
-            self.skipTest("Oracle stores these quoted names in lower case: this test's raw SQL names them without quotes")
         q = self.db.dialect.quote
         books = q("books")
         sql = "SELECT %s FROM %s WHERE author_id = :a AND title IN (:titles) AND title <> ':a' ORDER BY %s" % (
@@ -1006,8 +992,6 @@ class Suite:
                                          p=5, a=self.ann).run(), 2)            # writes return the rows changed
 
     def test_native_sql(self):
-        if self.db.dialect.name == "oracle":
-            self.skipTest("Oracle stores these quoted names in lower case: this test's raw SQL names them without quotes")
         db, q = self.db, self.db.dialect.quote
         stmt = db.sql("SELECT * FROM :t WHERE :c = :title", t=ident("books"), c=ident("books.title"), title="Zig")
         zig = stmt.as_(Book).one()                                         # rows as models, values converted
@@ -1031,7 +1015,7 @@ class Suite:
         self.assertEqual([b.title for b in Book.where(lower | (Book.title == "Go 100%")).order(sql("lower(title) DESC"))],
                          ["Zig", "Go 100%"])
         by_column = sql("lower(:c) = :v", c=Book.author.name, v="bob")     # a model's column inside a fragment
-        length = "len" if db.dialect.name == "mssql" else "length"
+        length = "length"
         self.assertEqual(Book.where(by_column).select(Book.title, n=sql(length + "(:c)", c=Book.title)).all(),
                          [{"title": "Zig", "n": 3}])
         rows = db.table("books").select("title", sql(length + "(title) AS n")).where(lower).all()
@@ -1247,8 +1231,6 @@ class Suite:
         self.assertEqual(Book.where().count(), 3)
 
     def test_table_writes(self):
-        if self.db.dialect.name == "oracle":
-            self.skipTest("on Oracle a str without max_length is a CLOB, which = and DISTINCT cannot compare")
         db = self.db
         labels = db.table("labels")
         self.assertEqual(labels.insert({"name": "a"}, {"name": "b"}), 2)
@@ -1258,8 +1240,7 @@ class Suite:
         self.assertEqual(Label.where().count(), 3)
         with self.assertRaises(Conflict):
             labels.insert(name="a")
-        if db.dialect.name != "mssql":  # (SQL Server refuses to write an IDENTITY column, even the same value)
-            db.table("publishers").upsert({"name": "Acme", "id": self.pub.pk}, conflict=["name"])   # sets id, same
+        db.table("publishers").upsert({"name": "Acme", "id": self.pub.pk}, conflict=["name"])   # sets id, same
         db.table("publishers").upsert({"name": "New"}, conflict=["name"])
         self.assertEqual(Publisher.where().count(), 2)
         books = db.table("books")
@@ -1431,6 +1412,65 @@ class ConnectionLimitTests(unittest.TestCase):
             t = time.monotonic()
             self.assertEqual(db.sql("SELECT 1").scalar(), 1)
             self.assertLess(time.monotonic() - t, 1)
+
+    def check_left_open(self, url):
+        # a BEGIN by hand, never committed: rolled back as the connection goes back, so the next user (another
+        # thread on the shared connection, or this thread's next request) sees no uncommitted row and no lock
+        db = Database(url)
+        db.sql("DROP TABLE IF EXISTS open_t").run()
+        db.sql("CREATE TABLE open_t (n integer)").run()
+
+        def leave_open(i):
+            with self.assertRaises(DbError):
+                db.execute_raw("BEGIN")
+            db.sql("INSERT INTO open_t (n) VALUES (1)").run()  # autocommits: the BEGIN is gone
+            with self.assertRaises(DbError), db.connection() as raw:
+                cur = raw.cursor()
+                cur.execute("BEGIN")
+                cur.execute("INSERT INTO open_t (n) VALUES (2)")
+        self.assertEqual(self.run_threads(db, 1, leave_open), [])
+        self.assertEqual(self.run_threads(db, 1, lambda i: self.assertEqual(
+            db.sql("SELECT n FROM open_t").all(), [{"n": 1}])), [])
+        with db.transaction():  # the right way still works, nested too
+            db.sql("INSERT INTO open_t (n) VALUES (3)").run()
+            with db.transaction():
+                db.sql("INSERT INTO open_t (n) VALUES (4)").run()
+        self.assertEqual(db.sql("SELECT COUNT(*) FROM open_t").scalar(), 3)
+        db.sql("DROP TABLE open_t").run()
+        db.close()
+
+    def test_a_transaction_left_open_is_rolled_back_sqlite(self):
+        path = os.path.join(tempfile.mkdtemp(), "open.db").replace(os.sep, "/")
+        self.check_left_open("sqlite:///" + path)  # one connection per thread
+        self.check_left_open("sqlite:///%s?max_connections=1" % path)  # shared
+
+    @needs_pg
+    def test_a_transaction_left_open_is_rolled_back_postgres(self):
+        self.check_left_open("postgresql://postgres@127.0.0.1:5433/postgres?max_connections=1")
+
+    @unittest.skipUnless(OTHER["mysql"], "set HAYABUSA_TEST_MYSQL")
+    def test_a_transaction_left_open_is_rolled_back_mysql(self):
+        self.check_left_open(OTHER["mysql"] + ("&" if "?" in OTHER["mysql"] else "?") + "max_connections=1")
+
+    @needs_pg
+    def test_set_local_stays_with_its_transaction(self):
+        # per-request settings for row-level security: set_config(..., true) lasts until the transaction ends, and the
+        # transaction keeps its connection, so 40 threads on 2 connections never see each other's value
+        db = Database("postgresql://postgres@127.0.0.1:5433/postgres?max_connections=2&pool_timeout=60")
+        wrong = []
+
+        def fn(i):
+            for j in range(10):
+                with db.transaction():
+                    db.sql("SELECT set_config('app.uid', :u, true)", u=str(i)).scalar()
+                    time.sleep(0)
+                    if db.sql("SELECT current_setting('app.uid')").scalar() != str(i):
+                        wrong.append(i)
+                if db.sql("SELECT current_setting('app.uid', true)").scalar() not in (None, ""):
+                    wrong.append(i)  # outside a transaction no value is left behind
+        self.assertEqual(self.run_threads(db, 40, fn), [])
+        self.assertEqual(wrong, [])
+        db.close()
 
 @needs_pg
 class MigrationLockTests(unittest.TestCase):
@@ -1849,14 +1889,6 @@ class MySQLAlterOnDelete(AlterOnDelete, unittest.TestCase):
     url = OTHER["mysql"]
 
 
-@unittest.skipUnless(OTHER["mssql"], "set HAYABUSA_TEST_MSSQL")
-class MSSQLAlterOnDelete(AlterOnDelete, unittest.TestCase):
-    url = OTHER["mssql"]
-
-
-@unittest.skipUnless(OTHER["oracle"], "set HAYABUSA_TEST_ORACLE")
-class OracleAlterOnDelete(AlterOnDelete, unittest.TestCase):
-    url = OTHER["oracle"]
 
 class SQLiteTests(Suite, unittest.TestCase):
     url = "sqlite:///" + os.path.join(tempfile.mkdtemp(), "orm_test.db")
@@ -1873,14 +1905,6 @@ class MySQLTests(Suite, unittest.TestCase):
     url = OTHER["mysql"]
 
 
-@unittest.skipUnless(OTHER["mssql"], "set HAYABUSA_TEST_MSSQL")
-class MSSQLTests(Suite, unittest.TestCase):
-    url = OTHER["mssql"]
-
-
-@unittest.skipUnless(OTHER["oracle"], "set HAYABUSA_TEST_ORACLE")
-class OracleTests(Suite, unittest.TestCase):
-    url = OTHER["oracle"]
 
 
 class GeneratedSQL(unittest.TestCase):
@@ -1888,11 +1912,6 @@ class GeneratedSQL(unittest.TestCase):
 
     def sql(self, url, qs):
         return qs.using(Database(url)).sql()
-
-    def test_bad_date_text_on_oracle_is_a_db_error(self):
-        f = Book._meta.by_name["published"]
-        with self.assertRaises(DbError):  # was a bare ValueError
-            OracleDialect().to_db(f, "garbage")
 
     def test_migration_name_with_a_backslash_writes_valid_python(self):
         path = make_migration([], "fix\\", tempfile.mkdtemp(), empty=True)
@@ -1917,27 +1936,6 @@ class GeneratedSQL(unittest.TestCase):
         self.assertIn("`blurb` LONGTEXT", ddl[0])
         self.assertIn("REFERENCES `authors` (`id`) ON DELETE CASCADE", ddl[0])
 
-    def test_mssql(self):
-        sql, _ = self.sql("mssql://u:p@h/db", Book.where(title="x").offset(5).limit(5))
-        self.assertIn("FROM [books] t0 WHERE t0.[title] = ?", sql)
-        self.assertTrue(sql.endswith("ORDER BY (SELECT NULL) OFFSET 5 ROWS FETCH NEXT 5 ROWS ONLY"))
-        ddl = create_table_sql(Book, MSSQLDialect())
-        self.assertIn("[id] INT IDENTITY(1,1) PRIMARY KEY", ddl[0])
-        self.assertIn("[isbn] UNIQUEIDENTIFIER NOT NULL", ddl[0])
-        self.assertIn("[updated] DATETIMEOFFSET NOT NULL", ddl[0])
-        d = MSSQLDialect()
-        self.assertEqual(d.concat_insert_returning("[t]", ["[a]"], ["?"], "[id]"),
-                         "INSERT INTO [t] ([a]) OUTPUT INSERTED.[id] VALUES (?)")
-
-    def test_oracle(self):
-        sql, params = self.sql("oracle://u:p@h/svc", Book.where(Book.title.in_(["a", "b"])).order(Book.title).limit(3))
-        self.assertIn('WHERE t0."title" IN (:1, :2)', sql)
-        self.assertTrue(sql.endswith("OFFSET 0 ROWS FETCH NEXT 3 ROWS ONLY"))
-        ddl = create_table_sql(Book, OracleDialect())
-        self.assertIn('"id" NUMBER(10) GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY', ddl[0])
-        self.assertIn('"blurb" CLOB', ddl[0])
-        self.assertIn('"active" NUMBER(1) NOT NULL', ddl[0])
-
     def test_upsert_sql(self):
         args = ('"t"', ['"k"', '"v"'], ["$1", "$2"], ['"k"'])
         self.assertEqual(PostgresDialect().upsert(*args, ['"v"']),
@@ -1947,21 +1945,14 @@ class GeneratedSQL(unittest.TestCase):
         self.assertEqual(my.upsert("`t`", ["`k`", "`v`"], ["%s", "%s"], ["`k`"], ["`v`"]),
                          "INSERT INTO `t` (`k`, `v`) VALUES (%s, %s) ON DUPLICATE KEY UPDATE `v` = VALUES(`v`)")
         self.assertTrue(my.upsert("`t`", ["`k`"], ["%s"], ["`k`"], []).endswith("UPDATE `k` = `k`"))
-        self.assertEqual(MSSQLDialect().upsert("[t]", ["[k]", "[v]"], ["?", "?"], ["[k]"], ["[v]"]),
-                         "MERGE INTO [t] WITH (HOLDLOCK) AS tgt USING (SELECT ? AS [k], ? AS [v]) AS src "
-                         "ON (tgt.[k] = src.[k]) WHEN MATCHED THEN UPDATE SET tgt.[v] = src.[v] "
-                         "WHEN NOT MATCHED THEN INSERT ([k], [v]) VALUES (src.[k], src.[v]);")
-        self.assertEqual(OracleDialect().upsert('"t"', ['"k"', '"v"'], [":1", ":2"], ['"k"'], []),
-                         'MERGE INTO "t" tgt USING (SELECT :1 "k", :2 "v" FROM dual) src ON (tgt."k" = src."k") '
-                         'WHEN NOT MATCHED THEN INSERT ("k", "v") VALUES (src."k", src."v")')
 
     def test_table_query_sql(self):
-        ms, ora = Database("mssql://u:p@h/d"), Database("oracle://u:p@h/d")
-        sql, params = (ms.table("books b").join("authors a", on="a.id = b.author_id").where(ident("price") > 5)
+        my = Database("mysql://u:p@h/d")
+        sql, params = (my.table("books b").join("authors a", on="a.id = b.author_id").where(ident("price") > 5)
                        .select("a.name", n=fn.count()).having(fn.count() > 1).order("-n").limit(10).sql())
-        self.assertEqual(sql, "SELECT [a].[name], COUNT(*) [n] FROM [books] [b] JOIN [authors] [a] ON [a].[id] = "
-                              "[b].[author_id] WHERE [price] > ? GROUP BY [a].[name] HAVING COUNT(*) > ? "
-                              "ORDER BY [n] DESC OFFSET 0 ROWS FETCH NEXT 10 ROWS ONLY")
+        self.assertEqual(sql, "SELECT `a`.`name`, COUNT(*) `n` FROM `books` `b` JOIN `authors` `a` ON `a`.`id` = "
+                              "`b`.`author_id` WHERE `price` > %s GROUP BY `a`.`name` HAVING COUNT(*) > %s "
+                              "ORDER BY `n` DESC LIMIT 10 OFFSET 0")
         self.assertEqual(params, [5, 1])
         # parameters stand in the order of the SQL text, whatever order the query was built in
         sql, params = (Book.using(Database("sqlite:///:memory:")).where(Book.title == "t").having(fn.count() > 9)
@@ -1970,31 +1961,25 @@ class GeneratedSQL(unittest.TestCase):
         self.assertLess(sql.index("COALESCE(COUNT(*), ?)"), sql.index("WHERE"))
 
     def test_migration_sql(self):
-        my, ms, ora = (Database(u) for u in ("mysql://u:p@h/d", "mssql://u:p@h/d", "oracle://u:p@h/d"))
-        self.assertEqual(RenameColumn(ParentV1, "title", "label").sql(ms),
-                         ["EXEC sp_rename N'mig_parents.title', N'label', N'COLUMN'"])
+        my = Database("mysql://u:p@h/d")
         self.assertEqual(RenameColumn(ParentV1, "title", "label").sql(my),
                          ["ALTER TABLE `mig_parents` RENAME COLUMN `title` TO `label`"])
         self.assertEqual(AlterColumn(ParentV3, "label").sql(my),
                          ["ALTER TABLE `mig_parents` MODIFY COLUMN `label` VARCHAR(100) NULL"])
-        # (AlterColumn on SQL Server and Oracle reads the table first: MSSQLTests and OracleTests run it)
         things = table("things", {"id": AutoField(big=True)})
         self.assertEqual(AlterColumn(things, "id").sql(my),  # was INT without AUTO_INCREMENT: inserts then failed
                          ["ALTER TABLE `things` MODIFY COLUMN `id` BIGINT NOT NULL AUTO_INCREMENT"])
         self.assertIn('TYPE BIGINT', AlterColumn(things, "id").sql(Database("postgresql://u:p@h/d"))[0])
-        with self.assertRaises(ValueError):
-            AlterColumn(things, "id").sql(ms)
         from hayabusa.db.migrate import _literal
         self.assertEqual(_literal("C:\\new\\", my.dialect), "'C:\\\\new\\\\'")  # MySQL reads \ as an escape
         self.assertEqual(_literal("C:\\new", Database("sqlite:///:memory:").dialect), "'C:\\new'")
         self.assertEqual(RenameTable("a", "b").sql(my), ["RENAME TABLE `a` TO `b`"])
-        self.assertEqual(DropColumn("t", "c").sql(ms), ["DROP INDEX IF EXISTS [ix_t_c] ON [t]",
-                                                            "ALTER TABLE [t] DROP COLUMN [c]"])
-        sql, _ = Author.using(ms).select(Author.id, Author.name, n=fn.count(Author.books)).order("-n").limit(5).sql()
-        self.assertIn("GROUP BY t0.[id], t0.[name]", sql)
-        self.assertIn("ORDER BY [n] DESC OFFSET 0 ROWS FETCH NEXT 5 ROWS ONLY", sql)
-        sql, _ = Book.using(ora).where(Book.labels.name == "go").sql()
-        self.assertIn('LEFT JOIN "books_labels" t1 ON t1."book_id" = t0."id" LEFT JOIN "labels" t2 ON t2."id" = t1."label_id"', sql)
+        self.assertEqual(DropColumn("t", "c").sql(my), ["ALTER TABLE `t` DROP COLUMN `c`"])
+        sql, _ = Author.using(my).select(Author.id, Author.name, n=fn.count(Author.books)).order("-n").limit(5).sql()
+        self.assertIn("GROUP BY t0.`id`, t0.`name`", sql)
+        self.assertIn("ORDER BY `n` DESC LIMIT 5 OFFSET 0", sql)
+        sql, _ = Book.using(my).where(Book.labels.name == "go").sql()
+        self.assertIn("LEFT JOIN `books_labels` t1 ON t1.`book_id` = t0.`id` LEFT JOIN `labels` t2 ON t2.`id` = t1.`label_id`", sql)
 
     def test_update_subquery_shape(self):
         db = Database("mysql://u:p@h/db")

@@ -51,7 +51,7 @@ Reverting a dropped column or table brings back the structure, not the data.
 
 From Python, the same functions are `make_migration(db.models, name)`, `upgrade("migrations", db)` and `downgrade("migrations", db)`. Once a project has migration files, call `upgrade("migrations", db)` where it called `migrate(db.models)`, or run `hayabusa migrate` as a release step.
 
-Only one `upgrade` or `downgrade` runs at a time per database. On PostgreSQL, MySQL and SQL Server a database lock makes servers that migrate on start take turns: the first applies the files, the others wait (up to `MIGRATION_LOCK_WAIT`, 600 seconds) and then find nothing to do. SQLite and Oracle have no such lock: run migrations from one place there.
+Only one `upgrade` or `downgrade` runs at a time per database. On PostgreSQL and MySQL a database lock makes servers that migrate on start take turns: the first applies the files, the others wait (up to `MIGRATION_LOCK_WAIT`, 600 seconds) and then find nothing to do. SQLite has no such lock: run migrations from one place there.
 
 ## Data migrations
 
@@ -81,7 +81,7 @@ up = [
 down = None  # one-way: nothing records which tickets moved
 ```
 
-If a reference is not moved, the database's foreign keys decide: `RESTRICT` and `NO ACTION` refuse the delete and the migration rolls back. With `CASCADE`, PostgreSQL, MySQL, SQL Server and Oracle delete the referencing rows. SQLite refuses, because migrations there check foreign keys at the end.
+If a reference is not moved, the database's foreign keys decide: `RESTRICT` and `NO ACTION` refuse the delete and the migration rolls back. With `CASCADE`, PostgreSQL and MySQL delete the referencing rows. SQLite refuses, because migrations there check foreign keys at the end.
 
 The same in Python, with the models. `RunPython(fn)` calls `fn(db)` inside the migration's transaction:
 
@@ -101,7 +101,7 @@ down = None
 
 Query through the `db` you are given. The models are imported as they are when the migration runs, so a migration that uses a column a later model drops stops working. Use `RunSQL` for a migration that has to keep running on new databases for years.
 
-`RunSQL` takes named parameters as `db.sql()` does (see [Native SQL](database.md#native-sql)). Give a per-database statement where the SQL differs: `RunSQL({"postgresql": "...", "*": "..."})`. A row with an explicit value in an auto-increment column works on SQLite and MySQL; PostgreSQL does not advance its sequence past it, and SQL Server refuses it. Give lookup tables a primary key you assign (a code, or `code: str = col(max_length=20, primary_key=True)`).
+`RunSQL` takes named parameters as `db.sql()` does (see [Native SQL](database.md#native-sql)). Give a per-database statement where the SQL differs: `RunSQL({"postgresql": "...", "*": "..."})`. A row with an explicit value in an auto-increment column works on SQLite and MySQL; PostgreSQL does not advance its sequence past it. Give lookup tables a primary key you assign (a code, or `code: str = col(max_length=20, primary_key=True)`).
 
 ## Preconditions
 
@@ -177,7 +177,7 @@ Applied names are recorded in the `orm_migrations` table, so each migration runs
 
 Each operation takes a model, a table frozen with `table()`, or, where only the name matters, a table name.
 
-On PostgreSQL, SQLite and SQL Server each migration runs in one transaction, up or down: it applies fully or not at all. MySQL and Oracle commit schema changes immediately, so a failure there can leave a migration half applied.
+On PostgreSQL and SQLite each migration runs in one transaction, up or down: it applies fully or not at all. MySQL commits schema changes immediately, so a failure there can leave a migration half applied.
 
 Before you run migrations:
 

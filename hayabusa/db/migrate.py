@@ -67,24 +67,11 @@ def _fk_clause(dia, f):
 
 
 def _on_delete(dia, f):
-    """the ON DELETE clause; Oracle and SQL Server know no RESTRICT: their default (NO ACTION) acts the same"""
-    if f.on_delete == "NO ACTION" or f.on_delete == "RESTRICT" and dia.name in ("oracle", "mssql"):
+    """the ON DELETE clause (NO ACTION is the default)"""
+    if f.on_delete == "NO ACTION":
         return ""
     return " ON DELETE " + f.on_delete
 
-
-_MSSQL_INDEXES = (  # the indexes on table :qt that use column :c
-    # -> name, unique, unique constraint, key columns (with DESC), INCLUDE columns, filter
-    "SELECT i.name, i.is_unique, i.is_unique_constraint, (SELECT STRING_AGG(QUOTENAME(k.name) + CASE WHEN "
-    "x.is_descending_key = 1 THEN ' DESC' ELSE '' END, ', ') WITHIN GROUP "
-    "(ORDER BY x.key_ordinal) FROM sys.index_columns x JOIN sys.columns k ON k.object_id = x.object_id AND "
-    "k.column_id = x.column_id WHERE x.object_id = i.object_id AND x.index_id = i.index_id AND x.is_included_column = 0), "
-    "(SELECT STRING_AGG(QUOTENAME(k.name), ', ') FROM sys.index_columns x JOIN sys.columns k ON k.object_id = "
-    "x.object_id AND k.column_id = x.column_id WHERE x.object_id = i.object_id AND x.index_id = i.index_id AND "
-    "x.is_included_column = 1), i.filter_definition "
-    "FROM sys.indexes i WHERE i.object_id = OBJECT_ID(:qt) AND i.is_primary_key = 0 AND i.name IS NOT NULL AND EXISTS "
-    "(SELECT 1 FROM sys.index_columns x JOIN sys.columns k ON k.object_id = x.object_id AND k.column_id = x.column_id "
-    "WHERE x.object_id = i.object_id AND x.index_id = i.index_id AND k.name = :c)")
 
 _FK_NAMES = {  # the foreign key constraints on table :t column :c
     "sqlite": "SELECT \"table\" FROM pragma_foreign_key_list(:t) WHERE \"from\" = :c",
@@ -93,11 +80,6 @@ _FK_NAMES = {  # the foreign key constraints on table :t column :c
                   "AND a.attname = :c",
     "mysql": "SELECT constraint_name FROM information_schema.key_column_usage WHERE table_schema = DATABASE() "
              "AND table_name = :t AND column_name = :c AND referenced_table_name IS NOT NULL",
-    "mssql": "SELECT fk.name FROM sys.foreign_keys fk JOIN sys.foreign_key_columns fc ON fc.constraint_object_id = "
-             "fk.object_id JOIN sys.columns col ON col.object_id = fc.parent_object_id AND col.column_id = "
-             "fc.parent_column_id WHERE fk.parent_object_id = OBJECT_ID(:qt) AND col.name = :c",
-    "oracle": "SELECT c.constraint_name FROM user_constraints c JOIN user_cons_columns cc ON cc.constraint_name = "
-              "c.constraint_name WHERE c.constraint_type = 'R' AND c.table_name = :t AND cc.column_name = :c",
 }
 
 
@@ -117,8 +99,8 @@ def create_table_sql(model, dia, table=None):
 
 
 def _ix_name(*parts):
-    """an index name. Oracle < 12.2 limits identifiers to 30 characters: a longer name keeps its start and ends
-    in a hash of the whole, so two long names never cut down to the same one"""
+    """an index name of at most 30 characters (kept so names stay what earlier versions made): a longer name keeps
+    its start and ends in a hash of the whole, so two long names never cut down to the same one"""
     name = "_".join(parts)
     return name if len(name) <= 30 else name[:21] + "_" + hashlib.sha1(name.encode()).hexdigest()[:8]
 
@@ -157,9 +139,9 @@ def migrate(models, db=None, dry_run=False):
         return _plan(models, db)
     # one run at a time, and the tables are read under the lock: servers that start together take turns, and the
     # later ones find nothing to do. SQLite has no lock of its own: its transaction (BEGIN IMMEDIATE) is one.
-    with _migration_lock(db), db.transaction() if dia.name in ("postgresql", "sqlite", "mssql") else contextlib.nullcontext():
+    with _migration_lock(db), db.transaction() if dia.name in ("postgresql", "sqlite") else contextlib.nullcontext():
         plan = _plan(models, db)
-        for stmt in plan:  # Postgres, SQLite and SQL Server run DDL inside the transaction: all or nothing
+        for stmt in plan:  # Postgres and SQLite run DDL inside the transaction: all or nothing
             db._execute(stmt)
     return plan
 
@@ -180,7 +162,7 @@ def _plan(models, db):
             if not f.null and not (f.has_default() and not callable(f.default) and f.default is not None):
                 raise ValueError("%s.%s: a new NOT NULL column on an existing table needs a constant default "
                                  "(or null=True)" % (m.__name__, f.name))
-            add = "ADD" if dia.name in ("mssql", "oracle") else "ADD COLUMN"
+            add = "ADD COLUMN"
             if dia.name == "sqlite" and f.unique:  # SQLite cannot add a UNIQUE column: a unique index does the same
                 plain = copy.copy(f)
                 plain.unique = False
@@ -265,9 +247,6 @@ class RenameColumn(Operation):
 
     def sql(self, db):
         d = db.dialect
-        if d.name == "mssql":
-            return ["EXEC sp_rename N'%s.%s', N'%s', N'COLUMN'" % (self.table.replace("'", "''"),
-                                                                  self.old.replace("'", "''"), self.new.replace("'", "''"))]
         return ["ALTER TABLE %s RENAME COLUMN %s TO %s" % (d.quote(self.table), d.quote(self.old), d.quote(self.new))]
 
     def state(self, state):
@@ -295,8 +274,6 @@ class DropColumn(Operation):
             ix = d.quote(ix)
             if d.name == "sqlite":  # SQLite refuses to drop an indexed column
                 out.append("DROP INDEX IF EXISTS %s" % ix)
-            elif d.name == "mssql":
-                out.append("DROP INDEX IF EXISTS %s ON %s" % (ix, d.quote(self.table)))
         out.append("ALTER TABLE %s DROP COLUMN %s" % (d.quote(self.table), d.quote(self.column)))
         return out
 
@@ -321,34 +298,14 @@ class AlterColumn(Operation):
         if d.name == "sqlite":  # the rebuilt table has UNIQUE where the model says; a unique index it had goes
             ux = () if f.unique else (_ix_name("ux", self.model._meta.table, f.column),)
             return RebuildTable(self.model, drop_indexes=ux).sql(db)
-        if isinstance(f, AutoField) and d.name == "mssql":  # its primary key and IDENTITY forbid ALTER COLUMN
-            raise ValueError("SQL Server cannot alter the primary key column %s.%s: write the change with RunSQL"
-                             % (self.model._meta.table, f.column))
         if d.name == "postgresql":
             # text: no USING cast, which would cut longer values short; without it PostgreSQL refuses them
             using = "" if f.kind == "text" else " USING %s::%s" % (c, typ)
             alter = ["ALTER TABLE %s ALTER COLUMN %s TYPE %s%s, ALTER COLUMN %s %s NOT NULL" % (
                 t, c, typ, using, c, "DROP" if f.null else "SET")]
-        elif d.name == "mysql":
+        else:  # mysql
             alter = ["ALTER TABLE %s MODIFY COLUMN %s %s %sNULL%s" % (t, c, typ, "" if f.null else "NOT ",
                                                                     " AUTO_INCREMENT" if isinstance(f, AutoField) else "")]
-        elif d.name == "mssql":  # SQL Server cannot alter an indexed column: drop its indexes, then make them again
-            alter = ["ALTER TABLE %s ALTER COLUMN %s %s %sNULL" % (t, c, typ, "" if f.null else "NOT ")]
-            for name, unique, constraint, cols, incl, where in db.sql(_MSSQL_INDEXES, qt=t, c=f.column)._execute().rows:
-                n = d.quote(name)
-                if constraint:
-                    alter.insert(0, "ALTER TABLE %s DROP CONSTRAINT %s" % (t, n))
-                    alter.append("ALTER TABLE %s ADD CONSTRAINT %s UNIQUE (%s)" % (t, n, cols))
-                else:
-                    alter.insert(0, "DROP INDEX %s ON %s" % (n, t))
-                    alter.append("CREATE %sINDEX %s ON %s (%s)%s%s" % ("UNIQUE " if unique else "", n, t, cols,
-                                                                     " INCLUDE (%s)" % incl if incl else "",
-                                                                     " WHERE %s" % where if where else ""))
-        else:  # oracle refuses NULL / NOT NULL when the column is that already
-            was = db.sql("SELECT nullable FROM user_tab_columns WHERE table_name = :t AND column_name = :c",
-                         t=self.model._meta.table, c=f.column)._execute().rows
-            same = was and (was[0][0] == "Y") == f.null
-            alter = ["ALTER TABLE %s MODIFY (%s %s%s)" % (t, c, typ, "" if same else " NULL" if f.null else " NOT NULL")]
         if not isinstance(f, ForeignKey):
             return alter
         # its ON DELETE lives on the constraint: drop it, change the column, make it again as the model says
@@ -375,8 +332,6 @@ class RenameTable(Operation):
         d = db.dialect
         if d.name == "mysql":
             return ["RENAME TABLE %s TO %s" % (d.quote(self.old), d.quote(self.new))]
-        if d.name == "mssql":
-            return ["EXEC sp_rename N'%s', N'%s'" % (self.old.replace("'", "''"), self.new.replace("'", "''"))]
         return ["ALTER TABLE %s RENAME TO %s" % (d.quote(self.old), d.quote(self.new))]
 
     def state(self, state):
@@ -422,7 +377,7 @@ class DropIndex(Operation):
     def sql(self, db):
         d = db.dialect
         name = self.name or _ix_name("ux" if self.unique else "ix", self.table, *self.columns)
-        on = " ON %s" % d.quote(self.table) if d.name in ("mysql", "mssql") else ""
+        on = " ON %s" % d.quote(self.table) if d.name == "mysql" else ""
         return ["DROP INDEX %s%s" % (d.quote(name), on)]
 
     def state(self, state):
@@ -741,7 +696,7 @@ def _run(db, name, ops, up):
         db.execute_raw("PRAGMA foreign_keys = OFF")
         db.execute_raw("PRAGMA legacy_alter_table = ON")  # else the rebuild's RENAME fails on views of the table
     try:
-        with db.transaction() if d.name in ("postgresql", "sqlite", "mssql") else contextlib.nullcontext():
+        with db.transaction() if d.name in ("postgresql", "sqlite") else contextlib.nullcontext():
             for op in ops:  # one at a time: later operations see earlier changes
                 op.run(db)
             if d.name == "sqlite":
@@ -786,8 +741,8 @@ def _migration_lock(db):
 def upgrade(migrations, db, dry_run=False, to=None):
     """apply each migration not yet recorded, in order -> names applied (or, with dry_run, {name: [sql]}).
     migrations is a list of Migration or the path of a folder of migration files; `to` stops after that one.
-    Each migration runs in one transaction on PostgreSQL, SQLite and SQL Server (all-or-nothing). MySQL and
-    Oracle commit DDL immediately, so a failure there can leave a migration half-applied.
+    Each migration runs in one transaction on PostgreSQL and SQLite (all-or-nothing). MySQL commits DDL
+    immediately, so a failure there can leave a migration half-applied.
     Preconditions are checked when a migration is about to run; dry_run does not check them."""
     db = _db(db)
     migs = _load(migrations)

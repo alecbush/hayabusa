@@ -145,7 +145,7 @@ class Text(Field):
     def to_python(self, v):
         if v is None or type(v) is str:
             return v
-        return v.read() if hasattr(v, "read") else str(v)  # Oracle CLOB
+        return str(v)
 
     def clean(self, v):
         if not isinstance(v, str):
@@ -203,7 +203,7 @@ class Date(Field):
         if v is None or (type(v) is _dt.date):
             return v
         if isinstance(v, _dt.datetime):
-            return v.date()  # Oracle DATE comes back as datetime
+            return v.date()  # a datetime given for a date
         return _dt.date.fromisoformat(v)
 
     def clean(self, v):
@@ -827,22 +827,16 @@ def _insert(db, meta, objs):
         params = [dia.to_db(f, d.get(f.attr)) for f in fields]
         ph = [dia.param(i + 1) for i in range(len(params))]
         ret = dia.quote(pk.column)
-        if dia.name in ("postgresql", "sqlite", "mssql"):
+        if dia.supports_returning:  # PostgreSQL, SQLite
             sql = dia.concat_insert_returning(table, cols, ph, ret) if cols else dia.insert_default_values(table, ret)
             res = db._execute(sql, params)
             d[pk.attr] = pk.to_python(res.rows[0][0])
-        elif dia.name == "mysql":
+        else:  # MySQL: the new key is the cursor's lastrowid
             sql = ("INSERT INTO %s (%s) VALUES (%s)" % (table, ", ".join(cols), ", ".join(ph))) if cols else \
                 dia.insert_default_values(table, None)
             res = db._execute(sql, params)
             if d.get(pk.attr) is None:
                 d[pk.attr] = res.lastrowid
-        else:  # oracle: insert, then read the key back through ROWID
-            sql = "INSERT INTO %s (%s) VALUES (%s)" % (table, ", ".join(cols), ", ".join(ph))
-            res = db._execute(sql, params)
-            if d.get(pk.attr) is None:
-                d[pk.attr] = pk.to_python(db._execute("SELECT %s FROM %s WHERE ROWID = :1" % (ret, table),
-                                                     [res.lastrowid]).rows[0][0])
         d.pop("_dirty", None)
         d["_db"] = db
         d["_saved"] = True

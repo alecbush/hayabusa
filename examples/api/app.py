@@ -1,7 +1,7 @@
 """REST API on hayabusa.db models: authors and books with relations, filtering and pagination.
     DATABASE_URL=sqlite:///app.db python examples/api/app.py
     DATABASE_URL=postgresql://user:pass@localhost/app python examples/api/app.py
-    (mysql://..., mssql://..., oracle://... work too with their drivers installed)
+    (mysql://... works too, with PyMySQL installed)
 """
 import os
 from datetime import date, datetime

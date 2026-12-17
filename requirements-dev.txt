@@ -5,5 +5,4 @@ starlette    # bench/app_starlette.py, bench/st_chat.py
 uvicorn
 # The Python framework comparison has its own list: bench/python/requirements.txt
 psycopg[binary]>=3.2   # hayabusa.db on PostgreSQL: the Postgres test cases
-# Other optional database drivers for hayabusa.db (SQLite needs none):
-# pymysql  pyodbc  oracledb
+pymysql                # hayabusa.db on MySQL: the MySQL cases (HAYABUSA_TEST_MYSQL); SQLite needs no driver

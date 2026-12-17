@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Breaking
+
+- **Supported databases are PostgreSQL, MySQL/MariaDB and SQLite.** SQL Server (`mssql://`, `sqlserver://`) and Oracle (`oracle://`) are removed, with `MSSQLDialect`, `OracleDialect` and the `mssql` and `oracle` extras. Their URLs raise `ValueError: unsupported database URL scheme`. The three that remain are tested on every change (CI runs the database suite on MySQL 8.4).
+
 ### Security
 
 - **A multipart upload no longer holds a worker for seconds.** The `email` parser spent time on every line of the whole body: 10 MB of newlines took 3.9 s of CPU and held the interpreter lock, so every connection of the worker waited. The body is now split on its boundary, and only each part's header block is parsed: 0.1 s. `Content-Transfer-Encoding` on a part is no longer decoded (RFC 7578 forbids it; browsers never send it).
@@ -14,7 +18,6 @@
 - `save()` cannot be pointed at another row: setting the primary key of a saved object raises `AttributeError`.
 - `limit()` and `offset()` refuse negative numbers (`LIMIT -1` is no limit on SQLite and slipped past the guard on `delete()` and `update()`).
 - `join(how=)` takes `JOIN`, `INNER JOIN`, `LEFT JOIN` or `LEFT OUTER JOIN` only.
-- A SQL Server password or user name with `;`, `=` or `}` no longer breaks (or adds to) the ODBC connection string.
 - The GitHub Actions in the workflows are pinned to commit SHAs.
 - Chunked trailers are capped at 8 KB in total. Many small trailer lines sent slowly used to cost 30 s of CPU on one worker, because each read parsed them all again.
 - A multipart part with an unknown `charset` no longer answers 500.
@@ -23,9 +26,10 @@
 - Repeated `Cookie` headers, as some HTTP/2 proxies send them, are joined with `; `. They were joined with `, `, which merged two cookies into one value and broke the session cookie.
 - **A WebSocket message still arriving counts against `max_buffered` and gets `request_timeout`**, as an upload does. A client sending the start of a large frame and then one byte now and then kept about 1 MB per connection forever, outside the budget. Over the budget it is closed with 1013, past the time limit with 1008. The count is also no longer pushed below zero when such a connection drops.
 - A WebSocket message split into more than 1,024 fragments is refused (close code 1009). Empty fragments never counted toward `max_message`, so one client could make a worker's memory grow without end.
-- Database connections are encrypted when the server offers TLS: PostgreSQL's `sslmode` now defaults to `prefer` (was `disable`). MySQL takes `ssl=1`, `sslca=` or `ssl=insecure`; Oracle takes `ssl=1` (TCPS).
+- Database connections are encrypted when the server offers TLS: PostgreSQL's `sslmode` now defaults to `prefer` (was `disable`). MySQL takes `ssl=1`, `sslca=` or `ssl=insecure`.
 - `examples/chat`: sign-in hashes the password for unknown user names too, as its comment promised (the reply time told which names exist), and runs on the thread pool, so scrypt no longer stalls the worker.
 - `Schema.parse()` and `Schema.partial()` answer 422, not 500 with a traceback, when a schema that contains itself is sent nested very deep.
+- **A transaction left open cannot reach another request.** A `BEGIN` run by hand (`execute_raw("BEGIN")`, or on `db.connection()`) and never committed stayed open on the connection, so the next request that got it, on another thread with the shared pool or on the same thread, saw the uncommitted rows, waited on their locks, and could commit them. On PostgreSQL, SQLite and MySQL (PyMySQL) such a transaction is now rolled back when its connection goes back to the pool, and the statement raises `DbError`. The check reads the driver's transaction status: no round trip. [docs/database.md](docs/database.md) now shows per-request settings (`SET LOCAL`) for row-level security, which were already safe: 300 threads on 4 connections saw no row or setting of another.
 
 ### Changed
 
@@ -38,14 +42,14 @@
 - **A full thread pool no longer crashes the worker.** When every pool thread was busy for longer than `request_timeout`, the waiting `@threaded` request got 503 as designed, but once a thread reached it the worker raised `TypeError` and exited, dropping every request in flight on it. 200 concurrent 40-second upstream calls on 2 workers x 64 threads finished 2 of 200; now the 128 that had a thread finish and the other 72 get 503.
 - A fork no longer frees the database connections of the parent's other threads in the child. Freeing one (psycopg's `PQfinish`) ended the parent's session on the socket it still used. The child now keeps every inherited connection, unclosed, as it already kept the forking thread's.
 - A `Database` can be garbage collected: its fork hook held it, and its connections, forever.
-- A datetime column compared with a `date` (`Ev.at >= date(2024, 1, 2)`) no longer raises `AttributeError` on SQLite, MySQL and Oracle.
+- A datetime column compared with a `date` (`Ev.at >= date(2024, 1, 2)`) no longer raises `AttributeError` on SQLite and MySQL.
 - SQLite: a naive datetime compared with a `tz=True` column is read as UTC, as PostgreSQL reads it. `==` and `<=` used to find no row, because the stored text ends in `+00:00`.
 - SQLite: `AlterColumn` on a field that is no longer `unique` drops its unique index. The table rebuild used to make it again.
-- `AlterColumn` on an `AutoField` that became `big=True` widens it: MySQL got `INT` without `AUTO_INCREMENT` (inserts then failed), PostgreSQL and Oracle an unchanged type. SQL Server refuses it with a message (write it with `RunSQL`).
+- `AlterColumn` on an `AutoField` that became `big=True` widens it: MySQL got `INT` without `AUTO_INCREMENT` (inserts then failed), PostgreSQL an unchanged type.
 - `fn.avg()` of a Decimal column gives `Decimal("30")`, not `Decimal("3E+1")`, which reached JSON as `"3E+1"`.
 - `fn.sum()` of a Bool column gives the number of true rows, not `True`.
 - `limit(0)` is kept by `first()`, `one()`, `exists()` and `scalar()`; they used to read a row anyway.
-- SQLite: `contains()`, `startswith()` and `endswith()` match case, as on PostgreSQL and Oracle; the `i` variants still ignore it. On MySQL and SQL Server the column's collation decides (now documented).
+- SQLite: `contains()`, `startswith()` and `endswith()` match case, as on PostgreSQL; the `i` variants still ignore it. On MySQL the column's collation decides (now documented).
 - MySQL: a string column default with `\` is written as given; MySQL read the backslash as an escape.
 - **PostgreSQL: a transaction whose block caught a database error committed nothing, silently.** It now raises `DbError`.
 - **A connection lost inside a transaction** made the rest of the block run in autocommit on a new connection. Now every statement up to the end of the outermost block raises `Unavailable`. Errors whose text contains "closed" no longer count as a lost SQLite connection, and psycopg's own broken-connection flag counts on PostgreSQL.
@@ -54,27 +58,22 @@
 - `migrate()` reads and creates the tables under the migration lock (one SQLite transaction on SQLite), so servers that start together no longer crash with "already exists". Opening a new SQLite file from several processes at once no longer fails on setting WAL mode.
 - SQLite `AlterColumn` / `RebuildTable` refuses to run when the table has columns the model lacks, instead of deleting them, and keeps indexes made by `AddIndex` or `RunSQL`.
 - PostgreSQL `AlterColumn`: a shorter `max_length` is refused when values are longer, not cut down.
-- `AlterColumn` of a foreign key makes its `on_delete` what the model says, on every database (it was ignored on MySQL, SQL Server and Oracle).
+- `AlterColumn` of a foreign key makes its `on_delete` what the model says, on every database (it was ignored on MySQL).
 - SQLite: `migrate()` adds a unique column (as a column plus a unique index; `ADD COLUMN ... UNIQUE` is refused by SQLite), and `DropColumn` drops a unique, foreign key or indexed column (by rebuilding the table where SQLite refuses). Table rebuilds keep the `AUTOINCREMENT` counter, so keys of deleted rows are not handed out again.
 - **Windows: a worker could freeze inside `accept()`** when another worker took the connection first, until the master killed it and its clients were reset. Spawned workers (Windows) now accept under a shared lock, after checking that a connection is waiting; a lock that stays busy for 0.5 s (a worker killed holding it) is skipped for a minute, then tried again.
 - **Migrations run without `query_timeout`.** On MySQL a migration over 10 s (an index on a large table) was cut off by the client while the server finished it unrecorded, so every re-run failed; on the other databases it could never succeed.
 - `c.redirect()` percent-encodes non-ASCII characters (a path or query from the request gave a 500, or a raw Latin-1 byte).
 - `add()` and `set()` of a many-to-many relation no longer raise `Conflict` when another request linked the same pair at the same moment.
-- SQL Server: a `query_timeout` under 1 s is rounded up to 1 s; it used to turn the limit off.
 - MySQL with mysqlclient (not pymysql) gets no `query_timeout`: it could not be lifted for migrations, so a long one was again cut off and left unrecorded.
-- Oracle: date text that is not ISO 8601 raises `DbError`, not `ValueError`. A migration name ending in `\` no longer writes a file that does not compile.
-- `query_timeout` (default 10 s) now applies to MySQL, SQL Server and Oracle too, so a stuck query or a connection a firewall dropped no longer holds a thread forever. Set `query_timeout=0` for the old behaviour.
+- A migration name ending in `\` no longer writes a file that does not compile.
+- `query_timeout` (default 10 s) now applies to MySQL too, so a stuck query or a connection a firewall dropped no longer holds a thread forever. Set `query_timeout=0` for the old behaviour.
 - `diff()` and `hayabusa migrate check` report foreign key columns that have no constraint, as `"missing_foreign_keys"`.
 - `publish()` with a topic over 65,535 bytes raises `ValueError` at once, not `OverflowError` later on the loop. `ws.close()` no longer cuts a long reason inside a UTF-8 character.
 - **MySQL: foreign keys were never created.** MySQL before 9.0 parses `REFERENCES` written in a column definition and ignores it, so no row was checked and `on_delete` did nothing (MariaDB honours it). Tables and added columns now get a table-level `FOREIGN KEY`. Tables made on MySQL by earlier versions still have none: add them with `ALTER TABLE child ADD FOREIGN KEY (col) REFERENCES parent (id) ON DELETE ...` once orphan rows are fixed.
-- **SQL Server and Oracle stored a datetime in another time zone as if it were UTC** (`12:00+02:00` saved as `12:00` UTC), and filters compared it the same way. It is now converted to UTC first, as on MySQL.
 - SQLite table rebuilds (`AlterColumn`, `RebuildTable`, `DropColumn` of a unique or foreign key column) keep the table's triggers, which `DROP TABLE` used to delete silently, and work when a view uses the table (the rename failed with "error in view").
-- SQL Server `AlterColumn` keeps `DESC`, `INCLUDE` and the filter of the indexes it makes again.
 - The SQLite rebuild of `DropColumn` reads table definitions with `--` and `/* */` comments correctly.
 - `c.push()`: a `send()` racing a `close()` on another thread can no longer put data after the end of the response.
 - `upgrade(dry_run=True)`, `downgrade(dry_run=True)` and `hayabusa migrate check` no longer create the `orm_migrations` table.
-- SQL Server, found by running the test suite against it: `DATETIMEOFFSET` columns can be read; the migration lock no longer leaves `NOCOUNT` on (every row count read -1 afterwards); `count()` of a limited query works; `AlterColumn` of an indexed column drops and re-creates its indexes; `Model.upsert` with an explicit key works; `contains("[x]")` matches the brackets literally; `RESTRICT` is created as `NO ACTION`, which SQL Server knows.
-- Oracle, found the same way: datetimes keep their fraction of a second (they were bound as `DATE`); a date given as text in `where()` works; `AlterColumn` that keeps a column's nullability no longer fails with ORA-01451.
 - A database error is a `Conflict` only when the driver says it is a constraint violation (`IntegrityError`), not whenever its text mentions "constraint" or "unique".
 - With `max_connections`, a thread whose connection dropped inside `db.transaction()` reconnects in its own reserved place instead of waiting `pool_timeout` for itself.
 - `upgrade()` and `downgrade()` inside `db.transaction()` on SQLite raise: there SQLite cannot turn foreign keys off, and a table rebuild deleted the rows that referenced the table.
@@ -101,7 +100,7 @@
 ### Added
 
 - `c.push()`: a response the app writes to from any thread (`send()`, `close()`, `on_close`), for server-sent events and other long streams. It holds no pool thread while open, unlike a `c.stream()` generator.
-- `tests/test_db.py` runs its suite on MySQL, SQL Server and Oracle when `HAYABUSA_TEST_MYSQL`, `HAYABUSA_TEST_MSSQL` or `HAYABUSA_TEST_ORACLE` holds a database URL.
+- `tests/test_db.py` runs its suite on MySQL when `HAYABUSA_TEST_MYSQL` holds a database URL.
 
 ### Docs
 

@@ -8,7 +8,7 @@ Part of the hayabusa agent skill (see SKILL.md). Generated from the source and c
 from hayabusa.db import Database, Model, col, ref, many, fn, sql, ident    # every name below is in hayabusa.db
 ```
 
-`hayabusa.db` supports SQLite (stdlib `sqlite3`), PostgreSQL (`psycopg` 3), MySQL/MariaDB (`pymysql`, or `mysqlclient` as a fallback), SQL Server (`pyodbc`) and Oracle (`oracledb`). Only the driver for the URL scheme you use is imported, and only when the first connection opens. Every value goes to the database as a bound parameter. Identifiers come from model definitions, or are checked and quoted.
+`hayabusa.db` supports SQLite (stdlib `sqlite3`), PostgreSQL (`psycopg` 3), and MySQL/MariaDB (`pymysql`, or `mysqlclient` as a fallback). These three are the supported databases; there is no SQL Server or Oracle support. Only the driver for the URL scheme you use is imported, and only when the first connection opens. Every value goes to the database as a bound parameter. Identifiers come from model definitions, or are checked and quoted.
 
 The whole surface, in one place:
 
@@ -73,8 +73,6 @@ The `Database` object holds a URL, a dialect and one connection per thread. Crea
 | SQLite, in memory | `sqlite://` or `sqlite:///:memory:` (a separate, empty database for each thread) | stdlib |
 | PostgreSQL | `postgresql://user:pass@host:5432/dbname?sslmode=verify-full`, or the scheme `postgres://` | `psycopg` 3 |
 | MySQL / MariaDB | `mysql://user:pass@host:3306/dbname`, or the scheme `mariadb://` | `pymysql`, else `MySQLdb` |
-| SQL Server | `mssql://user:pass@host:1433/dbname`, or the scheme `sqlserver://` | `pyodbc` |
-| Oracle | `oracle://user:pass@host:1521/service_name` | `oracledb` |
 
 - A `+driver` suffix on the scheme is ignored: `postgresql+psycopg://...` means `postgresql`.
 - An unknown scheme raises `ValueError` in `Database()`, naming the supported ones.
@@ -82,12 +80,10 @@ The `Database` object holds a URL, a dialect and one connection per thread. Crea
 - Defaults when a part is missing:
   - PostgreSQL: host `127.0.0.1`, port 5432, user `postgres`, database `postgres`.
   - MySQL: host `127.0.0.1`, port 3306, charset `utf8mb4`.
-  - SQL Server: port 1433.
-  - Oracle: port 1521. The DSN is `host:port/service_name`.
 - Each new connection is set up as follows:
   - PostgreSQL: autocommit on, session time zone UTC, `statement_timeout` from `query_timeout`, and TCP keepalives on.
   - SQLite: `PRAGMA foreign_keys = ON`, and `PRAGMA journal_mode` as the table below describes. The `sqlite3` connection uses `isolation_level=None`.
-  - MySQL, SQL Server and Oracle: autocommit off. `hayabusa.db` commits after each statement that runs outside `transaction()`.
+  - MySQL: autocommit off. `hayabusa.db` commits after each statement that runs outside `transaction()`.
 
 #### Options
 
@@ -99,15 +95,11 @@ You can give options as URL query parameters (`?max_connections=10`) or as keywo
 | `pool_timeout` | all | `5` | Seconds to wait for a free connection when all `max_connections` are in use. When the wait runs out, `Unavailable("no free database connection after 5 s (max_connections=N)")` is raised. |
 | `timeout` | SQLite | `5` | The `sqlite3` busy timeout, in seconds: how long a statement waits for a lock that another connection holds. |
 | `journal_mode` | SQLite | `"wal"` | `"wal"` sets `PRAGMA journal_mode = WAL`. Any other non-empty value sets `DELETE`. A falsy value, given as a keyword argument (`journal_mode=""`), leaves the journal mode unchanged. In-memory databases are never changed. |
-| `connect_timeout` | PostgreSQL, MySQL, SQL Server | `5` | Connect timeout in seconds. On PostgreSQL it is rounded and raised to at least 2. On SQL Server it is passed to `pyodbc` as `timeout`. Oracle ignores it. |
-| `query_timeout` | PostgreSQL, MySQL, SQL Server, Oracle | `10` | A statement that runs longer than this many seconds fails. `0` disables the limit. Migrations (`migrate()`, `upgrade()`, `downgrade()`) run without it. PostgreSQL: `statement_timeout`, and the same value sets the TCP keepalive idle time. MySQL: pymysql's `read_timeout` and `write_timeout` (whole seconds, at least 1); mysqlclient gets no limit. SQL Server: the pyodbc connection `timeout` (whole seconds, at least 1). Oracle: `call_timeout`. |
+| `connect_timeout` | PostgreSQL, MySQL | `5` | Connect timeout in seconds. On PostgreSQL it is rounded and raised to at least 2. |
+| `query_timeout` | PostgreSQL, MySQL | `10` | A statement that runs longer than this many seconds fails. `0` disables the limit. Migrations (`migrate()`, `upgrade()`, `downgrade()`) run without it. PostgreSQL: `statement_timeout`, and the same value sets the TCP keepalive idle time. MySQL: pymysql's `read_timeout` and `write_timeout` (whole seconds, at least 1); mysqlclient gets no limit. |
 | `sslmode` | PostgreSQL | `"prefer"` | Passed to libpq: `disable`, `prefer`, `require`, `verify-ca`, `verify-full`, and so on. `prefer` encrypts when the server offers TLS, without checking its certificate. |
 | `ssl`, `sslca` | MySQL | off | `ssl=1`: TLS checked against the system CAs (certificate and host name). `sslca=<file>`: checked against that CA. `ssl=insecure`: TLS, no checks. pymysql only. |
-| `ssl` | Oracle | off | `ssl=1`: connect over TCPS. |
 | `sslrootcert` | PostgreSQL | `"system"` with `verify-full`, otherwise unset | A CA file to check the server certificate against. |
-| `driver` | SQL Server | `"ODBC Driver 18 for SQL Server"` | The ODBC driver name. |
-| `encrypt` | SQL Server | `"yes"` | The ODBC `Encrypt` setting. |
-| `trust_server_certificate` | SQL Server | `"no"` | The ODBC `TrustServerCertificate` setting. |
 
 There are no options for isolation level, statement caching or retries.
 
@@ -124,9 +116,9 @@ assert pg.scheme == "postgresql" and pg.options["max_connections"] == "10"   # n
 | Attribute | Value |
 |---|---|
 | `url` | The URL string as given. |
-| `scheme` | The normalized scheme: `"sqlite"`, `"postgresql"`, `"postgres"`, `"mysql"`, `"mariadb"`, `"mssql"`, `"sqlserver"` or `"oracle"`. |
+| `scheme` | The normalized scheme: `"sqlite"`, `"postgresql"`, `"postgres"`, `"mysql"` or `"mariadb"`. |
 | `options` | A dict of the query parameters merged with the keyword arguments. |
-| `dialect.name` | `"sqlite"`, `"postgresql"`, `"mysql"`, `"mssql"` or `"oracle"`. |
+| `dialect.name` | `"sqlite"`, `"postgresql"` or `"mysql"`. |
 | `models` | A list of the models passed to `bind()`, in order, without duplicates. |
 
 #### `db.bind(*models) -> None`
@@ -154,7 +146,7 @@ Parameters use `:name` on every database:
 - `ident("name")` or `ident("table.column")` inserts a checked, quoted identifier. Use it when a table or column name comes from a variable. A string that is not a name raises `ValueError`.
 - A `sql(...)` fragment or a model column (`Book.title`) as a parameter is inserted as SQL.
 - A `:name` without a value, or a value without a `:name`, raises `ValueError`.
-- `:name` inside quotes, PostgreSQL `::casts` and Oracle `:1` are left alone.
+- `:name` inside quotes and PostgreSQL `::casts` are left alone.
 - `text` may be a dict keyed by `db.dialect.name` with `"*"` as the fallback; no matching key raises `ValueError`.
 - Two result columns with the same name raise `ValueError`: alias them.
 - Result values are the driver's (on SQLite, dates are text and decimals are numbers) unless `.as_(Model)` is used.
@@ -201,10 +193,12 @@ with db.transaction() as tx:     # tx is db
 - Blocks nest. An inner block uses a savepoint, so an exception that leaves the inner block undoes only the inner block's work.
 - A transaction belongs to the current thread and its connection. Other threads are not inside it.
 - Outside a transaction block, every statement commits on its own (autocommit).
-- PostgreSQL and SQLite get an explicit `BEGIN`. On SQLite this is a deferred `BEGIN`. The other databases use the driver's implicit transaction.
-- MySQL and Oracle commit DDL immediately, even inside a transaction block.
+- PostgreSQL and SQLite get an explicit `BEGIN`. On SQLite this is `BEGIN IMMEDIATE`, so a block that reads and then writes waits for the write lock instead of failing. The other databases use the driver's implicit transaction.
+- MySQL commits DDL immediately, even inside a transaction block.
 - `transaction()` returns a `contextlib` context manager, so `@db.transaction()` also works as a decorator: each call of the function then runs in its own transaction.
 - There is no `atomic` and no isolation-level argument. For a different isolation level, run `db.sql("SET TRANSACTION ...").run()` first thing inside the block on databases that support it.
+- Begin transactions only with `transaction()`. A `BEGIN` run by hand (`execute_raw`, `db.connection()`), or on MySQL a write not committed, that is still open when the connection goes back to the pool is rolled back, and the statement raises `DbError`. The MySQL check needs `pymysql`; with `mysqlclient`, commit inside the `db.connection()` block.
+- Per-request settings (PostgreSQL row-level security, `search_path` per tenant): `SET LOCAL` / `set_config(name, value, true)` inside `transaction()`. The block keeps its connection, so the value never reaches another request. Never set them for the whole session outside a block: the next request on that connection sees them.
 
 ```python
 try:
@@ -284,18 +278,18 @@ class Review(Model):
 
 Column types per database:
 
-| Annotation | SQLite | PostgreSQL | MySQL | SQL Server | Oracle |
-|---|---|---|---|---|---|
-| `int` / with `big=True` | `INTEGER` | `INTEGER` / `BIGINT` | `INT` / `BIGINT` | `INT` / `BIGINT` | `NUMBER(10)` / `NUMBER(19)` |
-| `float` | `REAL` | `DOUBLE PRECISION` | `DOUBLE` | `FLOAT` | `BINARY_DOUBLE` |
-| `Decimal` | `DECIMAL(m,p)` | `NUMERIC(m,p)` | `DECIMAL(m,p)` | `DECIMAL(m,p)` | `NUMBER(m,p)` |
-| `str` | `VARCHAR(n)` / `TEXT` | `VARCHAR(n)` / `TEXT` | `VARCHAR(n)` / `LONGTEXT` | `NVARCHAR(n)` / `NVARCHAR(MAX)` | `VARCHAR2(n CHAR)` / `CLOB` |
-| `bool` | `INTEGER` | `BOOLEAN` | `TINYINT(1)` | `BIT` | `NUMBER(1)` |
-| `datetime` | ISO text | `TIMESTAMPTZ` | `DATETIME(6)`, in UTC | `DATETIMEOFFSET` | `TIMESTAMP WITH TIME ZONE` |
-| `date` / `time` | ISO text | `DATE` / `TIME` | `DATE` / `TIME(6)` | `DATE` / `TIME` | `DATE` / `VARCHAR2(18)` |
-| JSON | `TEXT` | `JSONB` | `JSON` | `NVARCHAR(MAX)` | `CLOB` |
-| `bytes` | `BLOB` | `BYTEA` | `LONGBLOB` | `VARBINARY(MAX)` | `BLOB` |
-| `UUID` | `TEXT` | `UUID` | `CHAR(36)` | `UNIQUEIDENTIFIER` | `VARCHAR2(36)` |
+| Annotation | SQLite | PostgreSQL | MySQL |
+|---|---|---|---|
+| `int` / with `big=True` | `INTEGER` | `INTEGER` / `BIGINT` | `INT` / `BIGINT` |
+| `float` | `REAL` | `DOUBLE PRECISION` | `DOUBLE` |
+| `Decimal` | `DECIMAL(m,p)` | `NUMERIC(m,p)` | `DECIMAL(m,p)` |
+| `str` | `VARCHAR(n)` / `TEXT` | `VARCHAR(n)` / `TEXT` | `VARCHAR(n)` / `LONGTEXT` |
+| `bool` | `INTEGER` | `BOOLEAN` | `TINYINT(1)` |
+| `datetime` | ISO text | `TIMESTAMPTZ` | `DATETIME(6)`, in UTC |
+| `date` / `time` | ISO text | `DATE` / `TIME` | `DATE` / `TIME(6)` |
+| JSON | `TEXT` | `JSONB` | `JSON` |
+| `bytes` | `BLOB` | `BYTEA` | `LONGBLOB` |
+| `UUID` | `TEXT` | `UUID` | `CHAR(36)` |
 
 #### Class methods
 
@@ -351,7 +345,7 @@ except Book.NotFound as e:
 - `conflict`: column objects or names. They must be the primary key, a `unique` column or one `__unique_together__` group; otherwise `ValueError` before any SQL.
 - `update=None`: on a match, set every given field but the conflict columns. `update=[Author.name]`: only these. `update=()`: change nothing and return the existing row (this replaces `get_or_create`).
 - `auto_now` columns are set on a match; `auto_now_add` only on insert.
-- SQL: PostgreSQL and SQLite `INSERT ... ON CONFLICT (cols) DO UPDATE / DO NOTHING`; MySQL `INSERT ... ON DUPLICATE KEY UPDATE` (matches on any unique key of the table); SQL Server and Oracle `MERGE`.
+- SQL: PostgreSQL and SQLite `INSERT ... ON CONFLICT (cols) DO UPDATE / DO NOTHING`; MySQL `INSERT ... ON DUPLICATE KEY UPDATE` (matches on any unique key of the table).
 
 ```python
 a = Author.upsert({"email": "ann@example.com", "name": "Ann B."}, conflict=[Author.email])
@@ -369,7 +363,7 @@ except ValueError as e:
 
 | Function | Behavior |
 |---|---|
-| `migrate(models, db=None, dry_run=False) -> list[str]` | Creates missing tables, adds missing columns and adds their indexes. Link tables of `ManyToMany` fields are included. Tables are created in foreign-key order (a cycle raises `ValueError`). It never drops, renames or alters anything. Adding a `NOT NULL` column to an existing table needs a constant default, or it raises `ValueError`. It returns the SQL statements, and runs them unless `dry_run`. They run in one transaction on PostgreSQL, SQLite and SQL Server. `db` defaults to the database the first model is bound to. Calling it with no models and no `db` raises `RuntimeError`. It is safe to run on every start. |
+| `migrate(models, db=None, dry_run=False) -> list[str]` | Creates missing tables, adds missing columns and adds their indexes. Link tables of `ManyToMany` fields are included. Tables are created in foreign-key order (a cycle raises `ValueError`). It never drops, renames or alters anything. Adding a `NOT NULL` column to an existing table needs a constant default, or it raises `ValueError`. It returns the SQL statements, and runs them unless `dry_run`. They run in one transaction on PostgreSQL and SQLite. `db` defaults to the database the first model is bound to. Calling it with no models and no `db` raises `RuntimeError`. It is safe to run on every start. |
 | `diff(models, db=None) -> dict` | Returns `{"missing_tables": [table, ...], "missing_columns": {table: [col, ...]}, "extra_columns": {table: [col, ...]}}`, plus `"missing_foreign_keys": {table: [col, ...]}` only when a foreign key column has no constraint in the database. It reports only and changes nothing. |
 | `drop_tables(models, db=None) -> None` | Drops the tables that exist, dependents first. It destroys data and is meant for tests. |
 | `create_table_sql(model, dialect, table=None) -> list[str]` | Returns the `CREATE TABLE` and `CREATE INDEX` statements for a model. Pass `db.dialect`. |
@@ -465,7 +459,7 @@ except ValueError as e:
 | `c.in_(query.select(one_column))` | `IN (SELECT ...)` |
 | `c.between(a, b)` | `BETWEEN`, inclusive |
 | `c.is_null()` | `IS NULL` |
-| `c.contains(s)`, `c.startswith(s)`, `c.endswith(s)` | `LIKE`; `%` and `_` in `s` are literal. Case-sensitive on PostgreSQL, SQLite, Oracle; collation decides on MySQL, SQL Server |
+| `c.contains(s)`, `c.startswith(s)`, `c.endswith(s)` | `LIKE`; `%` and `_` in `s` are literal. Case-sensitive on PostgreSQL, SQLite; collation decides on MySQL |
 | `c.icontains(s)`, `c.istartswith(s)`, `c.iendswith(s)`, `c.iexact(s)` | case-insensitive |
 | `a & b`, `a \| b`, `~a` | `AND`, `OR`, `NOT` |
 | `c + v`, `c - v`, `c * v`, `c / v` | arithmetic; `v` may be a column |
@@ -703,8 +697,8 @@ Every operation takes a model class or an `table(...)`. Where noted, it also tak
 | Operation | Effect |
 |---|---|
 | `CreateTables(*models)` | Does what `migrate()` does for these models: creates missing tables and adds missing columns and indexes. |
-| `RenameColumn(model_or_table, old, new)` | Renames a column and keeps its data. On SQL Server it uses `sp_rename`. |
-| `DropColumn(model_or_table, column)` | Drops the column, and its `ix_` index first on SQLite and SQL Server. **This destroys the column's data.** |
+| `RenameColumn(model_or_table, old, new)` | Renames a column and keeps its data. |
+| `DropColumn(model_or_table, column)` | Drops the column, and its `ix_` index first on SQLite. **This destroys the column's data.** |
 | `AlterColumn(model, field_name)` | Sets the column's type and nullability to match the field. On SQLite it runs `RebuildTable(model)`. |
 | `RenameTable(old, new)` | Renames a table. Both arguments take a model, a `table()` or a name. |
 | `DropTable(model_or_table)` | **Destroys the table and its data.** |
@@ -748,9 +742,9 @@ When a precondition is false, `on_fail` decides what happens:
 
 How migrations run:
 
-- **Atomicity:** each migration runs in its own transaction on PostgreSQL, SQLite and SQL Server, so it applies fully or not at all. On MySQL and Oracle, DDL commits immediately, so a failure can leave a migration half applied.
+- **Atomicity:** each migration runs in its own transaction on PostgreSQL and SQLite, so it applies fully or not at all. On MySQL, DDL commits immediately, so a failure can leave a migration half applied.
 - **SQLite and foreign keys:** foreign-key enforcement is turned off while a migration runs, so that table rebuilds do not cascade. `PRAGMA foreign_key_check` runs at the end. A violation raises `Conflict` and rolls the migration back.
-- **Locking:** PostgreSQL (advisory lock), MySQL (`GET_LOCK`) and SQL Server (`sp_getapplock`) take a lock, so processes that migrate at the same time take turns. SQLite and Oracle have no lock: run migrations from one process there.
+- **Locking:** PostgreSQL (advisory lock) and MySQL (`GET_LOCK`) take a lock, so processes that migrate at the same time take turns. SQLite has no lock: run migrations from one process there.
 
 ```python
 import os

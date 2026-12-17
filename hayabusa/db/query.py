@@ -417,7 +417,7 @@ class Query(typing.Generic[T]):
         for name in names:
             groups = {o.pk: [] for o in objs}
             keys = list(groups)
-            for i in range(0, len(keys), 1000):  # (SQL Server takes 2100 parameters, SQLite 32766)
+            for i in range(0, len(keys), 1000):  # (bounded parameter lists: SQLite takes 32766)
                 part = keys[i:i + 1000]
                 if name in meta.reverse:  # one query for all children
                     rf = meta.reverse[name]
@@ -588,11 +588,8 @@ class Query(typing.Generic[T]):
         fields = [f for f in meta.fields if not (isinstance(f, AutoField) and d.get(f.attr) is None)]
         sql = dia.upsert(q(meta.table), [q(f.column) for f in fields], [dia.param(i + 1) for i in range(len(fields))],
                          [q(f.column) for f in on], [q(f.column) for f in upd])
-        if dia.name == "mssql" and any(isinstance(f, AutoField) for f in fields):  # an IDENTITY value given
-            sql = ("SET IDENTITY_INSERT {t} ON; BEGIN TRY {m} END TRY BEGIN CATCH SET IDENTITY_INSERT {t} OFF; THROW; "
-                   "END CATCH; SET IDENTITY_INSERT {t} OFF;").format(t=q(meta.table), m=sql)
         db._execute(sql, [dia.to_db(f, d.get(f.attr)) for f in fields])
-        # read it back: only this is the same on every database (RETURNING, OUTPUT and lastrowid all differ)
+        # read it back: only this is the same on every database (RETURNING and lastrowid differ)
         return Query(model, self._dbobj).where(*(Cmp("=", f.col, d[f.attr]) for f in on)).one()
 
     def _stored(self, row):

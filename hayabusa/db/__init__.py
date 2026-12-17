@@ -1,9 +1,9 @@
-"""hayabusa.db: databases and models for hayabusa, on PostgreSQL, MySQL/MariaDB, SQLite, SQL Server and Oracle.
+"""hayabusa.db: databases and models for hayabusa, on PostgreSQL, MySQL/MariaDB and SQLite.
 
     from datetime import date, datetime
     from decimal import Decimal
     from hayabusa.db import Database, Model, col, ref, many, fn, sql, migrate
-    db = Database("postgresql://user:pass@localhost/app")    # or sqlite:///app.db, mysql://..., mssql://..., oracle://...
+    db = Database("postgresql://user:pass@localhost/app")    # or sqlite:///app.db, mysql://...
 
     class Author(Model):
         name: str = col(max_length=100)
@@ -36,12 +36,12 @@
         ...
 
 Drivers: SQLite uses the stdlib sqlite3. PostgreSQL needs psycopg 3, MySQL/MariaDB needs PyMySQL
-(or mysqlclient), SQL Server needs pyodbc, Oracle needs python-oracledb. Identifiers only ever come from
+(or mysqlclient). Identifiers only ever come from
 model definitions or are checked and quoted; every value is sent as a bound parameter.
 """
 # flake8: noqa: F401
 from .errors import Conflict, DbError, MultipleFound, NotFound, NotLoaded, PreconditionFailed, Unavailable, ValidationError
-from .dialects import Dialect, MSSQLDialect, MySQLDialect, OracleDialect, PostgresDialect, SQLiteDialect
+from .dialects import Dialect, MySQLDialect, PostgresDialect, SQLiteDialect
 from .pool import Database, Result
 # the field classes are what annotations become; migration files name them (db.Text(max_length=200))
 from .model import (

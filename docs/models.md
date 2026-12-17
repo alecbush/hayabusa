@@ -122,22 +122,20 @@ There are no `choices`, `blank` or `validators` options. Check allowed values be
 
 Column types per database:
 
-| Annotation | SQLite | PostgreSQL | MySQL | SQL Server | Oracle |
-|---|---|---|---|---|---|
-| `int` / `int` with `big=True` | `INTEGER` | `INTEGER` / `BIGINT` | `INT` / `BIGINT` | `INT` / `BIGINT` | `NUMBER(10)` / `NUMBER(19)` |
-| `float` | `REAL` | `DOUBLE PRECISION` | `DOUBLE` | `FLOAT` | `BINARY_DOUBLE` |
-| `Decimal` | `DECIMAL(m,p)` | `NUMERIC(m,p)` | `DECIMAL(m,p)` | `DECIMAL(m,p)` | `NUMBER(m,p)` |
-| `str` | `VARCHAR(n)` / `TEXT` | `VARCHAR(n)` / `TEXT` | `VARCHAR(n)` / `LONGTEXT` | `NVARCHAR(n)` / `NVARCHAR(MAX)` | `VARCHAR2(n CHAR)` / `CLOB` |
-| `bool` | `INTEGER` | `BOOLEAN` | `TINYINT(1)` | `BIT` | `NUMBER(1)` |
-| `datetime` | ISO text | `TIMESTAMPTZ` | `DATETIME(6)`, in UTC | `DATETIMEOFFSET` | `TIMESTAMP WITH TIME ZONE` |
-| `date` / `time` | ISO text | `DATE` / `TIME` | `DATE` / `TIME(6)` | `DATE` / `TIME` | `DATE` / `VARCHAR2(18)` |
-| `dict`, `list`, `Any` | `TEXT` | `JSONB` | `dict`, `list`, `Any` | `NVARCHAR(MAX)` | `CLOB` |
-| `bytes` | `BLOB` | `BYTEA` | `LONGBLOB` | `VARBINARY(MAX)` | `BLOB` |
-| `UUID` | `TEXT` | `UUID` | `CHAR(36)` | `UNIQUEIDENTIFIER` | `VARCHAR2(36)` |
+| Annotation | SQLite | PostgreSQL | MySQL |
+|---|---|---|---|
+| `int` / `int` with `big=True` | `INTEGER` | `INTEGER` / `BIGINT` | `INT` / `BIGINT` |
+| `float` | `REAL` | `DOUBLE PRECISION` | `DOUBLE` |
+| `Decimal` | `DECIMAL(m,p)` | `NUMERIC(m,p)` | `DECIMAL(m,p)` |
+| `str` | `VARCHAR(n)` / `TEXT` | `VARCHAR(n)` / `TEXT` | `VARCHAR(n)` / `LONGTEXT` |
+| `bool` | `INTEGER` | `BOOLEAN` | `TINYINT(1)` |
+| `datetime` | ISO text | `TIMESTAMPTZ` | `DATETIME(6)`, in UTC |
+| `date` / `time` | ISO text | `DATE` / `TIME` | `DATE` / `TIME(6)` |
+| `dict`, `list`, `Any` | `TEXT` | `JSONB` | `JSON` |
+| `bytes` | `BLOB` | `BYTEA` | `LONGBLOB` |
+| `UUID` | `TEXT` | `UUID` | `CHAR(36)` |
 
-A `str` without `max_length` that is unique or indexed gets a length where the database needs one: 255 on MySQL, 450 on SQL Server, 4000 on Oracle.
-
-On Oracle a `str` without `max_length` (and not unique or indexed) is a `CLOB`. Oracle cannot compare a `CLOB` with `=` or in `distinct()`: give a column you filter on a `max_length`.
+A `str` without `max_length` that is unique or indexed gets a length where the database needs one: 255 on MySQL.
 
 ## Creating tables
 
@@ -300,7 +298,7 @@ Book.where(author=ann, title="Go")                              # name=value: eq
 | `c.in_(values)` | `IN (...)`. An empty list matches nothing. A `select()` query of one column gives a subquery. |
 | `c.between(a, b)` | `BETWEEN a AND b`, both ends included |
 | `c.is_null()`, `~c.is_null()` | `IS NULL`, `IS NOT NULL` |
-| `c.contains(s)`, `c.startswith(s)`, `c.endswith(s)` | `LIKE`, with `%` and `_` in `s` taken literally. Case-sensitive on PostgreSQL, SQLite and Oracle; on MySQL and SQL Server the column's collation decides, and their default ones ignore case |
+| `c.contains(s)`, `c.startswith(s)`, `c.endswith(s)` | `LIKE`, with `%` and `_` in `s` taken literally. Case-sensitive on PostgreSQL and SQLite; on MySQL the column's collation decides, and its default ones ignore case |
 | `c.icontains(s)`, `c.istartswith(s)`, `c.iendswith(s)`, `c.iexact(s)` | the same, ignoring case |
 | `a & b`, `a \| b`, `~a` | `AND`, `OR`, `NOT` |
 | `c + v`, `c - v`, `c * v`, `c / v` | arithmetic, in conditions and in `update()` |

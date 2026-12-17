@@ -1,20 +1,21 @@
 """Database: connections (max_connections per process, or one per thread), execution, transactions"""
 import contextlib
-import datetime
 import functools
+import logging
 import os
 import re
-import struct
+import sys
 import threading
 import time
 import typing
 import weakref
 from urllib.parse import parse_qsl, unquote, urlsplit
 
-from .dialects import MSSQLDialect, MySQLDialect, OracleDialect, PostgresDialect, SQLiteDialect
+from .dialects import MySQLDialect, PostgresDialect, SQLiteDialect
 from .errors import Conflict, DbError, Unavailable
 
 FAIL_FAST_SECONDS = 2.0  # after a failed connect, fail at once for this long instead of waiting again
+log = logging.getLogger("hayabusa")
 MAX_CONNECTIONS = 32  # default max_connections per process for server databases: see docs/database.md
 
 
@@ -77,9 +78,11 @@ class Database:
             os.register_at_fork(before=_weak_hook(self, "_before_fork"), after_in_parent=_weak_hook(self, "_after_fork"),
                                 after_in_child=_weak_hook(self, "_forget"))
         self._u = u
+        # -> True while a transaction is open on a connection: read from the driver, no round trip
+        self._in_tx = (_pg_in_tx if self.scheme in ("postgresql", "postgres") else
+                       _sqlite_in_tx if self.scheme == "sqlite" else _mysql_in_tx)
         dialects = {"postgresql": PostgresDialect, "postgres": PostgresDialect, "sqlite": SQLiteDialect,
-                    "mysql": MySQLDialect, "mariadb": MySQLDialect, "mssql": MSSQLDialect,
-                    "sqlserver": MSSQLDialect, "oracle": OracleDialect}
+                    "mysql": MySQLDialect, "mariadb": MySQLDialect}
         if self.scheme not in dialects:
             raise ValueError("unsupported database URL scheme %r: use %s" % (self.scheme, ", ".join(sorted(dialects))))
         self.dialect = dialects[self.scheme]()
@@ -145,24 +148,6 @@ class Database:
             return mod.connect(host=u.hostname or "127.0.0.1", port=u.port or 3306, user=user, password=pw or "",
                                database=dbname, charset="utf8mb4", autocommit=False,
                                connect_timeout=int(o.get("connect_timeout", 5)), **kw)
-        if self.scheme in ("mssql", "sqlserver"):
-            import pyodbc
-            drv = o.get("driver", "ODBC Driver 18 for SQL Server")
-            cs = "DRIVER={%s};SERVER=%s,%d;DATABASE=%s;UID=%s;PWD=%s;Encrypt=%s;TrustServerCertificate=%s" % (
-                drv, u.hostname or "127.0.0.1", u.port or 1433, _odbc(dbname), _odbc(user), _odbc(pw or ""),
-                o.get("encrypt", "yes"), o.get("trust_server_certificate", "no"))
-            c = pyodbc.connect(cs, autocommit=False, timeout=int(o.get("connect_timeout", 5)))
-            c.add_output_converter(-155, _datetimeoffset)  # pyodbc cannot read DATETIMEOFFSET by itself
-            c.timeout = max(1, round(qt)) if qt else 0  # per statement, whole seconds (0 = no limit)
-            return c
-        if self.scheme == "oracle":
-            import oracledb
-            proto = "tcps" if o.get("ssl", "") in ("1", "true", "yes", "on") else "tcp"
-            c = oracledb.connect(user=user, password=pw, dsn="%s://%s:%d/%s" % (proto, u.hostname or "127.0.0.1",
-                                                                                u.port or 1521, dbname))
-            c.call_timeout = int(qt * 1000)  # milliseconds; a round trip that takes longer fails (0 = no limit)
-            c.inputtypehandler = _oracle_input  # (a datetime is bound as DATE otherwise: its fraction of a second lost)
-            return c
         raise ValueError("unsupported database URL scheme %r" % self.scheme)
 
     def _before_fork(self):
@@ -220,6 +205,7 @@ class Database:
                     h.c = None
                 c = h.c = self._connect()
                 tl.depth = 0
+            h.busy += 1
             return c
         if tl.depth and h.c is not None and getattr(h.c, "broken", False):
             tl.lost = True
@@ -282,14 +268,24 @@ class Database:
         return h.c
 
     def _release(self):
-        if self._max:
-            h = self._tl.h
-            h.busy -= 1
-            if not h.busy:
+        h = self._tl.h
+        h.busy -= 1
+        if not h.busy:
+            # the connection goes back to the pool (or to this thread's next request): a transaction begun by hand
+            # and left open would carry its uncommitted rows and its locks to whoever uses it next
+            left_open = h.c is not None and self._in_tx(h.c)
+            if left_open:
+                with contextlib.suppress(Exception):
+                    h.c.rollback()
+            if self._max:
                 h.free.append(True)  # before reading _waiters: a thread that starts waiting later sees the token
                 if self._waiters:
                     with self._cv:
                         self._cv.notify()
+            if left_open:
+                if sys.exc_info()[1] is None:
+                    raise DbError(_LEFT_OPEN)
+                log.warning(_LEFT_OPEN)  # (an error is already on its way: don't replace it)
 
     @contextlib.contextmanager
     def _pin(self):
@@ -303,7 +299,7 @@ class Database:
     @contextlib.contextmanager
     def _no_query_timeout(self):
         """run the block without query_timeout, on this thread's pinned connection. For migrations: building an
-        index or rewriting a large table takes minutes, and on MySQL and Oracle a statement the client gives up
+        index or rewriting a large table takes minutes, and on MySQL a statement the client gives up
         on still finishes on the server, so the change would be made but not recorded."""
         qt = float(self.options.get("query_timeout", 10))
         if not qt or self.scheme == "sqlite" or getattr(self._tl, "unlimited", False):  # (nested: the outer one restores)
@@ -345,7 +341,7 @@ class Database:
     @property
     def _explicit_tx(self):
         """Postgres and SQLite run in autocommit mode and get explicit BEGIN/COMMIT; DB-API drivers
-        for MySQL, SQL Server and Oracle keep an implicit transaction that we commit per statement."""
+        for MySQL keep an implicit transaction that we commit per statement."""
         return self.scheme in ("postgresql", "postgres", "sqlite")
 
     def _execute(self, sql, params=()):
@@ -364,7 +360,7 @@ class Database:
                 if pr is not None:  # psycopg: its description builds a Column object per column on every access
                     names = [pr.fname(i).decode() for i in range(pr.nfields)]
                 else:
-                    names = [d[0].lower() if self.scheme == "oracle" else d[0] for d in cur.description or ()]
+                    names = [d[0] for d in cur.description or ()]
                 rows = [list(r) for r in cur.fetchall()] if names else []
                 res = Result(names, rows, cur.rowcount, getattr(cur, "lastrowid", None))
             except Exception as e:
@@ -384,8 +380,7 @@ class Database:
         if getattr(tl, "depth", 0) == 0 and not self._explicit_tx:
             with contextlib.suppress(Exception):
                 c.rollback()
-        lost = (_is_disconnect(e) or getattr(c, "broken", False) or getattr(c, "closed", False) is True  # (psycopg's flags)
-                or not _healthy(c))  # oracledb: a call_timeout closes the connection with a plain DatabaseError
+        lost = _is_disconnect(e) or getattr(c, "broken", False) or getattr(c, "closed", False) is True  # (psycopg's flags)
         if self.scheme != "sqlite" and lost:  # (SQLite has no connection to lose; its texts mislead)
             if getattr(tl, "depth", 0):
                 tl.lost = True  # the rest of the block must fail, not run in autocommit on a new connection
@@ -467,7 +462,7 @@ class Database:
     def connection(self):
         """with db.connection() as raw: the driver's own connection, for what nothing here covers (COPY, LISTEN,
         bulk loaders). It is this thread's connection, so it is inside the current transaction. Outside
-        db.transaction(), committing is yours on MySQL, SQL Server and Oracle."""
+        db.transaction(), committing is yours on MySQL."""
         c = self._conn()
         try:
             yield c
@@ -499,6 +494,22 @@ class Database:
 
 
 _LOST = "the database connection was lost inside this transaction: nothing in it was saved"
+_LEFT_OPEN = ("a transaction was left open outside db.transaction() (BEGIN run by hand, or a write not committed on "
+              "db.connection()): it was rolled back so it cannot reach another request. Use: with db.transaction(): ...")
+
+
+def _pg_in_tx(c):
+    return c.pgconn.transaction_status in (2, 3)  # INTRANS, INERROR
+
+
+def _sqlite_in_tx(c):
+    return c.in_transaction
+
+
+def _mysql_in_tx(c):
+    # pymysql: the server's SERVER_STATUS_IN_TRANS flag, set by a write until it is committed. mysqlclient has no
+    # such attribute: no check there
+    return getattr(c, "server_status", 0) & 1
 
 
 def _dicts(res):
@@ -513,24 +524,12 @@ def _set_query_timeout(scheme, c, qt):
         c.execute("SET statement_timeout = %d" % (qt * 1000))
     elif scheme in ("mysql", "mariadb"):  # pymysql reads these before each socket read and write
         c._read_timeout = c._write_timeout = max(1, round(qt)) if qt else None
-    elif scheme in ("mssql", "sqlserver"):
-        c.timeout = max(1, round(qt)) if qt else 0
-    elif scheme == "oracle":
-        c.call_timeout = int(qt * 1000)
-
-
-def _healthy(c):
-    check = getattr(c, "is_healthy", None)  # oracledb's local check: no round trip
-    try:
-        return check() if callable(check) else True
-    except Exception:
-        return False
 
 
 def _is_disconnect(e):
     return isinstance(e, (OSError, ConnectionError)) or type(e).__name__ in ("OperationalError", "InterfaceError") and any(
         w in str(e).lower() for w in ("lost connection", "gone away", "closed", "broken pipe", "not connected",
-                                      "communication link", "end-of-file"))
+                                      "end-of-file"))
 
 
 _MY_QUOTED = re.compile(r"""('(?:[^'\\]|\\.|'')*'|"(?:[^"\\]|\\.|"")*"|`(?:[^`]|``)*`)""", re.S)
@@ -541,19 +540,6 @@ def _mysql_percent(sql):
     """MySQL drivers run sql % params: a literal % (LIKE 'a%', a % 2) must be %%; the %s placeholders stay"""
     parts = _MY_QUOTED.split(sql)
     return "".join(p.replace("%", "%%") if i % 2 else re.sub(r"%(?!s)", "%%", p) for i, p in enumerate(parts))
-
-
-def _oracle_input(cursor, value, arraysize):
-    if isinstance(value, datetime.datetime):
-        import oracledb
-        return cursor.var(oracledb.DB_TYPE_TIMESTAMP_TZ if value.tzinfo else oracledb.DB_TYPE_TIMESTAMP, arraysize=arraysize)
-    return None
-
-
-def _datetimeoffset(raw):
-    y, mo, d, h, mi, s, ns, oh, om = struct.unpack("<6hI2h", raw)
-    return datetime.datetime(y, mo, d, h, mi, s, ns // 1000,
-                             datetime.timezone(datetime.timedelta(hours=oh, minutes=om)))
 
 
 def _mysql_ssl(o):
@@ -570,23 +556,17 @@ def _mysql_ssl(o):
     return ctx
 
 
-def _odbc(v):
-    """a value for an ODBC connection string: braced, so ; = and spaces in a password cannot end it early"""
-    return "{%s}" % v.replace("}", "}}")
-
-
 def _classify(msg, orig=None):
     if orig is not None:  # every DB-API driver raises IntegrityError (or a subclass) for constraint violations
         return Conflict(msg) if any(k.__name__ == "IntegrityError" for k in type(orig).__mro__) else DbError(msg)
     m = msg.lower()
-    if any(w in m for w in ("unique", "duplicate", "foreign key", "violates", "not null", "not-null", "constraint",
-                            "cannot insert the value null")):
+    if any(w in m for w in ("unique", "duplicate", "foreign key", "violates", "not null", "not-null", "constraint")):
         return Conflict(msg)
     return DbError(msg)
 
 
 _QUOTED = re.compile(r"""('(?:[^']|'')*'|"(?:[^"]|"")*")""")
-_NAMED = re.compile(r"(?<![:\w]):([A-Za-z_]\w*)")  # :name, but not a PostgreSQL ::cast or Oracle's :1
+_NAMED = re.compile(r"(?<![:\w]):([A-Za-z_]\w*)")  # :name, but not a PostgreSQL ::cast
 
 
 _parsed = {}  # SQL text -> its parts, shared by every database: the same few statements run again and again
