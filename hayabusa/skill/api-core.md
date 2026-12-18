@@ -18,7 +18,7 @@ Public names in `hayabusa` (from `hayabusa/__init__.py`):
 | `upgradeWebSocket` | function / decorator | [WebSockets](#websockets) |
 | `threaded` | decorator | [Concurrency](#concurrency-inline-vs-threaded) |
 | `serve` | function | [Running the server](#running-the-server-listen-and-serve) |
-| `__version__` | str (e.g. `"0.3.0"`) | |
+| `__version__` | str (e.g. `"0.3.1"`) | |
 
 Submodules load only when imported: `hayabusa.db`, `hayabusa.schema`, `hayabusa.templates`, `hayabusa.middleware` (documented in other sections). `from hayabusa import db` works.
 
