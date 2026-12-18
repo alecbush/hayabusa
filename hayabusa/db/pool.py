@@ -16,7 +16,17 @@ from .errors import Conflict, DbError, Unavailable
 
 FAIL_FAST_SECONDS = 2.0  # after a failed connect, fail at once for this long instead of waiting again
 log = logging.getLogger("hayabusa")
-MAX_CONNECTIONS = 32  # default max_connections per process for server databases: see docs/database.md
+MAX_CONNECTIONS = 64  # default connections per server, split across its workers: see docs/database.md
+
+
+def _default_max():
+    """MAX_CONNECTIONS / workers, at least 1: serve() sets HAYABUSA_WORKERS before it starts them, so 4 workers
+    open 64 in all, not 4 x 64, and stay under PostgreSQL's default limit of 100"""
+    try:
+        workers = int(os.environ.get("HAYABUSA_WORKERS", 1))
+    except ValueError:
+        workers = 1
+    return max(1, MAX_CONNECTIONS // max(1, workers))
 
 
 class Result:
@@ -64,7 +74,8 @@ class Database:
         self.options = dict(parse_qsl(u.query), **options)
         self._tl = threading.local()
         # per process; 0 = one per thread, no limit. SQLite has no server whose connection limit a burst could exhaust
-        self._max = int(self.options.get("max_connections", 0 if self.scheme == "sqlite" else MAX_CONNECTIONS))
+        self._auto_max = "max_connections" not in self.options and self.scheme != "sqlite"
+        self._max = _default_max() if self._auto_max else int(self.options.get("max_connections", 0))
         self._waiters = 0  # threads in the slow path of _conn(), which _release() must wake
         self._wait = float(self.options.get("pool_timeout", 5))
         self._cv = threading.Condition()
@@ -167,6 +178,8 @@ class Database:
         self._cv = threading.Condition()  # the parent's may have been held by a thread that does not exist here
         self._held = set()
         self._waiters = 0
+        if self._auto_max:  # made before serve() knew the worker count: this worker's share
+            self._max = _default_max()
 
     def _connect(self):
         if time.monotonic() < self._down_until:  # the server just refused or timed out: don't make

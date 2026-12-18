@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **The default database pool no longer outgrows PostgreSQL's connection limit on larger machines.** The default was 32 connections per worker, and the worker count defaults to the CPU count, so a 4-CPU server could open 128 against PostgreSQL's default limit of 100. The default is now 64 per server, split across its workers (2 workers: 32 each, as before; 4 workers: 16 each; at least 1 each). A `max_connections` you set is kept per worker.
+- README: the ORM supports three databases, not five.
+
 ## 0.3.0
 
 ### Breaking

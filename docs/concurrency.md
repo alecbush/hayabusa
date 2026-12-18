@@ -64,7 +64,7 @@ Threaded handlers in one worker run at the same time, so code they share must be
 
 ### How many threads
 
-The pool has up to 512 threads per worker by default (`app.listen(threads=512)`); threads start as requests need them and stay for the next burst. An idle thread costs about 20 KB of memory. Database connections are capped separately, at 32 per worker by default ([Connections](database.md#connections-threads-and-processes)), so a thread that waits on another service holds no connection.
+The pool has up to 512 threads per worker by default (`app.listen(threads=512)`); threads start as requests need them and stay for the next burst. An idle thread costs about 20 KB of memory. Database connections are capped separately, at 64 per server by default, split across its workers ([Connections](database.md#connections-threads-and-processes)), so a thread that waits on another service holds no connection.
 
 The right number depends on how long handlers wait:
 

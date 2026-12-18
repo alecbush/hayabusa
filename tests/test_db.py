@@ -1382,6 +1382,25 @@ class ConnectionLimitTests(unittest.TestCase):
         self.assertEqual(Database("postgresql://h/d?max_connections=0")._max, 0)  # one per thread, as before
         self.assertEqual(Database("sqlite://")._max, 0)
 
+    def test_default_cap_is_split_across_workers(self):
+        from hayabusa.db.pool import MAX_CONNECTIONS
+        old = os.environ.pop("HAYABUSA_WORKERS", None)
+        try:
+            db = Database("postgresql://h/d")  # made at import, before serve() sets the worker count
+            os.environ["HAYABUSA_WORKERS"] = "4"
+            db._forget()  # as in each forked worker
+            self.assertEqual(db._max, MAX_CONNECTIONS // 4)
+            self.assertEqual(Database("postgresql://h/d")._max, MAX_CONNECTIONS // 4)  # made in a worker
+            os.environ["HAYABUSA_WORKERS"] = "1000"
+            self.assertEqual(Database("postgresql://h/d")._max, 1)
+            pinned = Database("postgresql://h/d?max_connections=7")
+            pinned._forget()
+            self.assertEqual(pinned._max, 7)  # an explicit value is kept
+        finally:
+            os.environ.pop("HAYABUSA_WORKERS", None)
+            if old is not None:
+                os.environ["HAYABUSA_WORKERS"] = old
+
     def test_waits_then_fails_when_every_connection_is_in_use(self):
         import tempfile
         import threading

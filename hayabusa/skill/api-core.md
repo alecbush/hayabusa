@@ -767,7 +767,7 @@ Both block in the calling (master) process until SIGTERM or SIGINT (also SIGBREA
 | `max_conn` | 10000 (500 on Windows) | Connections per worker; extra connections are accepted and closed at once. |
 | `grace` | 10.0 | On shutdown, seconds in-flight requests and streams get to finish; workers still alive `grace + 2` s after the signal are killed. |
 | `access_log` | `False` | `True`: one line per request to stdout, `METHOD target status bytes` (bytes = 0 for streams), flushed once a second. |
-| `threads` | 512 | Max pool threads per worker (for `@threaded` and `c.stream`), started on demand; ~20 KB each when idle. If a thread cannot start, the worker logs it and keeps the threads it has. DB connections are capped separately (`max_connections`, 32 per process). Lower (about 8) for many very short queries and no long waits. |
+| `threads` | 512 | Max pool threads per worker (for `@threaded` and `c.stream`), started on demand; ~20 KB each when idle. If a thread cannot start, the worker logs it and keeps the threads it has. DB connections are capped separately (`max_connections`, 64 per server split across its workers). Lower (about 8) for many very short queries and no long waits. |
 | `max_buffered` | 16 MiB | Per worker: request-body bytes held at once (over it, large uploads get 503) and unsent response bytes (over it, clients stalled > 1 s are dropped, largest first). Peak memory per worker is about 3 x this + 20 MB. |
 | `ws_ping` | 20.0 | WebSocket keepalive interval/timeout (seconds). |
 | `ws_max_pending` | 4 MiB | Max bytes queued to one WebSocket client before it is dropped. |

@@ -2508,6 +2508,7 @@ def serve(app, port=3000, host="0.0.0.0", workers=None, backlog=2048, worker_tim
     opts: idle_timeout, request_timeout, write_timeout, max_conn, grace, access_log, threads,
     max_buffered, ws_ping, ws_max_pending (see Hayabusa._loop)."""
     workers = workers or int(os.environ.get("WEB_CONCURRENCY", 0)) or default_workers()
+    os.environ["HAYABUSA_WORKERS"] = str(workers)  # each worker's Database takes its share of the connections
     fork = hasattr(os, "fork") and os.environ.get("HAYABUSA_SPAWN") != "1"
     # Linux: one SO_REUSEPORT socket per worker so the kernel spreads connections evenly (a shared
     # socket lets one worker win most accepts). All are opened here, so a busy port fails fast and a
