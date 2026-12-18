@@ -157,6 +157,35 @@ def _byte_ranges(header, size):
     if sum(e - s + 1 for s, e in spans) > size:
         return None
     return spans
+def _ignores_case(root):
+    """-> whether the filesystem under root may ignore letter case (macOS, Windows): then /static/PRIVATE/x
+    finds private/x past middleware scoped to /static/private/*. Unsure (no letters to try) counts as yes."""
+    try:
+        names = [n for n in os.listdir(root) if n.swapcase() != n]
+    except OSError:
+        names = []
+    probe = os.path.join(root, names[0]) if names else root
+    if probe.swapcase() == probe:
+        return True
+    try:
+        return os.path.samefile(probe, os.path.join(os.path.dirname(probe), os.path.basename(probe).swapcase())
+                                if names else probe.swapcase())
+    except OSError:
+        return False
+
+
+def _exact_case(root, rel):
+    """-> whether every segment of rel under root is spelled as on disk, letter case included"""
+    cur = root
+    for part in rel.split("/"):
+        if not part:
+            continue
+        if part not in os.listdir(cur):
+            return False
+        cur = os.path.join(cur, part)
+    return True
+
+
 def _etag_in(header, etag):
     """If-None-Match `header` matches `etag`: "*", or any tag in its list, W/ ignored (weak comparison, RFC 9110 13.1.2)"""
     if header.strip() == "*":
@@ -773,12 +802,14 @@ class Hayabusa:
         fallback = os.path.realpath(os.path.join(root, fallback)) if fallback else None
 
         resolved = {}  # request path -> (expiry, real file path, its .br/.gz siblings): skips realpath for a second
+        check_case = _ignores_case(root)
 
         def resolve(c, rel):
             """-> the real file path, or a redirect response; raises OSError / ValueError for a 404"""
             full = os.path.realpath(os.path.join(root, rel))
             if (any(part.startswith(".") for part in rel.split("/"))
-                    or os.path.commonpath((root, full)) != root):
+                    or os.path.commonpath((root, full)) != root
+                    or check_case and not _exact_case(root, rel)):  # (missing parts: listdir raises OSError)
                 raise OSError
             if os.path.isdir(full):  # a folder: its index.html, never a listing
                 full = os.path.realpath(os.path.join(full, "index.html"))

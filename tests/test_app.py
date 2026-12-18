@@ -206,6 +206,28 @@ class AppTests(unittest.TestCase):
         for bad in ("/static/sub\\a.txt", "/static/sub%5Ca.txt", "/static/sub%5ca.txt"):  # past /static/sub/* middleware
             self.assertEqual(self.app.request(bad)[0], 404, bad)
 
+    def test_static_case_must_match_on_disk(self):
+        """on a filesystem that ignores case, /static/SUB/a.txt would find sub/a.txt past /static/sub/* middleware"""
+        import hayabusa.server as srv
+        root = os.path.join(self.dir, "static")
+        self.assertTrue(srv._exact_case(root, "sub/a.txt"))
+        self.assertFalse(srv._exact_case(root, "SUB/a.txt"))
+        self.assertFalse(srv._exact_case(root, "sub/A.txt"))
+        self.assertFalse(srv._exact_case(root, "nope/a.txt"))
+        self.assertEqual(srv._ignores_case(root), os.path.exists(os.path.join(root, "SUB")))
+        orig = srv._ignores_case
+        srv._ignores_case = lambda r: True  # as on macOS and Windows
+        try:
+            app = Hayabusa(root=self.dir)
+            app.use("/s/sub/*", lambda c, next: c.text("denied", 401))
+            app.static("/s", "static")
+            self.assertEqual(app.request("/s/sub/a.txt")[0], 401)
+            self.assertEqual(app.request("/s/app.css")[2], b"body{}")  # exact case still served
+            if os.path.exists(os.path.join(root, "SUB")):
+                self.assertEqual(app.request("/s/SUB/a.txt")[0], 404)
+        finally:
+            srv._ignores_case = orig
+
     def test_static_last_modified(self):
         path = os.path.join(self.dir, "static", "app.css")
         os.utime(path, (1700000000, 1700000000))

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Security
+
+- **`static()` is case-sensitive on macOS and Windows too.** On a filesystem that ignores letter case, `/static/PRIVATE/secret.txt` found `private/secret.txt` and skipped middleware scoped to `/static/private/*`. There every segment must now be spelled as on disk, or the request gets 404. On Windows this also refuses other spellings of the same file, such as a trailing dot or `::$DATA`. Linux is unchanged.
+
 ## 0.3.1
 
 ### Security
