@@ -214,6 +214,7 @@ _CTL_ANY = re.compile(rb"[\x00-\x1f\x7f]").search
 _TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+").fullmatch  # header names (RFC 9110 token)
 _BAD_VALUE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]").search    # CR/LF/controls: header injection
 _COOKIE_VALUE = re.compile(r"[!#-+\--:<-\[\]-~]*").fullmatch    # RFC 6265 cookie-octet
+_COOKIE_ATTR = re.compile(r"[ -:<-~]+").fullmatch                # printable ASCII but ;
 
 
 class HTTPException(Exception):
@@ -397,7 +398,8 @@ def _parse_multipart(ct, body, max_parts=1000):
             continue
         filename = part.get_filename()
         if filename is not None:
-            out[name] = UploadFile(filename.replace("\\", "/").rsplit("/", 1)[-1], part.get_content_type(), data)
+            base = filename.replace("\\", "/").rsplit("/", 1)[-1]
+            out[name] = UploadFile("" if base in (".", "..") else base, part.get_content_type(), data)  # "..": the parent folder
         else:
             try:
                 out[name] = data.decode(part.get_content_charset() or "utf-8", "replace")
@@ -438,6 +440,9 @@ class Context:
         (no spaces, quotes, commas, semicolons): encode anything else first (see middleware.session)."""
         if not _TOKEN(name) or not _COOKIE_VALUE(value):
             raise ValueError("invalid cookie %r" % name)
+        for attr in (path, domain, same_site):  # a ; would add attributes (Domain=, SameSite=None) of its own
+            if attr and not _COOKIE_ATTR(attr):
+                raise ValueError("invalid cookie attribute %r" % attr)
         v = "%s=%s; Path=%s" % (name, value, path)
         if max_age is not None:
             v += "; Max-Age=%d" % max_age
@@ -706,6 +711,15 @@ class _Job:
         return app._respond(method, self.ver, self.close or app._stop_flag[0], status, rbody, ctype, extra)
 
 
+def _end_stream(it):
+    """the client left before a body was sent: run a generator's finally blocks, tell a Push (its on_close).
+    A _Job is a request not run yet: its .close is a bool, and there is nothing to end."""
+    if type(it) is Push:
+        it._gone()
+    elif type(it) is not _Job and hasattr(it, "close"):
+        it.close()
+
+
 class Hayabusa:
     def __init__(self, root=None, threaded=False, debug=None):
         """root: directory that relative template and static paths resolve against (default: the directory
@@ -783,7 +797,9 @@ class Hayabusa:
             if hit is not None and hit[0] > now:
                 _, full, sides = hit
             else:
-                rel = c.req.path[len(prefix) + 1:].replace("\\", "/")
+                rel = c.req.path[len(prefix) + 1:]
+                if "\\" in rel:  # a separator on Windows: /a\b would reach a/b past middleware scoped to /a/*
+                    raise HTTPException(404)
                 try:
                     full = resolve(c, rel)
                     if type(full) is tuple:  # a redirect
@@ -1474,7 +1490,7 @@ class Hayabusa:
         jobs = []  # handed to the pool once per loop turn, just before the loop sleeps: waking a pool thread
         conns = set()  # while the loop still has work makes the two fight over the interpreter lock
         process = self._process
-        fast = _Fast(self._fast, self.max_header, self.max_headers, self.max_body) if _Fast is not None else None
+        fast = _Fast(self._fast, int(self.max_header), int(self.max_headers), int(self.max_body)) if _Fast is not None else None
         stopping = False
         accepting = True  # False while out of file descriptors
         deadline = 0.0
@@ -1522,8 +1538,8 @@ class Hayabusa:
                 fire(ws, "onClose", WSEvent(code=ws._close_code, reason=ws._close_reason))
             if st.pulling:
                 st.dead = True  # generator is running on a thread; close it when its pull returns
-            elif st.stream is not None and hasattr(st.stream, "close"):
-                st.stream.close()  # run the generator's finally blocks
+            elif st.stream is not None:
+                _end_stream(st.stream)
                 st.stream = None
             try:
                 sel.unregister(st.s)
@@ -1599,10 +1615,7 @@ class Hayabusa:
                         busy -= 1
                         st.pulling = False
                         if st.dead:  # the client left while a thread was busy for it
-                            # a _Job shed with 503 is no generator (its .close is a bool): nothing to close
-                            it = val[1] if kind == 3 else st.stream if kind == 0 and type(st.stream) is not _Job else None
-                            if hasattr(it, "close"):
-                                it.close()
+                            _end_stream(val[1] if kind == 3 else st.stream if kind == 0 else None)
                             st.stream = None
                             continue
                         if kind == 2:

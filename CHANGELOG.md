@@ -2,10 +2,19 @@
 
 ## Unreleased
 
+### Security
+
+- **A client could crash a worker** by pipelining a large response and a `@threaded` request in one write, then not reading. When the connection was dropped (`write_timeout`, `max_buffered`, a reset, shutdown), closing the waiting request raised `TypeError` in the event loop, and the worker exited with every connection on it. Repeated, it kept the workers restarting.
+- **`static()` no longer reads a backslash as a folder separator.** `/static/private\secret.txt` (or `%5C`) skipped middleware scoped to `/static/private/*` and served the file. A path with a backslash now gets 404.
+- `c.cookie()` refuses a `path`, `domain` or `same_site` with `;` or a control character, so a value taken from the request cannot add attributes of its own.
+- An uploaded file named `..` or `.` (sent as `a/..`) gets the filename `""`, so `os.path.join(folder, f.filename)` cannot name the parent folder.
+
 ### Fixed
 
 - **The default database pool no longer outgrows PostgreSQL's connection limit on larger machines.** The default was 32 connections per worker, and the worker count defaults to the CPU count, so a 4-CPU server could open 128 against PostgreSQL's default limit of 100. The default is now 64 per server, split across its workers (2 workers: 32 each, as before; 4 workers: 16 each; at least 1 each). A `max_connections` you set is kept per worker.
 - README: the ORM supports three databases, not five.
+- A `c.push()` response whose client left before the response head was sent now calls `on_close`, so apps that keep a list of open channels forget it.
+- With the Rust core installed, a float limit (`app.max_body = 50e6`) no longer stops the server from starting.
 
 ## 0.3.0
 

@@ -203,6 +203,8 @@ class AppTests(unittest.TestCase):
                     "/static//etc/passwd", "/static/..%5csecret.txt"):
             self.assertEqual(self.app.request(bad)[0], 404, bad)
         self.assertEqual(self.app.request("/static/a%00b")[0], 400)  # a decoded control character
+        for bad in ("/static/sub\\a.txt", "/static/sub%5Ca.txt", "/static/sub%5ca.txt"):  # past /static/sub/* middleware
+            self.assertEqual(self.app.request(bad)[0], 404, bad)
 
     def test_static_last_modified(self):
         path = os.path.join(self.dir, "static", "app.css")
@@ -426,6 +428,13 @@ class AppTests(unittest.TestCase):
             c.cookie("a", "x; Path=/evil")
             return c.text("no")
         self.assertEqual(self.app.request("/bad")[0], 500)
+
+        @self.app.get("/attr")
+        def attr(c):
+            c.cookie("a", "1", path=c.req.query("p"))
+            return c.text("no")
+        self.assertEqual(self.app.request("/attr?p=/;%20Domain=evil.example;%20SameSite=None")[0], 500)
+        self.assertEqual(self.app.request("/attr?p=/app")[0], 200)
 
     def test_secure_headers_cover_errors(self):
         self.app.use(mw.secure_headers(csp="default-src 'self'"))

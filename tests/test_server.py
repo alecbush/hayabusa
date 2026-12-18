@@ -504,6 +504,11 @@ class InProcess(unittest.TestCase):
                b"\r\n\r\nhi\r\n--XyZ\r\nContent-Disposition: form-data; name=\"file\"; filename=\"f\"\r\n\r\n\r\n--XyZ--\r\n")
         st, _, b = app.request("/upload", "POST", {"Content-Type": "multipart/form-data; boundary=XyZ"}, odd)
         self.assertEqual(st, 200)  # an unknown charset was a 500
+        for name in ("a/..", "..", "a/."):  # os.path.join(dir, filename) would name dir's parent or dir itself
+            dots = ('--XyZ\r\nContent-Disposition: form-data; name="file"; filename="%s"\r\n\r\nx\r\n--XyZ--\r\n'
+                    % name).encode()
+            st, _, b = app.request("/upload", "POST", {"Content-Type": "multipart/form-data; boundary=XyZ"}, dots)
+            self.assertEqual((st, b), (200, b'{"file":["","text/plain",1]}'), name)
         nl = b"\n" * (8 << 20)
         big = b'--XyZ\r\nContent-Disposition: form-data; name="f"; filename="a"\r\n\r\n' + nl + b"\r\n--XyZ--\r\n"
         t = time.perf_counter()
@@ -1031,6 +1036,27 @@ class Recovery(unittest.TestCase):
         finally:
             for x in socks:
                 x.close()
+            _kill(pid)
+
+    def test_dropped_while_a_pipelined_request_waits_behind_a_big_response(self):
+        """the second request is parked in st.stream (a @threaded _Job, or a Push before its head is out)
+        when write_timeout drops the connection: the worker crashed on the _Job, and on_close never ran"""
+        port = PORT + 12
+        pid = _start(port, workers=1, write_timeout=1)
+        try:
+            before = raw_request(b"GET /pid HTTP/1.1\r\nHost: x\r\n\r\n", port).rsplit(b"\r\n\r\n", 1)[1]
+            for second in (b"/tquick", b"/push"):
+                x = socket.socket()
+                x.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                x.connect(("127.0.0.1", port))
+                x.sendall(b"GET /big HTTP/1.1\r\nHost: x\r\n\r\nGET " + second + b" HTTP/1.1\r\nHost: x\r\n\r\n")
+                time.sleep(2.5)  # never read: write_timeout drops it
+                x.close()
+            after = raw_request(b"GET /pid HTTP/1.1\r\nHost: x\r\n\r\n", port).rsplit(b"\r\n\r\n", 1)[1]
+            self.assertEqual(after, before)  # the same worker: it did not crash
+            open_ = raw_request(b"POST /push/send HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n", port)
+            self.assertTrue(open_.endswith(b"\r\n\r\n0"), open_)  # on_close forgot the channel
+        finally:
             _kill(pid)
 
     @unittest.skipUnless(os.path.exists("/proc/self/stat"), "reads the worker's CPU time from /proc")
