@@ -5,7 +5,7 @@ Hayabusa needs Python 3.10 or newer and nothing else. It runs on Linux, macOS an
 ## Install
 
 ```bash
-pip install git+https://github.com/alecbush/fastsync
+pip install git+https://github.com/alecbush/hayabusa
 ```
 
 Optional extras: the [Rust core](rust-core.md) makes the server up to 1.8 times faster, and `orjson` makes `c.json()` faster. Both are used automatically when installed. Supported databases are PostgreSQL (`pip install "hayabusa[postgres]"`), MySQL/MariaDB (`pip install "hayabusa[mysql]"`) and SQLite (built in).

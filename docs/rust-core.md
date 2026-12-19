@@ -9,7 +9,7 @@ Your code is the same either way. Handlers stay plain synchronous Python functio
 The core is built from source, so it needs a [Rust toolchain](https://rustup.rs) (1.80 or newer):
 
 ```bash
-pip install "git+https://github.com/alecbush/fastsync#subdirectory=core"
+pip install "git+https://github.com/alecbush/hayabusa#subdirectory=core"
 ```
 
 From a checkout: `pip install ./core`.

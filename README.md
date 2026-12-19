@@ -38,7 +38,7 @@ python app.py
 
 ## Why
 
-- **Fast.** With its optional [Rust core](docs/rust-core.md), the fastest of the 14 Python frameworks measured on plain text, JSON and templates: 221,000 requests/s on plain text against 175,000 for the next best. In pure Python it is still first on templates and second on plain text. Running raw SQL it also leads the PostgreSQL benchmark, and it leads WebSocket echo and broadcasts over 2 million WebSocket messages per second across 2 workers. See [Benchmarks](#benchmarks).
+- **Fast.** With its optional [Rust core](docs/rust-core.md), the fastest of the 14 Python frameworks measured on plain text, JSON and templates: 221,000 requests/s on plain text against 175,000 for the next best. In pure Python it is still first on templates and second on plain text. Running raw SQL it also leads the PostgreSQL benchmark, and it leads WebSocket echo and broadcasts 1.4 to 2 million WebSocket messages per second across 2 workers. See [Benchmarks](#benchmarks).
 - **Synchronous.** No `async`, no `await`, no coloured functions. Handlers are plain functions and any blocking library works.
 - **Complete.** Routing, middleware, templates, an ORM with migrations for PostgreSQL, MySQL and SQLite, typed schemas that validate requests and responses, sessions, CSRF protection, static files (ETag and Last-Modified caching, long caching for fingerprinted builds, byte ranges for video seeking and resumed downloads, precompressed `.br` and `.gz`, folder `index.html`, single-page app fallback), and WebSockets with publish/subscribe.
 - **One process to deploy.** `python app.py` starts the pre-fork server. There is no gunicorn or uvicorn to install, configure and keep in step.
@@ -140,6 +140,8 @@ Messages per second with 64 connections sending 32-byte text messages. Echo: eac
 | Django Channels | uvicorn | 14,432 | 9,318 | needs a broker | 6.5 / 133.2 |
 
 Hayabusa relays published messages between its own workers, so a room spans every worker with no external service. The other frameworks keep rooms in one process's memory: spreading a room over two workers needs a broker such as Redis, which this benchmark did not set up. "Late" counts Tornado messages that took over 2 seconds to come back. Django Channels used its in-memory channel layer.
+
+WebSocket numbers vary more between runs than HTTP numbers. This table is the fastest of three runs on similar 4-core machines; the other two measured Hayabusa's 2-worker room at 1,565,764 ([docs/benchmarks.md](docs/benchmarks.md#websockets)) and 1,449,797 messages per second, and its echo at 219,410 and 196,733.
 
 The Rust core adds 59 to 85% on plain text and JSON, 16% on templates, no consistent gain on PostgreSQL routes, and nothing on WebSockets.
 
@@ -269,8 +271,8 @@ app.use(mw.session(os.environ["SECRET_KEY"], secure=True))
 ## Start a project
 
 ```bash
-pip install git+https://github.com/alecbush/fastsync
-pip install "git+https://github.com/alecbush/fastsync#subdirectory=core"   # optional Rust core; needs Rust
+pip install git+https://github.com/alecbush/hayabusa
+pip install "git+https://github.com/alecbush/hayabusa#subdirectory=core"   # optional Rust core; needs Rust
 hayabusa new mysite
 cd mysite
 hayabusa dev            # restarts on change; http://localhost:3000
