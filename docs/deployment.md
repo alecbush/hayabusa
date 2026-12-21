@@ -12,6 +12,14 @@
 6. Expose a health route and point the load balancer at it.
 7. Set `DATABASE_URL` with `sslmode=verify-full` when the database is on another host.
 
+## Verify production controls
+
+- **Network boundary.** The Compose example publishes the app on loopback. Keep it private behind the TLS proxy. Verify HTTPS and certificate renewal at the public hostname.
+- **Browser sessions.** Enable `mw.secure_headers()` and `mw.csrf()` for cookie-based browser apps. Check an HTTPS sign-in response for `Secure`, `HttpOnly` and the intended `SameSite` policy. Signed cookie contents are readable by the client. Keep sensitive data on the server.
+- **Deployment secrets.** Supply the same randomly generated session secret to every replica through your deployment's secret store. For the chat example, set `CHAT_SECRET` and `CHAT_SECURE_COOKIE=1`. Replace demo accounts before exposing the app.
+- **Database.** The Compose example uses the Postgres bootstrap role for the demo. Use a dedicated application role in production and grant schema changes separately to the migration job. Confirm certificate verification for remote databases.
+- **Releases.** Check the GitHub `pypi` environment's permitted refs and reviewers. Confirm the corresponding PyPI trusted publisher settings for each package before releasing.
+
 ## Configuration
 
 Environment variables, read by `app.listen()`:

@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 
 if __package__:
     from ._child import child_process
@@ -832,7 +833,7 @@ class ServerTests(unittest.TestCase):
             self.get("/block", timeout=1)
         except OSError:
             pass
-        stuck = int(open(self.mark).read())
+        stuck = int(Path(self.mark).read_text())
         deadline = time.time() + (45 if self.env else 10)  # spawned workers re-import the app: slower restart
         while time.time() < deadline:  # the watchdog kills it within worker_timeout (2 s) + a sweep
             time.sleep(0.5)

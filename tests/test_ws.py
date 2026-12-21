@@ -10,6 +10,7 @@ import subprocess
 import threading
 import time
 import unittest
+from pathlib import Path
 
 if __package__:
     from ._child import child_process
@@ -155,8 +156,9 @@ class UnmaskTests(unittest.TestCase):
 
 
 class Client:
-    def __init__(self, path, headers=None, port=PORT, key=None, raw_response=False):
+    def __init__(self, case, path, headers=None, port=PORT, key=None, raw_response=False):
         self.s = socket.create_connection(("127.0.0.1", port), timeout=5)
+        case.addCleanup(self.s.close)
         self.key = key or base64.b64encode(os.urandom(16)).decode()
         h = {"Host": "127.0.0.1:%d" % port, "Upgrade": "websocket", "Connection": "Upgrade",
              "Sec-WebSocket-Key": self.key, "Sec-WebSocket-Version": "13"}
@@ -268,13 +270,13 @@ class WebSockets(unittest.TestCase):
         os.waitpid(cls.pid, 0)
 
     def ws(self, path="/echo", **kw):
-        c = Client(path, **kw)
+        c = Client(self, path, **kw)
         self.assertEqual(c.status, 101, c.head)
         self.assertTrue(c.text().startswith("pid:"))
         return c
 
     def test_handshake_accept_value(self):
-        c = Client("/echo", key="dGhlIHNhbXBsZSBub25jZQ==")  # the example from RFC 6455 section 1.3
+        c = Client(self, "/echo", key="dGhlIHNhbXBsZSBub25jZQ==")  # the example from RFC 6455 section 1.3
         self.assertIn(b"Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", c.head)
 
     def test_echo_text_binary_large_fragmented(self):
@@ -302,7 +304,7 @@ class WebSockets(unittest.TestCase):
         self.assertEqual(c.close_code(), 1000)
         self.assertTrue(c.eof())
         time.sleep(0.2)
-        self.assertIn("1000", open(closed_log).read())
+        self.assertIn("1000", Path(closed_log).read_text())
         c = self.ws()
         c.send("bye")                            # server-initiated close
         self.assertEqual(c.close_code(), 4000)
@@ -334,16 +336,16 @@ class WebSockets(unittest.TestCase):
         self.assertEqual(c.close_code(), 1011)
 
     def test_handshake_rejections(self):
-        self.assertEqual(Client("/echo", headers={"Sec-WebSocket-Key": None}).status, 400)
-        self.assertEqual(Client("/echo", headers={"Sec-WebSocket-Key": "short"}).status, 400)
-        self.assertEqual(Client("/echo", headers={"Sec-WebSocket-Version": "8"}).status, 426)
-        self.assertEqual(Client("/echo", headers={"Upgrade": None}).status, 426)
-        self.assertEqual(Client("/echo", headers={"Origin": "https://evil.example"}).status, 403)
-        self.assertEqual(Client("/echo", headers={"Origin": "http://127.0.0.1:%d" % PORT}).status, 101)  # same origin
-        self.assertEqual(Client("/trusted", headers={"Origin": "https://good.example"}).status, 101)
-        self.assertEqual(Client("/trusted", headers={"Origin": "http://127.0.0.1:%d" % PORT}).status, 403)
-        self.assertEqual(Client("/private/echo").status, 401)  # middleware runs before the upgrade
-        self.assertEqual(Client("/private/echo?token=ok").status, 101)
+        self.assertEqual(Client(self, "/echo", headers={"Sec-WebSocket-Key": None}).status, 400)
+        self.assertEqual(Client(self, "/echo", headers={"Sec-WebSocket-Key": "short"}).status, 400)
+        self.assertEqual(Client(self, "/echo", headers={"Sec-WebSocket-Version": "8"}).status, 426)
+        self.assertEqual(Client(self, "/echo", headers={"Upgrade": None}).status, 426)
+        self.assertEqual(Client(self, "/echo", headers={"Origin": "https://evil.example"}).status, 403)
+        self.assertEqual(Client(self, "/echo", headers={"Origin": "http://127.0.0.1:%d" % PORT}).status, 101)  # same origin
+        self.assertEqual(Client(self, "/trusted", headers={"Origin": "https://good.example"}).status, 101)
+        self.assertEqual(Client(self, "/trusted", headers={"Origin": "http://127.0.0.1:%d" % PORT}).status, 403)
+        self.assertEqual(Client(self, "/private/echo").status, 401)  # middleware runs before the upgrade
+        self.assertEqual(Client(self, "/private/echo?token=ok").status, 101)
 
     def test_send_from_background_thread(self):
         c = self.ws()
@@ -360,7 +362,7 @@ class WebSockets(unittest.TestCase):
     def test_pubsub_across_workers(self):
         clients, pids = [], set()
         while len(pids) < 2 and len(clients) < 300:  # until both workers hold sockets (a shared accept socket
-            c = Client("/room/lobby")                 # on the Windows path can favour one worker)
+            c = Client(self, "/room/lobby")                 # on the Windows path can favour one worker)
             pids.add(c.text())
             clients.append(c)
         self.assertEqual(len(pids), 2, "expected both workers to hold sockets")
@@ -368,7 +370,7 @@ class WebSockets(unittest.TestCase):
         clients[0].send("hello room")
         for c in clients:
             self.assertEqual(c.text(), "hello room")
-        other = Client("/room/other")
+        other = Client(self, "/room/other")
         other.text()
         clients[1].send("only lobby")
         for c in clients:
@@ -403,10 +405,10 @@ class WebSockets(unittest.TestCase):
         self.assertLess(time.time() - t0, 4)
 
     def test_slow_consumer_is_dropped(self):
-        slow = Client("/room/flood")
+        slow = Client(self, "/room/flood")
         slow.text()
         slow.s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
-        pub = Client("/room/flood")
+        pub = Client(self, "/room/flood")
         pub.text()
         for _ in range(400):
             pub.send("x" * 1000)  # 400 KB to a client that reads nothing, against a 64 KB queue limit
@@ -442,7 +444,7 @@ class PartialMessages(unittest.TestCase):
         os.waitpid(cls.pid, 0)
 
     def ws(self):
-        c = Client("/echo", port=PORT + 2)
+        c = Client(self, "/echo", port=PORT + 2)
         self.assertEqual(c.status, 101, c.head)
         c.text()  # the greeting
         c.s.settimeout(5)  # fail, not hang, if the server keeps the connection
@@ -476,7 +478,7 @@ class PartialMessages(unittest.TestCase):
 class Shutdown(unittest.TestCase):
     def test_sigterm_sends_1001(self):
         pid = start_server(PORT + 1, workers=1, grace=3)
-        c = Client("/echo", port=PORT + 1)
+        c = Client(self, "/echo", port=PORT + 1)
         c.text()
         os.kill(pid, signal.SIGTERM)
         self.assertEqual(c.close_code(), 1001)

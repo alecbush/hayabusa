@@ -6,7 +6,7 @@ FROM python:3.13-slim
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 HOST=0.0.0.0 PORT=3000 APP=examples/chat/app.py
 WORKDIR /app
 RUN useradd --system --uid 10001 app && chown app /app
-COPY pyproject.toml README.md ./
+COPY pyproject.toml README.md LICENSE ./
 COPY hayabusa hayabusa
 RUN pip install --no-cache-dir ".[postgres]"
 COPY --chown=app examples examples

@@ -4,6 +4,7 @@ import signal
 import socket
 import time
 import unittest
+from pathlib import Path
 
 if __package__:
     from ._child import child_process
@@ -154,7 +155,7 @@ def stream(c):
                 yield "part%d;" % i
                 time.sleep(0.05)
         finally:
-            open(STREAM_MARK, "w").write("closed")
+            Path(STREAM_MARK).write_text("closed")
     return c.stream(gen())
 
 
@@ -166,7 +167,7 @@ def longstream(c):
                 yield "x" * 1000
                 time.sleep(0.05)
         finally:
-            open(STREAM_MARK, "w").write("closed")
+            Path(STREAM_MARK).write_text("closed")
     return c.stream(gen())
 
 
@@ -1097,7 +1098,7 @@ class Recovery(unittest.TestCase):
             time.sleep(0.5)
 
             def cpu():
-                f = open("/proc/%d/stat" % worker).read().rsplit(")", 1)[1].split()
+                f = Path("/proc/%d/stat" % worker).read_text().rsplit(")", 1)[1].split()
                 return (int(f[11]) + int(f[12])) / os.sysconf("SC_CLK_TCK")
             c0 = cpu()
             time.sleep(1.5)
@@ -1179,7 +1180,8 @@ class GracefulShutdown(unittest.TestCase):
                     serve(app, port=port, workers=1, grace=2)
             time.sleep(0.5)
             try:
-                socket.create_connection(("127.0.0.1", port)).sendall(b"GET /crash HTTP/1.1\r\nHost: x\r\n\r\n")
+                with socket.create_connection(("127.0.0.1", port)) as client:
+                    client.sendall(b"GET /crash HTTP/1.1\r\nHost: x\r\n\r\n")
                 time.sleep(delay)
                 os.kill(pid, signal.SIGTERM)
                 end = time.time() + 6

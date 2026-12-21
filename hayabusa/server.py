@@ -2604,21 +2604,29 @@ def serve(app, port=3000, host="0.0.0.0", workers=None, backlog=2048, worker_tim
         ls.listen(backlog)
         socks.append(ls)
     log.info("listening on http://%s:%d with %d workers", host, port, workers)
-    _apply_selector_override()
     relay = None
-    if workers > 1:
-        seq = hasattr(socket, "SOCK_SEQPACKET") and os.name != "nt"  # reliable + keeps message boundaries
-        if seq:
-            try:  # macOS defines SOCK_SEQPACKET but refuses it on Unix sockets (EPROTONOSUPPORT)
-                for x in socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET):
-                    x.close()
-            except OSError:
-                seq = False
-        relay = (_relay_tree(workers, seq), seq)
-    if fork:
-        _serve_fork(app, socks, workers, opts, relay, worker_timeout)
-    else:
-        _serve_spawn(app, socks[0], workers, opts, relay, worker_timeout)
+    try:
+        _apply_selector_override()
+        if workers > 1:
+            seq = hasattr(socket, "SOCK_SEQPACKET") and os.name != "nt"  # reliable + keeps message boundaries
+            if seq:
+                try:  # macOS defines SOCK_SEQPACKET but refuses it on Unix sockets (EPROTONOSUPPORT)
+                    for x in socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET):
+                        x.close()
+                except OSError:
+                    seq = False
+            relay = (_relay_tree(workers, seq), seq)
+        if fork:
+            _serve_fork(app, socks, workers, opts, relay, worker_timeout)
+        else:
+            _serve_spawn(app, socks[0], workers, opts, relay, worker_timeout)
+    finally:
+        for listener in socks:
+            listener.close()
+        if relay:
+            for links in relay[0]:
+                for channel in links:
+                    channel.close()
 
 
 def _apply_selector_override():
@@ -2735,8 +2743,6 @@ def _serve_fork(app, socks, workers, opts, relay=None, worker_timeout=0):
             if not stopping[0]:  # a stop signal may have come during that sleep
                 spawn(info[1])
     signal.setitimer(signal.ITIMER_REAL, 0)
-    for ls in socks:
-        ls.close()
     if failed:
         raise RuntimeError("workers fail to start; see the log above")
 
