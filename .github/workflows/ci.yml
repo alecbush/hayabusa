@@ -1,6 +1,8 @@
 name: CI
 on:
+  workflow_call:
   push:
+    tags-ignore: ["v*", "core-v*"]  # release workflows run CI themselves on tags
   pull_request:
 
 permissions:

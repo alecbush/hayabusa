@@ -4,16 +4,32 @@ services:
   db:
     image: postgres:16
     environment: {POSTGRES_PASSWORD: "${PGPASSWORD:?set PGPASSWORD}"}
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
     volumes: ["pgdata:/var/lib/postgresql/data"]
     mem_limit: 512m
   app:
     build: {context: .., dockerfile: deploy/Dockerfile}
     environment:
       APP: examples/api/app.py
-      DATABASE_URL: "postgresql://postgres:${PGPASSWORD}@db:5432/postgres"
+      DATABASE_URL: "postgresql://postgres@db:5432/postgres"
+      # libpq reads the raw password separately, including URL delimiters.
+      PGPASSWORD: "${PGPASSWORD:?set PGPASSWORD}"
       # WEB_CONCURRENCY: "2"   # workers; default = CPUs allowed by the container quota (min 2)
     ports: ["127.0.0.1:3000:3000"]
-    depends_on: [db]
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:3000/stats', timeout=3).close()"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
     cpus: 1.0
     mem_limit: 256m
     stop_grace_period: 15s

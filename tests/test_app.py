@@ -869,6 +869,31 @@ class ServerTests(unittest.TestCase):
         self.fail("orphaned workers still serve the port")
 
 
+class SpawnShutdownTests(unittest.TestCase):
+    def test_stuck_workers_share_drain_and_reap_deadlines(self):
+        from unittest.mock import Mock, patch
+        from hayabusa.server import _drain_spawned
+
+        now = 0
+        def wait(timeout):
+            nonlocal now
+            self.assertGreaterEqual(timeout, 0)
+            now += timeout
+
+        workers = [Mock() for _ in range(4)]
+        for worker in workers:
+            worker.join.side_effect = wait
+            worker.is_alive.return_value = True
+        workers[1].is_alive.return_value = False
+        with patch("hayabusa.server.time.monotonic", side_effect=lambda: now):
+            _drain_spawned(workers, grace=5)
+        self.assertEqual(now, 8)  # grace + 2 seconds for draining, 1 for reaping
+        workers[1].kill.assert_not_called()
+        for worker in (workers[0], workers[2], workers[3]):
+            worker.kill.assert_called_once_with()
+            self.assertEqual(worker.join.call_count, 2)
+
+
 class RelayTests(unittest.TestCase):
     def test_tree_delivers_once_to_every_worker(self):
         from hayabusa.server import _relay_tree, _Hub

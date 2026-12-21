@@ -2783,10 +2783,19 @@ def _serve_spawn(app, ls, workers, opts, relay=None, worker_timeout=0):
     except KeyboardInterrupt:
         log.info("shutting down: draining workers")
         ev.set()
-        for p in procs:
-            p.join(opts.get("grace", 10.0) + 2)
-            if p.is_alive():  # SIGTERM only sets the worker's stop flag, which a stuck handler never checks
-                p.kill()
-                p.join(1)
+        _drain_spawned(procs, opts.get("grace", 10.0))
         if failed:
             raise RuntimeError("workers fail to start; see the log above")
+
+
+def _drain_spawned(procs, grace):
+    """All workers received the stop event together. Share both wait budgets."""
+    deadline = time.monotonic() + grace + 2
+    for proc in procs:
+        proc.join(max(0, deadline - time.monotonic()))
+    stuck = [proc for proc in procs if proc.is_alive()]
+    for proc in stuck:
+        proc.kill()
+    deadline = time.monotonic() + 1
+    for proc in stuck:
+        proc.join(max(0, deadline - time.monotonic()))
