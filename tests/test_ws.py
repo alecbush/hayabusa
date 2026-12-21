@@ -11,6 +11,11 @@ import threading
 import time
 import unittest
 
+if __package__:
+    from ._child import child_process
+else:
+    from _child import child_process
+
 from hayabusa import Hayabusa, HTTPException, serve, upgradeWebSocket
 
 PORT = 8060
@@ -238,11 +243,11 @@ class Client:
 def start_server(port, **opts):
     pid = os.fork()
     if pid == 0:
-        os.setsid()
-        import logging
-        logging.getLogger("hayabusa").setLevel(logging.CRITICAL)
-        serve(app, port=port, **opts)
-        os._exit(0)
+        with child_process():
+            os.setsid()
+            import logging
+            logging.getLogger("hayabusa").setLevel(logging.CRITICAL)
+            serve(app, port=port, **opts)
     for _ in range(50):
         try:
             socket.create_connection(("127.0.0.1", port)).close()

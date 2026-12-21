@@ -67,6 +67,8 @@ def create_order(c):
     return c.json(order, 201)
 ```
 
+Workers form a balanced tree with one socket pair per link. With N workers the master holds 2 × (N − 1) relay descriptors, and each worker uses at most three relay sockets. Messages can cross several workers. A slow or restarting intermediate worker may delay delivery to its branch, and full queues can drop messages. Use durable storage for events that clients must be able to replay.
+
 The relay reaches the workers of one server. To fan out across several servers, subscribe each server to a shared broker (Redis, NATS, PostgreSQL `LISTEN`) in a background thread and call `app.publish()` when a message arrives.
 
 ## Authentication

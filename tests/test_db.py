@@ -10,6 +10,11 @@ import unittest
 import uuid
 from typing import Any
 
+if __package__:
+    from ._child import child_process
+else:
+    from _child import child_process
+
 from hayabusa.db import (
     _applied, _AppliedMigration, _Compiler, AlterColumn, apply_migrations, AutoField, col, ColumnExists, Conflict,
     create_table_sql, CreateTables, Database, DbError, diff, downgrade, drop_tables, DropColumn, DropTable, fn,
@@ -1733,9 +1738,9 @@ class SQLiteHardeningTests(unittest.TestCase):
                 warnings.simplefilter("ignore", DeprecationWarning)  # forking with threads: this test's point
                 pid = os.fork()
             if pid == 0:
-                gc.collect()
-                os.write(w, b"freed" if os.getpid() in freed else b"kept")
-                os._exit(0)
+                with child_process():
+                    gc.collect()
+                    os.write(w, b"freed" if os.getpid() in freed else b"kept")
             os.close(w)
             os.waitpid(pid, 0)
             answer = os.read(r, 16)

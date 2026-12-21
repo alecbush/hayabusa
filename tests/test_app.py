@@ -14,6 +14,11 @@ import threading
 import time
 import unittest
 
+if __package__:
+    from ._child import child_process
+else:
+    from _child import child_process
+
 from hayabusa import Hayabusa, HTTPException, cli, threaded
 from hayabusa.db import Database, DbError, Unavailable
 from hayabusa import middleware as mw
@@ -864,6 +869,43 @@ class ServerTests(unittest.TestCase):
         self.fail("orphaned workers still serve the port")
 
 
+class RelayTests(unittest.TestCase):
+    def test_tree_delivers_once_to_every_worker(self):
+        from hayabusa.server import _relay_tree, _Hub
+        from unittest.mock import Mock
+        import select
+        for seq in (False, True):
+            if seq:
+                try:
+                    probe = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+                except (AttributeError, OSError):
+                    continue
+                for sock in probe:
+                    sock.close()
+            links = _relay_tree(9, seq)
+            for row in links:
+                for sock in row:
+                    self.addCleanup(sock.close)
+            self.assertEqual(sum(map(len, links)), 16)
+            self.assertLessEqual(max(map(len, links)), 3)
+            hubs = [_Hub(None, None, (row, seq), 1024) for row in links]
+            for hub in hubs:
+                hub.publish = Mock(wraps=hub.publish)
+            readers = {p.s: (hub, p) for hub in hubs for p in hub.peers}
+            for data in ("hello", b"binary"):
+                hubs[8].publish("news", data)
+            for _ in range(12):
+                ready = select.select(list(readers), [], [], 0.1)[0]
+                if not ready:
+                    break
+                for sock in ready:
+                    hub, peer = readers[sock]
+                    hub.receive(peer)
+            for hub in hubs:
+                self.assertEqual([call.args for call in hub.publish.call_args_list],
+                                 [("news", "hello"), ("news", b"binary")])
+
+
 class SendQueueTests(unittest.TestCase):
     """a WebSocket / Push queue grows in place (a bytes join copied all of it per frame) and keeps every byte"""
 
@@ -971,12 +1013,14 @@ class DatabaseForkTests(unittest.TestCase):
         r, w = os.pipe()
         pid = os.fork()
         if pid == 0:
-            ok = db._conn() is not mine and any(c is mine for c in db._inherited)
-            db.sql("insert into t values (1)").run()
-            os.write(w, b"1" if ok else b"0")
-            os._exit(0)
+            with child_process():
+                ok = db._conn() is not mine and any(c is mine for c in db._inherited)
+                db.sql("insert into t values (1)").run()
+                os.write(w, b"1" if ok else b"0")
+        os.close(w)
         os.waitpid(pid, 0)
-        self.assertEqual(os.read(r, 1), b"1")
+        with os.fdopen(r, "rb") as reader:
+            self.assertEqual(reader.read(1), b"1")
         self.assertIs(db._conn(), mine)
         self.assertEqual(db.sql("select count(*) from t").scalar(), 1)
 

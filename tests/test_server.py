@@ -5,6 +5,11 @@ import socket
 import time
 import unittest
 
+if __package__:
+    from ._child import child_process
+else:
+    from _child import child_process
+
 from hayabusa.db import Database, DbError
 from hayabusa import Hayabusa, HTTPException, serve, threaded
 
@@ -541,11 +546,11 @@ class Server(unittest.TestCase):
     def setUpClass(cls):
         cls.pid = os.fork()
         if cls.pid == 0:
-            os.setsid()
-            import logging
-            logging.getLogger("hayabusa").setLevel(logging.CRITICAL)
-            serve(app, port=PORT, workers=2, request_timeout=1, idle_timeout=1, grace=5, max_buffered=4 * 1024 * 1024)
-            os._exit(0)
+            with child_process():
+                os.setsid()
+                import logging
+                logging.getLogger("hayabusa").setLevel(logging.CRITICAL)
+                serve(app, port=PORT, workers=2, request_timeout=1, idle_timeout=1, grace=5, max_buffered=4 * 1024 * 1024)
         for _ in range(50):
             try:
                 socket.create_connection(("127.0.0.1", PORT)).close()
@@ -776,6 +781,18 @@ class Server(unittest.TestCase):
         self.assertGreaterEqual(oks, 4)  # every worker reconnects on its next request
 
 
+class ChildProcessTests(unittest.TestCase):
+    def test_failed_start_exits_child(self):
+        import contextlib
+        import io
+        pid = os.fork()
+        if pid == 0:
+            with contextlib.redirect_stderr(io.StringIO()), child_process():
+                raise OSError("startup failed")
+            os._exit(2)
+        self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 1)
+
+
 class DatabaseTests(unittest.TestCase):
     @needs_pg
     def test_query_timeout_cancels_the_statement(self):
@@ -804,11 +821,11 @@ def _start(port, target=None, **opts):
     """fork a server in its own process group -> master pid; target() replaces serve(app, ...)"""
     pid = os.fork()
     if pid == 0:
-        os.setsid()
-        import logging
-        logging.getLogger("hayabusa").setLevel(logging.CRITICAL)
-        (target or (lambda: serve(app, port=port, **opts)))()
-        os._exit(0)
+        with child_process():
+            os.setsid()
+            import logging
+            logging.getLogger("hayabusa").setLevel(logging.CRITICAL)
+            (target or (lambda: serve(app, port=port, **opts)))()
     for _ in range(50):
         try:
             socket.create_connection(("127.0.0.1", port)).close()
@@ -1064,13 +1081,13 @@ class Recovery(unittest.TestCase):
         port = PORT + 4
         pid = os.fork()
         if pid == 0:
-            os.setsid()
-            import logging
-            import resource
-            logging.getLogger("hayabusa").setLevel(logging.CRITICAL)
-            resource.setrlimit(resource.RLIMIT_NOFILE, (40, 40))
-            serve(app, port=port, workers=1, idle_timeout=30)
-            os._exit(0)
+            with child_process():
+                os.setsid()
+                import logging
+                import resource
+                logging.getLogger("hayabusa").setLevel(logging.CRITICAL)
+                resource.setrlimit(resource.RLIMIT_NOFILE, (40, 40))
+                serve(app, port=port, workers=1, idle_timeout=30)
         socks = []
         try:
             time.sleep(0.8)
@@ -1102,11 +1119,11 @@ class GracefulShutdown(unittest.TestCase):
         port = PORT + 2
         pid = os.fork()
         if pid == 0:
-            os.setsid()
-            import logging
-            logging.getLogger("hayabusa").setLevel(logging.CRITICAL)
-            serve(app, port=port, workers=1, grace=5)
-            os._exit(0)
+            with child_process():
+                os.setsid()
+                import logging
+                logging.getLogger("hayabusa").setLevel(logging.CRITICAL)
+                serve(app, port=port, workers=1, grace=5)
         time.sleep(0.8)
         s = socket.create_connection(("127.0.0.1", port))
         s.settimeout(5)
@@ -1128,9 +1145,9 @@ class GracefulShutdown(unittest.TestCase):
         port = PORT + 1
         pid = os.fork()
         if pid == 0:
-            os.setsid()
-            serve(app, port=port, workers=1, grace=5)
-            os._exit(0)
+            with child_process():
+                os.setsid()
+                serve(app, port=port, workers=1, grace=5)
         time.sleep(0.8)
         s = socket.create_connection(("127.0.0.1", port))
         s.settimeout(5)
@@ -1155,11 +1172,11 @@ class GracefulShutdown(unittest.TestCase):
         for delay in (0.3, 1.0):  # during the master's pause before the restart, and as it forks the new worker
             pid = os.fork()
             if pid == 0:
-                os.setsid()
-                import logging
-                logging.getLogger("hayabusa").setLevel(logging.CRITICAL)
-                serve(app, port=port, workers=1, grace=2)
-                os._exit(0)
+                with child_process():
+                    os.setsid()
+                    import logging
+                    logging.getLogger("hayabusa").setLevel(logging.CRITICAL)
+                    serve(app, port=port, workers=1, grace=2)
             time.sleep(0.5)
             try:
                 socket.create_connection(("127.0.0.1", port)).sendall(b"GET /crash HTTP/1.1\r\nHost: x\r\n\r\n")

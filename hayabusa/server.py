@@ -2341,7 +2341,7 @@ class _Hub:
                 self.sel.unregister(p.s)
                 return
             if self.seq:
-                self._deliver(d)
+                self._deliver(p, d)
                 continue
             buf = p.inbuf + d
             i = 0
@@ -2349,11 +2349,18 @@ class _Hub:
                 n = int.from_bytes(buf[i:i + 4], "big")
                 if len(buf) - i - 4 < n:
                     break
-                self._deliver(buf[i + 4:i + 4 + n])
+                self._deliver(p, buf[i + 4:i + 4 + n])
                 i += 4 + n
             p.inbuf = buf[i:]
 
-    def _deliver(self, msg):
+    def _deliver(self, source, msg):
+        # A tree has exactly one path between workers. Forward the original
+        # bytes to the other branches, preserving order without echoing.
+        if len(self.peers) > 1:
+            frame = msg if self.seq else len(msg).to_bytes(4, "big") + msg
+            for peer in self.peers:
+                if peer is not source:
+                    self._send(peer, frame)
         binary = msg[0]
         tl = int.from_bytes(msg[1:3], "big")
         topic = msg[3:3 + tl].decode("utf-8", "replace")
@@ -2545,6 +2552,27 @@ def default_workers():
     return n
 
 
+def _relay_tree(workers, seq):
+    """One pair per tree edge. The master keeps both ends for worker restarts."""
+    links = [[] for _ in range(workers)]
+    try:
+        for child in range(1, workers):
+            parent = (child - 1) // 2
+            a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET) if seq else socket.socketpair()
+            links[parent].append(a)
+            links[child].append(b)
+            for x in (a, b):
+                with __import__("contextlib").suppress(OSError):
+                    x.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 20)
+                    x.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
+    except OSError:
+        for row in links:
+            for sock in row:
+                sock.close()
+        raise
+    return links
+
+
 def serve(app, port=3000, host="0.0.0.0", workers=None, backlog=2048, worker_timeout=30.0, **opts):
     """run `app` on worker processes until SIGTERM/SIGINT, then drain and return.
     worker_timeout: a worker whose event loop has not turned for this many seconds (an inline handler
@@ -2578,7 +2606,7 @@ def serve(app, port=3000, host="0.0.0.0", workers=None, backlog=2048, worker_tim
     log.info("listening on http://%s:%d with %d workers", host, port, workers)
     _apply_selector_override()
     relay = None
-    if workers > 1:  # a private channel between every pair of workers relays pub/sub messages
+    if workers > 1:
         seq = hasattr(socket, "SOCK_SEQPACKET") and os.name != "nt"  # reliable + keeps message boundaries
         if seq:
             try:  # macOS defines SOCK_SEQPACKET but refuses it on Unix sockets (EPROTONOSUPPORT)
@@ -2586,16 +2614,7 @@ def serve(app, port=3000, host="0.0.0.0", workers=None, backlog=2048, worker_tim
                     x.close()
             except OSError:
                 seq = False
-        mesh = [[None] * workers for _ in range(workers)]
-        for i in range(workers):
-            for j in range(i + 1, workers):
-                a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET) if seq else socket.socketpair()
-                for x in (a, b):
-                    with __import__("contextlib").suppress(OSError):
-                        x.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 20)
-                        x.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
-                mesh[i][j], mesh[j][i] = a, b
-        relay = (mesh, seq)
+        relay = (_relay_tree(workers, seq), seq)
     if fork:
         _serve_fork(app, socks, workers, opts, relay, worker_timeout)
     else:
@@ -2640,11 +2659,11 @@ def _serve_fork(app, socks, workers, opts, relay=None, worker_timeout=0):
                 signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP)
                 pubsub = None
                 if relay:
-                    mesh, seq = relay
-                    mine = [mesh[i][j] for j in range(len(mesh)) if j != i]
-                    for row in mesh:  # keep only this worker's channel ends
+                    links, seq = relay
+                    mine = links[i]
+                    for row in links:  # keep only this worker's channel ends
                         for x in row:
-                            if x is not None and x not in mine:
+                            if row is not mine:
                                 x.close()
                     pubsub = (mine, seq)
                 signal.signal(signal.SIGALRM, signal.SIG_DFL)
@@ -2732,7 +2751,7 @@ def _serve_spawn(app, ls, workers, opts, relay=None, worker_timeout=0):
     boot_mark, boot_fails = [0.0] * workers, [0] * workers
 
     def start(i):
-        pubsub = ([relay[0][i][j] for j in range(workers) if j != i], relay[1]) if relay else None
+        pubsub = (relay[0][i], relay[1]) if relay else None
         boot_mark[i] = beats[i] = time.monotonic() + 30  # a spawned worker imports the app first: allow for a slow start
         p = ctx.Process(target=_spawn_target, args=(modname, attr, ls, opts, ev, pubsub, (beats, i, worker_timeout), accept_lock),
                         daemon=True)
