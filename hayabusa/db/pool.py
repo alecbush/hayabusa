@@ -15,6 +15,7 @@ from .dialects import MySQLDialect, PostgresDialect, SQLiteDialect
 from .errors import Conflict, DbError, Unavailable
 
 FAIL_FAST_SECONDS = 2.0  # after a failed connect, fail at once for this long instead of waiting again
+IDLE_PING = 30.0  # seconds a connection may sit idle before its next use checks that it still answers
 log = logging.getLogger("hayabusa")
 MAX_CONNECTIONS = 64  # default connections per server, split across its workers: see docs/database.md
 
@@ -40,10 +41,11 @@ class _Held:
     """one thread's connection. busy counts the statements, transactions and pins using it right now.
     With max_connections, free holds one token while the connection is idle: the owner and a thread that
     would take it over both pop it (atomic), so the owner's common case needs no lock."""
-    __slots__ = ("c", "busy", "thread", "free", "__weakref__")
+    __slots__ = ("c", "busy", "thread", "free", "used", "__weakref__")
 
     def __init__(self):
         self.c, self.busy, self.thread, self.free = None, 0, threading.current_thread(), []
+        self.used = time.monotonic()  # when the connection was last opened or released
 
 
 def _take(h):
@@ -207,7 +209,7 @@ class Database:
             raise Unavailable(_LOST)
         if not self._max:
             c = h.c
-            if c is None or getattr(c, "broken", False):
+            if c is None or getattr(c, "broken", False) or not h.busy and self._stale(h):
                 if tl.depth:  # a new connection would run the rest of the block outside any transaction
                     tl.lost = True
                     self.close()
@@ -220,7 +222,7 @@ class Database:
                 tl.depth = 0
             h.busy += 1
             return c
-        if tl.depth and h.c is not None and getattr(h.c, "broken", False):
+        if tl.depth and (h.c is None or getattr(h.c, "broken", False)):  # closed or lost inside a transaction
             tl.lost = True
             self.close()
             raise Unavailable(_LOST)
@@ -229,7 +231,7 @@ class Database:
             if h.busy:  # nested in a transaction or a pin: this thread holds it already
                 h.busy += 1
                 return c
-            if _take(h):  # still ours: no other thread took it over while it was idle
+            if _take(h) and not self._stale(h):  # still ours: no other thread took it over while it was idle
                 h.busy = 1
                 return c
         with self._cv:
@@ -257,7 +259,7 @@ class Database:
                             with contextlib.suppress(Exception):
                                 c.close()
                             c = None
-                        h.c = c
+                        h.c, h.used = c, v.used
                         break
                     left = end - time.monotonic()
                     if left <= 0:
@@ -267,8 +269,8 @@ class Database:
             finally:
                 self._waiters -= 1
             h.busy += 1
-            if h.c is not None:
-                return h.c
+        if h.c is not None and not (h.busy == 1 and self._stale(h)):  # (checked outside the lock: it may wait)
+            return h.c
         try:
             h.c = self._connect()
         except BaseException:
@@ -280,10 +282,33 @@ class Database:
         tl.depth = 0
         return h.c
 
+    def _stale(self, h):
+        """True when h's connection sat idle for IDLE_PING seconds and no longer answers (the database restarted,
+        a firewall or MySQL's wait_timeout dropped it): it is closed, for the caller to reconnect in its place.
+        Without this the next request on every idle connection failed."""
+        if time.monotonic() - h.used < IDLE_PING:
+            return False
+        c = h.c
+        try:
+            cur = c.cursor()
+            cur.execute("SELECT 1")
+            cur.fetchall()
+            cur.close()
+            if not self._explicit_tx:
+                c.rollback()  # end the implicit transaction the driver opened for it
+            h.used = time.monotonic()
+            return False
+        except Exception:
+            with contextlib.suppress(Exception):
+                c.close()
+            h.c = None
+            return True
+
     def _release(self):
         h = self._tl.h
         h.busy -= 1
         if not h.busy:
+            h.used = time.monotonic()
             # the connection goes back to the pool (or to this thread's next request): a transaction begun by hand
             # and left open would carry its uncommitted rows and its locks to whoever uses it next
             left_open = h.c is not None and self._in_tx(h.c)
@@ -382,7 +407,10 @@ class Database:
                 with contextlib.suppress(Exception):
                     cur.close()
             if getattr(self._tl, "depth", 0) == 0 and not self._explicit_tx:
-                c.commit()  # outside a transaction every statement commits by itself
+                try:
+                    c.commit()  # outside a transaction every statement commits by itself
+                except Exception as e:  # a connection lost here must be closed, or it fails every later statement
+                    self._raise(e, c)
             return res
         finally:
             self._release()
@@ -540,9 +568,15 @@ def _set_query_timeout(scheme, c, qt):
 
 
 def _is_disconnect(e):
-    return isinstance(e, (OSError, ConnectionError)) or type(e).__name__ in ("OperationalError", "InterfaceError") and any(
-        w in str(e).lower() for w in ("lost connection", "gone away", "closed", "broken pipe", "not connected",
-                                      "end-of-file"))
+    if isinstance(e, (OSError, ConnectionError)):
+        return True
+    if type(e).__name__ not in ("OperationalError", "InterfaceError"):
+        return False
+    code = e.args[0] if e.args else None
+    if isinstance(code, int):  # MySQL drivers give the error number: the text may quote the app's own data ('closed')
+        return code in (0, 2006, 2013, 2055)  # 0: pymysql on a connection already closed; then gone away, lost (2)
+    return any(w in str(e).lower() for w in ("lost connection", "gone away", "closed", "broken pipe", "not connected",
+                                             "end-of-file"))
 
 
 _MY_QUOTED = re.compile(r"""('(?:[^'\\]|\\.|'')*'|"(?:[^"\\]|\\.|"")*"|`(?:[^`]|``)*`)""", re.S)

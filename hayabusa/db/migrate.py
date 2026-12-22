@@ -332,7 +332,11 @@ class RenameTable(Operation):
         d = db.dialect
         if d.name == "mysql":
             return ["RENAME TABLE %s TO %s" % (d.quote(self.old), d.quote(self.new))]
-        return ["ALTER TABLE %s RENAME TO %s" % (d.quote(self.old), d.quote(self.new))]
+        sql = ["ALTER TABLE %s RENAME TO %s" % (d.quote(self.old), d.quote(self.new))]
+        if d.name == "sqlite":  # _run turns legacy_alter_table on for rebuilds; under it a rename leaves the
+            # REFERENCES of other tables pointing at the old name
+            sql = ["PRAGMA legacy_alter_table = OFF"] + sql + ["PRAGMA legacy_alter_table = ON"]
+        return sql
 
     def state(self, state):
         state[self.new] = state.pop(self.old, None) or _entry(state, self.new)
@@ -687,7 +691,8 @@ def _applied(db, create=True):
 
 
 def _run(db, name, ops, up):
-    """run one migration's operations, then record it (up) or forget it (down)"""
+    """run one migration's operations, then record it (up) or forget it (down) -> False when another process
+    applied it first (SQLite, which has no migration lock: the transaction is what makes them take turns)"""
     d = db.dialect
     if d.name == "sqlite":  # table rebuilds must not fire ON DELETE CASCADE: FK enforcement off, checked at the end
         if getattr(db._tl, "depth", 0):  # (SQLite ignores the PRAGMA inside a transaction)
@@ -697,6 +702,8 @@ def _run(db, name, ops, up):
         db.execute_raw("PRAGMA legacy_alter_table = ON")  # else the rebuild's RENAME fails on views of the table
     try:
         with db.transaction() if d.name in ("postgresql", "sqlite") else contextlib.nullcontext():
+            if up and d.name == "sqlite" and Query(_AppliedMigration, db).where(name=name).exists():
+                return False
             for op in ops:  # one at a time: later operations see earlier changes
                 op.run(db)
             if d.name == "sqlite":
@@ -711,6 +718,7 @@ def _run(db, name, ops, up):
         if d.name == "sqlite":
             db.execute_raw("PRAGMA foreign_keys = ON")
             db.execute_raw("PRAGMA legacy_alter_table = OFF")
+    return True
 
 
 MIGRATION_LOCK_WAIT = 600.0  # seconds upgrade()/downgrade() wait for another server's migration run to end
@@ -723,6 +731,14 @@ def _migration_lock(db):
     Server only; the lock is the session's, so a run that dies releases it."""
     d = db.dialect
     with db._pin(), db._no_query_timeout():  # a migration may run for minutes
+        if d.name == "sqlite":  # no lock to take: wait for the other run's transaction as long as a lock would
+            old = db._execute("PRAGMA busy_timeout").rows[0][0]
+            db.execute_raw("PRAGMA busy_timeout = %d" % (MIGRATION_LOCK_WAIT * 1000))
+            try:
+                yield
+            finally:
+                db.execute_raw("PRAGMA busy_timeout = %d" % old)
+            return
         if d.try_lock is None:
             yield
             return
@@ -759,7 +775,8 @@ def upgrade(migrations, db, dry_run=False, to=None):
                 continue
             failed = next((p for p in m.pre if not p(db)), None)
             if failed is None:
-                _run(db, m.name, m.operations, True)
+                if not _run(db, m.name, m.operations, True):
+                    continue
             elif m.on_fail == "halt":
                 raise PreconditionFailed("migration %s: precondition %r is false" % (m.name, failed))
             elif m.on_fail == "skip":

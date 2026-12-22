@@ -363,19 +363,23 @@ class Req:
         except (ValueError, RecursionError):  # RecursionError: nested deeper than the parser goes
             raise HTTPException(400, "invalid JSON body") from None
 
-    def parseBody(self):
+    def parseBody(self, multi=False):
         """form body -> dict. urlencoded fields are str; multipart files are UploadFile
-        (filename is reduced to its base name; still treat it as untrusted)."""
+        (filename is reduced to its base name; still treat it as untrusted). A field sent more than once keeps
+        its last value; multi=True gives every field as a list of all its values (checkboxes, multi-selects)."""
         ct = self.header("content-type") or ""
         if ct.startswith("multipart/form-data"):
-            return _parse_multipart(ct, self.body)
-        if not ct.startswith("application/x-www-form-urlencoded"):
+            pairs = _parse_multipart(ct, self.body)
+        elif not ct.startswith("application/x-www-form-urlencoded"):
             raise HTTPException(415, "expected a form body")
+        else:
+            pairs = [(unquote(k.replace("+", " ")), unquote(v.replace("+", " ")))
+                     for k, _, v in (pair.partition("=") for pair in self.body.decode("latin-1").split("&") if pair)]
+        if not multi:
+            return dict(pairs)
         out = {}
-        for pair in self.body.decode("latin-1").split("&"):
-            if pair:
-                k, _, v = pair.partition("=")
-                out[unquote(k.replace("+", " "))] = unquote(v.replace("+", " "))
+        for k, v in pairs:
+            out.setdefault(k, []).append(v)
         return out
 
 
@@ -406,7 +410,7 @@ def _parse_multipart(ct, body, max_parts=1000):
     if len(segs) < 2 or not segs[-1].startswith(b"--") or (start and body[start - 2:start] != b"\r\n"):
         raise HTTPException(400, "malformed multipart body")  # no delimiter, no closing one, or junk before the first
     headers = BytesParser(policy=policy.HTTP)
-    out = {}
+    out = []  # (name, value) in the order sent
     for seg in segs[:-1]:
         eol = seg.find(b"\r\n")
         if eol < 0 or seg[:eol].strip(b" \t"):  # only transport padding may follow a delimiter on its line
@@ -428,12 +432,12 @@ def _parse_multipart(ct, body, max_parts=1000):
         filename = part.get_filename()
         if filename is not None:
             base = filename.replace("\\", "/").rsplit("/", 1)[-1]
-            out[name] = UploadFile("" if base in (".", "..") else base, part.get_content_type(), data)  # "..": the parent folder
+            out.append((name, UploadFile("" if base in (".", "..") else base, part.get_content_type(), data)))  # "..": the parent folder
         else:
             try:
-                out[name] = data.decode(part.get_content_charset() or "utf-8", "replace")
+                out.append((name, data.decode(part.get_content_charset() or "utf-8", "replace")))
             except LookupError:  # a charset Python does not know, from the client: not a 500
-                out[name] = data.decode("utf-8", "replace")
+                out.append((name, data.decode("utf-8", "replace")))
     return out
 
 
@@ -983,6 +987,12 @@ class Hayabusa:
             self._frozen = None
             return path_or_mw
         path = path_or_mw
+        if path is not None and path != "*":
+            base = path[:-2] if path.endswith("/*") else path
+            # a route parameter or an inner wildcard would match no request: the middleware (an auth check?) would
+            # never run. (A ":" inside a segment, "/a:b", is a literal one.)
+            if "/:" in base or "*" in base:
+                raise ValueError('middleware pattern %r: only "*", an exact path or "/prefix/*" are supported' % path)
 
         def add(fn):
             self._mws.append((path, fn))

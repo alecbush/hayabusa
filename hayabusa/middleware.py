@@ -136,11 +136,12 @@ def session(secret, cookie="session", max_age=14 * 86400, secure=False, same_sit
             data = {}
         before = json.dumps(data, sort_keys=True)
         c.set("session", data)
-        res = next()
-        if not data:
-            if raw:
-                c.cookie(cookie, "", max_age=0, secure=secure, same_site=same_site)
-        elif json.dumps(data, sort_keys=True) != before:
-            c.cookie(cookie, sign(secret, data), max_age=max_age, secure=secure, same_site=same_site)
-        return res
+        try:
+            return next()
+        finally:  # also when the handler raises: a sign-in or sign-out before the error still counts
+            if not data:
+                if raw:
+                    c.cookie(cookie, "", max_age=0, secure=secure, same_site=same_site)
+            elif json.dumps(data, sort_keys=True) != before:
+                c.cookie(cookie, sign(secret, data), max_age=max_age, secure=secure, same_site=same_site)
     return mw

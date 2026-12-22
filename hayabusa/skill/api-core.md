@@ -18,7 +18,7 @@ Public names in `hayabusa` (from `hayabusa/__init__.py`):
 | `upgradeWebSocket` | function / decorator | [WebSockets](#websockets) |
 | `threaded` | decorator | [Concurrency](#concurrency-inline-vs-threaded) |
 | `serve` | function | [Running the server](#running-the-server-listen-and-serve) |
-| `__version__` | str (e.g. `"0.3.2"`) | |
+| `__version__` | str (e.g. `"0.4.0"`) | |
 
 Submodules load only when imported: `hayabusa.db`, `hayabusa.schema`, `hayabusa.templates`, `hayabusa.middleware` (documented in other sections). `from hayabusa import db` works.
 
@@ -324,7 +324,7 @@ assert app.request("/gone")[::2] == (404, b"Not Found")    # bypasses notFound
 | `cookie(name=None)` | `-> str \| None` / `dict` | Cookie from the `Cookie` header; first occurrence wins; surrounding `"` stripped. |
 | `text()` | `-> str` | Body decoded as UTF-8 (invalid bytes replaced). |
 | `json()` | `-> Any` | `json.loads(body)`. Invalid or empty body raises `HTTPException(400, "invalid JSON body")`. Does not check `Content-Type`. |
-| `parseBody()` | `-> dict` | Form body. See below. Not cached: parses on every call. |
+| `parseBody(multi=False)` | `-> dict` | Form body. See below. Not cached: parses on every call. A repeated field keeps its last value; `multi=True` gives every field as a list of all its values. |
 
 `parseBody()`:
 
@@ -894,7 +894,7 @@ The migration commands run in the project folder and need `models.py` defining `
 3. WebSocket callbacks always run on the event loop; the same no-blocking rule applies. Do slow work in a thread and `ws.send()` from it.
 4. `Hayabusa(threaded=True)` makes WebSocket routes answer `500 WebSocket routes cannot be @threaded`. Keep `threaded=False` and mark HTTP handlers `@threaded` individually in apps with WebSockets (or set `handler._threaded = False` on the handler returned by `upgradeWebSocket`).
 5. A mounted sub-app's `threaded=True`, `notFound`, `onError`, `root`, `templates` and `max_body` are ignored; only routes and middleware are copied, at `app.route()` time. Register sub-app routes before mounting.
-6. Middleware patterns support only `*`, exact paths and `"/prefix/*"`. `app.use("/users/:id", mw)` never runs for `/users/1`; use `"/users/*"`.
+6. Middleware patterns support only `*`, exact paths and `"/prefix/*"`. `app.use("/users/:id", mw)` raises `ValueError`; use `"/users/*"`.
 7. A handler must return a response. Returning `None` (forgetting `return`) gives 500. Middleware must return `next()`'s result or call `next()`.
 8. `c.header()` appends; it never replaces. Setting `Content-Type` via `c.header` sends two `Content-Type` headers. Use `c.body(data, content_type=...)`.
 9. `HTTPException(status, message)`: `message` must be a `str`; a dict crashes the response. For JSON errors return `c.json(obj, status)`.

@@ -51,7 +51,7 @@ Reverting a dropped column or table brings back the structure, not the data.
 
 From Python, the same functions are `make_migration(db.models, name)`, `upgrade("migrations", db)` and `downgrade("migrations", db)`. Once a project has migration files, call `upgrade("migrations", db)` where it called `migrate(db.models)`, or run `hayabusa migrate` as a release step.
 
-Only one `upgrade` or `downgrade` runs at a time per database. On PostgreSQL and MySQL a database lock makes servers that migrate on start take turns: the first applies the files, the others wait (up to `MIGRATION_LOCK_WAIT`, 600 seconds) and then find nothing to do. SQLite has no such lock: run migrations from one place there.
+Only one `upgrade` or `downgrade` runs at a time per database. On PostgreSQL and MySQL a database lock makes servers that migrate on start take turns: the first applies the files, the others wait (up to `MIGRATION_LOCK_WAIT`, 600 seconds) and then find nothing to do. SQLite has no such lock: there a second run waits (as long) for the first one's transaction and skips what it applied.
 
 ## Data migrations
 

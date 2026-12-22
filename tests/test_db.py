@@ -233,6 +233,22 @@ class Suite:
         self.b3 = Book.create(title="Zig", price="7.99", author=self.bob)
 
     # -- hardening: each of these once did the wrong thing ---------------------------------------------
+    def test_to_many_condition_gives_each_row_once(self):
+        q = Author.where(Author.books.price > 10)  # Ann has two such books
+        self.assertEqual([a.name for a in q], ["Ann"])
+        self.assertEqual(q.one().name, "Ann")
+        self.assertEqual([a.name for a in q.order("name").limit(1).offset(1)], [])
+
+    def test_save_of_a_row_deleted_meanwhile(self):
+        b = Book.get(self.b3.id)
+        Book.where(id=b.id).delete()
+        b.title = "gone"
+        if self.db.dialect.name == "mysql":
+            b.save()  # MySQL cannot tell "no such row" from "nothing changed"
+        else:
+            with self.assertRaises(Book.NotFound):
+                b.save()
+
     def test_primary_key_of_a_saved_row_cannot_change(self):
         b = Book.get(self.b1.id)
         with self.assertRaises(AttributeError):
@@ -1538,6 +1554,47 @@ class SQLiteHardeningTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
         self.url = "sqlite:///" + os.path.join(self.dir, "h.db")
+
+    def test_renaming_a_referenced_table_keeps_its_foreign_keys(self):
+        db = Database(self.url)
+        db.sql("CREATE TABLE rn_a (id INTEGER PRIMARY KEY)").run()
+        db.sql("CREATE TABLE rn_b (id INTEGER PRIMARY KEY, a_id INTEGER REFERENCES rn_a (id))").run()
+        db.sql("INSERT INTO rn_a VALUES (1)").run()
+        db.sql("INSERT INTO rn_b VALUES (1, 1)").run()
+        upgrade([Migration("0001_rename", RenameTable("rn_a", "rn_w"))], db)
+        db.sql("INSERT INTO rn_b VALUES (2, 1)").run()  # was: no such table: main.rn_a
+        self.assertEqual(db.sql("SELECT count(*) FROM rn_b").scalar(), 2)
+        db.close()
+
+    def test_idle_connection_that_died_is_replaced(self):
+        from hayabusa.db import pool
+        for opts in ("", "?max_connections=2"):
+            db = Database(self.url + opts)
+            self.assertEqual(db.sql("SELECT 1").scalar(), 1)
+            h = db._tl.h
+            h.c.close()  # stands for a database restart while the connection sat idle
+            h.used -= pool.IDLE_PING + 1
+            self.assertEqual(db.sql("SELECT 2").scalar(), 2)
+            db.close()
+
+    def test_close_inside_a_pooled_transaction_does_not_go_on_in_autocommit(self):
+        db = Database(self.url + "?max_connections=2")
+        db.sql("CREATE TABLE cl (n INTEGER)").run()
+        with self.assertRaises(Unavailable):
+            with db.transaction():
+                db.sql("INSERT INTO cl VALUES (1)").run()
+                db.close()
+                db.sql("INSERT INTO cl VALUES (2)").run()  # was committed by itself
+        self.assertEqual(db.sql("SELECT count(*) FROM cl").scalar(), 0)
+        db.close()
+
+    def test_mysql_error_text_is_not_taken_for_a_lost_connection(self):
+        from hayabusa.db.pool import _is_disconnect
+        OperationalError = type("OperationalError", (Exception,), {})
+        self.assertFalse(_is_disconnect(OperationalError(1292, "Truncated incorrect DOUBLE value: 'closed'")))
+        self.assertTrue(_is_disconnect(OperationalError(2006, "MySQL server has gone away")))
+        self.assertTrue(_is_disconnect(type("InterfaceError", (Exception,), {})(0, "")))
+        self.assertTrue(_is_disconnect(OperationalError("server closed the connection unexpectedly")))
 
     def test_read_then_write_transactions_wait_for_each_other(self):
         import threading

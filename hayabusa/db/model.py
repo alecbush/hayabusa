@@ -749,7 +749,11 @@ class Model:
             fields = [f for f in meta.fields if not f.primary_key and (
                 f.attr in dirty or f.kind == "json" and f.attr in d or isinstance(f, DateTime) and f.auto_now)]
             self.full_clean(fields)
-            Query(meta.model, db).where(meta.pk.col == self.pk)._update_values({f: d[f.attr] for f in fields})
+            n = Query(meta.model, db).where(meta.pk.col == self.pk)._update_values({f: d[f.attr] for f in fields})
+            # the row was deleted since it was loaded: saving "worked" and wrote nothing. (MySQL counts changed
+            # rows, not matched ones, so 0 there may only mean the values were the same.)
+            if fields and not n and db.dialect.name != "mysql":
+                raise type(self).NotFound("%s %r no longer exists" % (type(self).__name__, self.pk))
         else:
             self.full_clean()
             _insert(db, meta, [self])

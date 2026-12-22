@@ -13,7 +13,8 @@ Every handler and middleware receives the context `c`. The request is at `c.req`
 | `c.req.header("User-Agent")` | a header, case-insensitive; `c.req.header()` returns a dict with lower-case names |
 | `c.req.cookie("sid")` | a cookie; `c.req.cookie()` returns a dict |
 | `c.req.json()` | the parsed JSON body; invalid JSON answers 400 |
-| `c.req.parseBody()` | a form body as a dict (URL-encoded or multipart) |
+| `c.req.parseBody()` | a form body as a dict (URL-encoded or multipart); a field sent more than once keeps its last value |
+| `c.req.parseBody(multi=True)` | the same with every field as a list of all its values (checkboxes, multi-selects) |
 | `c.req.text()` | the body as a string |
 | `c.req.body` | the raw body bytes |
 

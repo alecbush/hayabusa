@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.4.0
+
+### Changed
+
+- **`app.use()` refuses a pattern that could never match.** Middleware patterns are `*`, an exact path or `"/prefix/*"`. A route parameter or an inner wildcard (`app.use("/users/:id/*", auth)`) was accepted and the middleware silently never ran; it now raises `ValueError` at startup.
+- **`save()` raises `Model.NotFound` when the row was deleted since it was loaded.** It used to return as if the update had been written. Not on MySQL, which cannot tell a missing row from unchanged values.
+- **A condition through a to-many relation gives each row once.** `Author.where(Author.books.price > 10)` returned an author once per matching book, so `.one()` raised `MultipleFound` and `limit()` pages repeated rows. No `.distinct()` is needed now. A query ordered by a column of the related table still repeats rows.
+
+### Fixed
+
+- **SQLite: `RenameTable` on a table that others reference.** The foreign keys of the other tables kept the old name, so every later insert into them failed with `no such table`, or the migration itself failed when they held rows.
+- **`session()` keeps a change made before the handler raised.** A sign-in or sign-out followed by an `HTTPException` (or any error) sent no cookie.
+- **Database connections that died while idle are replaced.** A connection idle for 30 seconds is checked before its next use, so a database restart, a failover or MySQL's `wait_timeout` no longer fails the next request on every idle connection.
+- **MySQL: a connection lost during the commit after a statement** is closed and replaced. It used to stay on its thread and fail every later statement.
+- **MySQL: an error whose text holds a word like `closed`** (from a value or a column name) is no longer taken for a lost connection. The driver's error number decides.
+- **`db.close()` inside `db.transaction()` with `max_connections`** fails the rest of the block with `Unavailable`, as without a pool. The following statements used to run and commit one by one on a new connection.
+- **SQLite: a second process that migrates at the same time** waits for the first (up to `MIGRATION_LOCK_WAIT`) and skips what it applied, instead of failing with `database is locked` after 5 seconds.
+
+### Added
+
+- `c.req.parseBody(multi=True)` gives every form field as a list of all its values, for checkboxes and multi-selects. Without it a repeated field keeps its last value, as before.
+- `hayabusa makemigrations` prints a warning when the migration it wrote drops a table or a column.
+- `python tests/test_app.py` passes from a checkout that is not installed.
+
 ## 0.3.2
 
 ### Security

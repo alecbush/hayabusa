@@ -231,7 +231,7 @@ rename(ann.id, "Ann")
 - **Threads:** a thread uses one connection at a time, and no other thread uses it meanwhile. You need no lock around queries. Threads share at most `max_connections` connections per process (see [Options](#options)); a thread keeps its connection between queries unless another thread needs one.
 - **Worker processes:** after `os.fork()`, the child drops the connection it inherited, without closing it, and opens a new one on its first query. This uses `os.register_at_fork`. A connection opened in the master process, for example by `migrate()` under `if __name__ == "__main__":` before `app.listen()`, therefore never serves a worker. Spawned workers (Windows, or `HAYABUSA_SPAWN=1`) import the modules again and get their own `Database` objects.
 - **Total connections:** at most `max_connections` per process. By default 64 per server split across its workers, so servers × 64 across a deployment. SQLite defaults to one connection per thread.
-- **Broken connections:** a connection that has dropped is closed and replaced on the next query. The failing statement raises `Unavailable`. A statement is never retried.
+- **Broken connections:** a connection that has dropped is closed and replaced on the next query. The failing statement raises `Unavailable`. A statement is never retried. A connection idle for 30 s is pinged before use and replaced if dead.
 - **Fail fast:** after a connect attempt fails, every connect attempt for the next `FAIL_FAST_SECONDS` seconds (`2.0`) raises `Unavailable("database unavailable (recent connect failure)")` at once. The failed attempt itself raises `Unavailable("cannot connect to the database: ...")`; a missing driver stays an `ImportError`.
 - **`db.close()`** closes the calling thread's connection only. The next query in that thread opens a new connection.
 
@@ -323,7 +323,7 @@ b = Book(title="Fast", price="29.90", author=ann)
 assert b.pk is None
 b.save()
 b.price += 5
-b.save()                                             # UPDATE books SET price = ... WHERE id = ...
+b.save()                                             # UPDATE books SET price = ... WHERE id = ...; Book.NotFound if the row was deleted meanwhile (not on MySQL)
 assert Book.get(b.id).price == decimal.Decimal("34.90")
 assert Book.get(title="Fast") == b
 rows = Book.insert(Book(title="A", author=ann), {"title": "B", "author": ann})
@@ -791,7 +791,7 @@ assert downgrade(code[:3], db2, to="0001") == ["0003_rename", "0002_seed"]
 6. **`if query:` raises.** Use `.exists()`; load with `.all()`.
 7. **`update()`/`delete()` need a condition**, or `.all_rows()`.
 8. **`select()` returns dicts**, and functions in it need a name.
-9. **`!=` skips `NULL`s**; to-many conditions repeat rows (add `.distinct()`).
+9. **`!=` skips `NULL`s**; to-many conditions give each row once, unless the query is ordered by a related table's column.
 10. **Paginate with `order()`**, `limit()` and `offset()`; without `order()` the row order is undefined.
 11. **Strict types:** `bool` fields need a real `bool`; `int` refuses `bool` and text; `datetime` needs an aware value; `date` refuses a `datetime`. Convert form values first.
 12. **`save()` writes only assigned columns.** Changing a JSON value in place is written too; `save()` of a row deleted elsewhere updates nothing and raises nothing.

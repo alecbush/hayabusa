@@ -434,7 +434,7 @@ Every exception and when it is raised is listed under [Database: Errors](databas
 - **Database calls block.** Mark every handler that uses models with `@threaded`; see [Concurrency](concurrency.md).
 - **`!=` skips `NULL`s.** `where(Book.published != d)` leaves out rows where `published` is `NULL`, as SQL does. Add `| Book.published.is_null()` to keep them.
 - **Brackets around comparisons.** `Book.price < 10 | Book.price > 100` is not what it looks like: write `(Book.price < 10) | (Book.price > 100)`.
-- **Conditions through to-many relations repeat rows.** `Author.where(Author.books.price > 1).all()` returns an author once per matching book. Add `.distinct()`. `count()` already counts each row once.
+- **Conditions through to-many relations.** `Author.where(Author.books.price > 1).all()` returns each author once, however many books match. The exception is a query ordered by a column of the related table (`.order(Author.books.title)`): it returns an author once per matching book.
 - **Paginate with `order()`.** Without it, row order is undefined.
 - **`update()` and `delete()` with `limit()`** work on the rows the ordered query selects; without `order()` those rows are arbitrary.
 - **`save()` of a row deleted elsewhere** updates nothing and raises nothing.

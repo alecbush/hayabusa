@@ -15,6 +15,7 @@ Migration files (in the project folder: models.py with `db = Database(url)` and 
 --sql prints the statements and runs nothing. Production needs no command: `python app.py` is the server.
 """
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -223,6 +224,12 @@ def makemigrations(args):
     hdb, db = _project()
     path = hdb.make_migration(db.models, ([a for a in args if a != "--empty"] or [None])[0], empty="--empty" in args)
     print("wrote %s: read it, then run `hayabusa migrate`" % path if path else "no changes: models.py matches migrations/")
+    if path:
+        with open(path, encoding="utf-8") as f:
+            up = f.read().partition("\ndown")[0]
+        drops = sorted(set(re.findall(r"Drop(?:Table|Column)\([^)]*\)", up)))
+        if drops:  # a model left out of db.bind() by mistake reads as "drop its table"
+            print("WARNING: this migration DESTROYS DATA: %s" % ", ".join(drops), file=sys.stderr)
 
 
 def migrate(args):

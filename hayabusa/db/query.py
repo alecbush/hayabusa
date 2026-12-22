@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as _dt
+import re
 import typing
 from typing import Any, Iterator
 
@@ -11,6 +12,8 @@ from .expr import _ON, _REF, Bin, Cmp, Col, Func, Ident, Node, Order, _agg_conv,
 from .expr import _col
 from .model import AutoField, DateTime, ForeignKey, Model, _converters, _hydrate, _insert
 from .pool import _db, _dicts
+
+_JOINED = re.compile(r"\bt[1-9][0-9]*\.").search  # a column of a joined table in compiled SQL (aliases t1, t2, ...)
 
 
 def _order_key(order):
@@ -277,7 +280,11 @@ class Query(typing.Generic[T]):
         group = [self._expr(comp, g) for g in (self._group or plain)]
         having = comp.where(self._having)
         order = [self._expr(comp, k) for k in self._order]
-        sql = "SELECT %s%s FROM %s" % ("DISTINCT " if self._distinct else "", ", ".join(cols), frm)
+        # a condition through a to-many relation joins one row per match: a model query still gives each row once.
+        # Not when it is ordered by a joined table's column (alias t1, t2, ...): PostgreSQL refuses that with DISTINCT
+        distinct = self._distinct or (comp.multi and what is None and self._select is None and self.model is not None
+                                      and not any(_JOINED(o) for o in order))
+        sql = "SELECT %s%s FROM %s" % ("DISTINCT " if distinct else "", ", ".join(cols), frm)
         if comp.join_sql:
             sql += " " + " ".join(comp.join_sql)
         if where:

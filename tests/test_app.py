@@ -3,6 +3,7 @@ handlers, the worker watchdog, fork-safe database connections, the project scaff
 Runs on Linux, macOS and Windows:   python tests/test_app.py"""
 import html
 import http.client
+import json
 import logging
 import os
 import signal
@@ -575,6 +576,32 @@ class AppTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             mw.session("short")
 
+    def test_session_change_is_kept_when_the_handler_raises(self):
+        self.app.use(mw.session("s" * 32))
+
+        @self.app.get("/login")
+        def login(c):
+            c.get("session")["uid"] = 7
+            raise HTTPException(403, "no")
+        st, h, _ = self.app.request("/login")
+        self.assertEqual(st, 403)
+        self.assertIn("session=", h["set-cookie"])
+
+    def test_middleware_pattern_that_could_never_match_is_refused(self):
+        for bad in ("/users/:id", "/users/:id/*", "/a/*/b", "/a*"):
+            with self.assertRaises(ValueError):  # it used to be accepted and silently never run (an auth check!)
+                self.app.use(bad, lambda c, next: next())
+        for ok in ("*", "/a", "/a/*"):
+            self.app.use(ok, lambda c, next: next())
+
+    def test_form_fields_sent_more_than_once(self):
+        self.app.post("/f", lambda c: c.json([c.req.parseBody(), c.req.parseBody(multi=True)]))
+        _, _, b = self.app.request("/f", "POST", {"Content-Type": "application/x-www-form-urlencoded"}, "a=1&a=2&b=3")
+        self.assertEqual(json.loads(b), [{"a": "2", "b": "3"}, {"a": ["1", "2"], "b": ["3"]}])
+        body = "".join('--X\r\nContent-Disposition: form-data; name="a"\r\n\r\n%s\r\n' % v for v in "12") + "--X--\r\n"
+        _, _, b = self.app.request("/f", "POST", {"Content-Type": "multipart/form-data; boundary=X"}, body)
+        self.assertEqual(json.loads(b), [{"a": "2"}, {"a": ["1", "2"]}])
+
     def test_threaded_in_process(self):
         seen = []
 
@@ -1026,7 +1053,7 @@ def _seqpacket_refused():
 @unittest.skipIf(WIN, "Windows never uses SOCK_SEQPACKET")
 class NoSeqPacketServerTests(ServerTests):
     """macOS defines SOCK_SEQPACKET but refuses it on Unix sockets: workers must still start and relay"""
-    env = {"PYTHONPATH": _seqpacket_refused()}
+    env = {"PYTHONPATH": os.pathsep.join([_seqpacket_refused(), os.path.dirname(os.path.dirname(os.path.abspath(__file__)))])}
 
 
 class DatabaseForkTests(unittest.TestCase):
