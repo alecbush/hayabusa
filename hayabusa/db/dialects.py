@@ -14,6 +14,7 @@ class Dialect:
     bool_type = "BOOLEAN"
     ilike = False                # native ILIKE
     lock_rows = ""               # ends the subquery that picks the rows of an UPDATE or DELETE
+    locks_groups = True          # lock_rows may follow DISTINCT, GROUP BY and HAVING
 
     def quote(self, ident):
         return '"%s"' % ident.replace('"', '""')
@@ -95,6 +96,7 @@ class PostgresDialect(Dialect):
     ilike = True
     # without it an UPDATE that waited for another one does not check its conditions again on the changed row
     lock_rows = " FOR UPDATE OF t0"
+    locks_groups = False
     # psycopg decodes every one of these itself (timestamps arrive in UTC: the session time zone)
     native = frozenset({"int", "bigint", "float", "text", "bool", "date", "time", "json", "bytes", "uuid", "decimal",
                         "datetime"})
@@ -169,6 +171,9 @@ class MySQLDialect(Dialect):
     try_lock = "SELECT GET_LOCK(CONCAT('hayabusa_migrate:', DATABASE()), 0)"  # lock names are server-wide
     unlock = "SELECT RELEASE_LOCK(CONCAT('hayabusa_migrate:', DATABASE()))"
     supports_returning = False
+    # without it the subquery takes shared locks, and two UPDATEs that both hold one on a row deadlock.
+    # (No OF t0: MariaDB does not know it.)
+    lock_rows = " FOR UPDATE"
     no_limit = 18446744073709551615
 
     def quote(self, ident):

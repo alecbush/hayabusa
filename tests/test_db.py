@@ -1869,7 +1869,9 @@ class PostgresHardeningTests(unittest.TestCase):
             __table__ = "h_parents"
             stock: int = 0
         for change in (lambda q: q.update(stock=Item.stock - 1), lambda q: q.distinct().update(stock=Item.stock - 1),
-                       lambda q: q.delete()):
+                       lambda q: q.distinct().limit(1).update(stock=Item.stock - 1),
+                       lambda q: q.group(Item.id).having(fn.count() == 1).update(stock=Item.stock - 1),
+                       lambda q: q.delete(), lambda q: q.distinct().limit(1).delete()):
             row = Item.using(db).create(stock=1)
             sold = []
 
@@ -1946,6 +1948,39 @@ class PostgresHardeningTests(unittest.TestCase):
         with self.assertRaises(DbError):  # refused, not cut to "a nam"
             upgrade([Migration("0002_shrink", AlterColumn(P2, "name"))], db)
         self.assertEqual(db.sql("SELECT name FROM h_parents").scalar(), "a name longer than five")
+
+
+@unittest.skipUnless(OTHER["mysql"], "set HAYABUSA_TEST_MYSQL")
+class MySQLUpdateTests(unittest.TestCase):
+    def test_updates_of_one_row_at_once_do_not_deadlock(self):
+        import threading
+        db = Database(OTHER["mysql"])
+        db.sql("DROP TABLE IF EXISTS h_items").run()
+        db.sql("CREATE TABLE h_items (id integer AUTO_INCREMENT PRIMARY KEY, stock integer NOT NULL)").run()
+
+        class Item(Model):
+            __table__ = "h_items"
+            stock: int = 0
+        try:
+            for _ in range(10):  # nearly every round deadlocked: each update held a shared lock on the row
+                row, start, sold, errors = Item.using(db).create(stock=5), threading.Barrier(8), [], []
+
+                def buy():
+                    try:
+                        db.sql("SELECT 1").scalar()  # connected before the race starts
+                        start.wait()
+                        sold.append(Item.using(db).where(Item.stock >= 1, id=row.id).update(stock=Item.stock - 1))
+                    except Exception as e:
+                        errors.append(e)
+                    finally:
+                        db.close()
+                ts = [threading.Thread(target=buy) for _ in range(8)]
+                [t.start() for t in ts]
+                [t.join() for t in ts]
+                self.assertEqual((errors, sum(sold), Item.using(db).get(row.id).stock), ([], 5, 0))
+        finally:
+            db.sql("DROP TABLE h_items").run()
+            db.close()
 
 
 class AlterOnDelete:

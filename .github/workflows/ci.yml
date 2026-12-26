@@ -2,6 +2,7 @@ name: CI
 on:
   workflow_call:
   push:
+    branches: ["**"]  # needed: with a tag filter alone, GitHub runs nothing for pushes to branches
     tags-ignore: ["v*", "core-v*"]  # release workflows run CI themselves on tags
   pull_request:
 

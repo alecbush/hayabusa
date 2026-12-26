@@ -631,9 +631,10 @@ class Query(typing.Generic[T]):
         meta = self.model._meta
         paged = self._limit is not None or self._offset
         q = self._clone(_include=(), _order=self._order if paged else (), _distinct=self._distinct and paged)
-        inner = q._compile(comp, [comp.col(comp.base, meta.pk)])[0]
-        if not (q._distinct or q._group or q._having):  # shortcut: PostgreSQL cannot lock these; use a transaction with a lock there
-            inner += comp.dia.lock_rows
+        if (q._distinct or q._group or q._having) and not comp.dia.locks_groups:
+            # one level deeper: the rows it picks are locked, and their where() conditions checked, around it
+            q = Query(self.model, self._dbobj).where(*self._where, meta.pk.col.in_(q.select(meta.pk.col)))
+        inner = q._compile(comp, [comp.col(comp.base, meta.pk)])[0] + comp.dia.lock_rows
         return "SELECT %s FROM (%s) sub" % (comp.dia.quote(meta.pk.column), inner)
 
     def _update_values(self, values):

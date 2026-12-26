@@ -12,6 +12,7 @@
 
 - **`@threaded` requests of a worker could all hang until it was restarted.** When two pool threads finished at the same moment, neither woke the event loop, and no later one did either. Inline handlers kept answering, so the watchdog did not see it.
 - **PostgreSQL: `update()` and `delete()` check their conditions again after waiting for another transaction.** `Product.where(Product.stock >= 1, id=pid).update(stock=Product.stock - 1)` could take the stock below zero when two requests ran it at once.
+- **MySQL: `update()`, `delete()` and `save()` of the same row at the same time no longer deadlock.** Each took a shared lock on the row first and then waited for the other's. Updates that lock several rows in a different order can still deadlock.
 - **Static files: extra slashes no longer pass middleware.** `/static/docs//private/x.txt` skipped middleware on `/static/docs/private/*`, and `/static/x.txt/` skipped middleware on exactly `/static/x.txt`. Both are 404 now.
 - **`hayabusa new` writes a `.dockerignore`.** The image held `.env`, the development database and `.git`. Projects made earlier need one too: see [Docker](docs/deployment.md#docker).
 - **A schema field with `min` or `max` answers 422** when a datetime or time has a UTC offset and the bound has none, or the reverse. It was a 500.
