@@ -158,6 +158,21 @@ class SchemaTests(unittest.TestCase):
             class B(schema.Schema):
                 dump: int
 
+    def test_bounds_of_a_time_with_and_without_offset(self):
+        utc = datetime.timezone.utc
+
+        class Aware(schema.Schema):
+            at: datetime.datetime = schema.field(min=datetime.datetime(2026, 1, 1, tzinfo=utc))
+
+        class Naive(schema.Schema):
+            at: datetime.datetime = schema.field(max=datetime.datetime(2026, 1, 1))
+        for cls, value, message in ((Aware, "2026-05-01T00:00:00", "must have a UTC offset"),  # was a TypeError, a 500
+                                    (Naive, "2025-05-01T00:00:00Z", "must not have a UTC offset")):
+            with self.assertRaises(schema.ValidationError) as e:
+                cls.parse({"at": value})
+            self.assertEqual(e.exception.errors, {"at": message})
+        self.assertEqual(Aware.parse({"at": "2026-05-01T00:00:00Z"}).at.month, 5)
+
     def test_in_an_app(self):
         app = Hayabusa()
         app.post("/authors", lambda c: c.json(Author.parse(c.req.json()), 201))

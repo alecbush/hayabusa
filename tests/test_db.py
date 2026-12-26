@@ -1860,6 +1860,34 @@ class PostgresHardeningTests(unittest.TestCase):
             self.db.sql("DROP TABLE IF EXISTS %s CASCADE" % t).run()
         self.db.close()
 
+    def test_an_update_checks_its_conditions_again_after_waiting(self):
+        import threading
+        db = self.db
+        db.sql("CREATE TABLE h_parents (id serial PRIMARY KEY, stock integer NOT NULL)").run()
+
+        class Item(Model):
+            __table__ = "h_parents"
+            stock: int = 0
+        for change in (lambda q: q.update(stock=Item.stock - 1), lambda q: q.distinct().update(stock=Item.stock - 1),
+                       lambda q: q.delete()):
+            row = Item.using(db).create(stock=1)
+            sold = []
+
+            def buy():
+                other = Database(self.url)
+                sold.append(change(Item.using(other).where(Item.stock >= 1, id=row.id)))
+                other.close()
+            t = threading.Thread(target=buy)
+            with db.transaction():  # the other sale waits for this one, then must see that nothing is left
+                Item.using(db).where(id=row.id).update(stock=0)
+                t.start()
+                end = time.monotonic() + 10
+                while not db.sql("SELECT COUNT(*) FROM pg_locks WHERE NOT granted").scalar():
+                    self.assertLess(time.monotonic(), end)
+                    time.sleep(0.01)
+            t.join()
+            self.assertEqual((sold, Item.using(db).get(row.id).stock), ([0], 0))
+
     def test_an_error_caught_inside_a_transaction_is_not_a_silent_rollback(self):
         db = self.db
         db.sql("CREATE TABLE h_coupons (code TEXT UNIQUE)").run()

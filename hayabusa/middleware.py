@@ -52,11 +52,11 @@ def cors(origins="*", methods="GET, POST, PUT, PATCH, DELETE, OPTIONS, QUERY", h
 
     def mw(c, next):
         origin = c.req.header("origin")
+        if origins != "*":  # on every answer: a cache must not give one made for another origin, or for none
+            c.header("Vary", "Origin")
         if origin is None or (origins != "*" and origin not in origins):
             return next()  # not a cross-origin browser request, or not allowed: no CORS headers, the browser blocks it
         c.header("Access-Control-Allow-Origin", "*" if origins == "*" else origin)
-        if origins != "*":
-            c.header("Vary", "Origin")
         if credentials:
             c.header("Access-Control-Allow-Credentials", "true")
         if c.req.method != "OPTIONS" or c.req.header("access-control-request-method") is None:
@@ -128,6 +128,8 @@ def session(secret, cookie="session", max_age=14 * 86400, secure=False, same_sit
         secret = secret.encode()
     if len(secret) < 32:
         raise ValueError("session secret must be at least 32 bytes")
+    # a key of its own: a token the app made with sign(secret, ...), such as a reset link, is no session cookie
+    secret = hmac.new(secret, b"session:" + cookie.encode(), hashlib.sha256).digest()
 
     def mw(c, next):
         raw = c.req.cookie(cookie)

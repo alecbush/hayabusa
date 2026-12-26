@@ -331,7 +331,7 @@ assert app.request("/gone")[::2] == (404, b"Not Found")    # bypasses notFound
 - `application/x-www-form-urlencoded`: `dict[str, str]`. A repeated field keeps the last value.
 - `multipart/form-data`: values are `str` for plain fields, `UploadFile` for file fields. A repeated field keeps the last value. Parts without a name are skipped.
 - Any other `Content-Type`: raises `HTTPException(415, "expected a form body")`.
-- Multipart without boundary or malformed: `HTTPException(400)`. More than 1000 parts: `HTTPException(413)`.
+- Multipart without boundary or malformed: `HTTPException(400)`. More than 1000 parts, or more than 10,000 urlencoded fields: `HTTPException(413)`.
 
 ### `UploadFile`
 
@@ -529,7 +529,7 @@ Registers `GET prefix` and `GET prefix/*` (HEAD works). Behaviour:
 - `Range` -> 206 (one range) or `multipart/byteranges` (up to 16 ranges); unsatisfiable -> 416; `If-Range` honoured.
 - Precompressed siblings: if `file.br` or `file.gz` exists and is not older than `file`, it is sent with `Content-Encoding` to clients whose `Accept-Encoding` accepts it (`Vary: Accept-Encoding`).
 - A directory serves its `index.html`; a directory URL without trailing slash gets 301 to the slash form. No directory listings.
-- Dot-files / dot-directories, paths escaping `directory` (`..`, symlinks out), and missing files -> `404 Not Found` via `HTTPException` (does not call `app.notFound`).
+- Dot-files / dot-directories, paths with `//`, file paths ending in `/`, paths escaping `directory` (`..`, symlinks out), and missing files -> `404 Not Found` via `HTTPException` (does not call `app.notFound`).
 - Content type from an internal table of web types, then `mimetypes`; `text/*`, JS, JSON, XML get `; charset=UTF-8`.
 - Files up to 4 MB are read on the event loop; larger ones are streamed from the thread pool.
 - Root static (`prefix="/"`) registers the pattern `/*`; patterns are tried in registration order, so register it after your pattern routes or it shadows them (static paths like `/about` still win).
@@ -876,7 +876,7 @@ Installed as the `hayabusa` console script; also `python -m hayabusa`. Invalid u
 
 | Command | Effect |
 |---|---|
-| `hayabusa new NAME` | Create project folder `NAME` (fails if it exists): `app.py`, `models.py`, `templates/base.html`, `templates/index.html`, `static/style.css`, `Dockerfile`, `requirements.txt`, `.gitignore`, plus the agent skill (as `hayabusa skill NAME`). |
+| `hayabusa new NAME` | Create project folder `NAME` (fails if it exists): `app.py`, `models.py`, `templates/base.html`, `templates/index.html`, `static/style.css`, `Dockerfile`, `requirements.txt`, `.gitignore`, `.dockerignore`, plus the agent skill (as `hayabusa skill NAME`). |
 | `hayabusa skill [FOLDER]` | Copy the packaged agent skill files (`hayabusa/skill/*.md`) to `FOLDER/.claude/skills/hayabusa/` (default `.`), overwriting. |
 | `hayabusa dev [SCRIPT]` | Run `python SCRIPT` (default `app.py`) with `HAYABUSA_DEBUG=1` and `WEB_CONCURRENCY=1` (unless already set). Polls every 0.5 s for changed `.py` files under the script's directory (skipping dot-dirs, `__pycache__`, `node_modules`, `venv`) and restarts the server (SIGTERM, then kill after 15 s). Templates are not watched (debug mode reloads them). `SCRIPT` must call `app.listen()` under `if __name__ == "__main__":`. |
 | `hayabusa makemigrations [NAME]` | Write the next migration file in `migrations/` from changes in `models.py`. |

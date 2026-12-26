@@ -185,9 +185,15 @@ def _ruled(conv, f):
         v = conv(v)
         if v is None:
             return v
-        if f.min is not None and v < f.min:
+        try:
+            low, high = f.min is not None and v < f.min, f.max is not None and v > f.max
+        except TypeError:  # Python does not compare a date or time that has a UTC offset with one that has none
+            if not isinstance(v, (_dt.datetime, _dt.time)):
+                raise
+            raise ValueError("must %s a UTC offset" % ("have" if v.tzinfo is None else "not have")) from None
+        if low:
             raise ValueError("must be at least %s" % f.min)
-        if f.max is not None and v > f.max:
+        if high:
             raise ValueError("must be at most %s" % f.max)
         if f.min_length is not None and len(v) < f.min_length:
             raise ValueError("length must be at least %d" % f.min_length)

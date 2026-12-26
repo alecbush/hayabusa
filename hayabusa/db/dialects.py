@@ -13,6 +13,7 @@ class Dialect:
     supports_returning = True    # INSERT ... RETURNING
     bool_type = "BOOLEAN"
     ilike = False                # native ILIKE
+    lock_rows = ""               # ends the subquery that picks the rows of an UPDATE or DELETE
 
     def quote(self, ident):
         return '"%s"' % ident.replace('"', '""')
@@ -92,6 +93,8 @@ class PostgresDialect(Dialect):
     try_lock = "SELECT pg_try_advisory_lock(4841424142555341)"  # any fixed key; advisory locks are per database
     unlock = "SELECT pg_advisory_unlock(4841424142555341)"
     ilike = True
+    # without it an UPDATE that waited for another one does not check its conditions again on the changed row
+    lock_rows = " FOR UPDATE OF t0"
     # psycopg decodes every one of these itself (timestamps arrive in UTC: the session time zone)
     native = frozenset({"int", "bigint", "float", "text", "bool", "date", "time", "json", "bytes", "uuid", "decimal",
                         "datetime"})

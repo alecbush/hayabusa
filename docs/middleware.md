@@ -76,7 +76,7 @@ What that means in practice:
 - Because nothing is stored on the server, one session cannot be revoked on its own. To sign a user out everywhere, keep a version number on the user row, copy it into the session at login, and compare the two on each request.
 - Pass `secure=True` in production so the cookie is only sent over HTTPS.
 
-`mw.sign(secret, obj)` and `mw.unsign(secret, token, max_age=None)` are the functions underneath. Use them for other signed values, such as password-reset or email-confirmation links.
+`mw.sign(secret, obj)` and `mw.unsign(secret, token, max_age=None)` make other signed values, such as password-reset or email-confirmation links. `secret` is bytes here. Such a token is never accepted as a session cookie, but nothing else tells one kind of token from another: put the purpose in the value (`{"uid": 7, "purpose": "reset"}`) and check it.
 
 ## CORS
 

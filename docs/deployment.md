@@ -96,6 +96,8 @@ HEALTHCHECK --interval=10s --timeout=2s CMD python -c "import urllib.request as 
 CMD ["python", "app.py"]
 ```
 
+Next to it is a `.dockerignore`. `COPY . .` takes the whole folder, so a project without that file puts `.env`, the development database and `.git` into the image. Add your own secret files to it.
+
 Three details matter:
 
 - **`CMD` in exec form.** Python is then process 1 and receives SIGTERM itself. With `CMD python app.py` a shell would swallow the signal and Docker would kill the server after its timeout, dropping requests.

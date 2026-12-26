@@ -126,6 +126,8 @@ CMD ["python", "app.py"]
 ''',
     "requirements.txt": "hayabusa\n",
     ".gitignore": "__pycache__/\n*.pyc\n.env\napp.db*\n",
+    # the Dockerfile copies the folder: without this the image holds the secrets and the development database
+    ".dockerignore": "**/__pycache__\n**/*.pyc\n**/.env*\n**/app.db*\n.git\n.claude\n.venv\nvenv\n",
 }
 
 

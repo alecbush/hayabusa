@@ -372,6 +372,8 @@ class Req:
             pairs = _parse_multipart(ct, self.body)
         elif not ct.startswith("application/x-www-form-urlencoded"):
             raise HTTPException(415, "expected a form body")
+        elif self.body.count(b"&") >= 10_000:  # counted before parsing: 10 MB of "a=&" took 1.3 s and 480 MB
+            raise HTTPException(413, "too many form fields")
         else:
             pairs = [(unquote(k.replace("+", " ")), unquote(v.replace("+", " ")))
                      for k, _, v in (pair.partition("=") for pair in self.body.decode("latin-1").split("&") if pair)]
@@ -822,7 +824,7 @@ class Hayabusa:
                 if not c.req.path.endswith("/"):  # so relative links in the page resolve inside the folder
                     loc = quote("/" + c.req.path.lstrip("/") + "/")  # one leading slash: never "//host"
                     return c.redirect(loc + ("?" + c.req.raw_query if c.req.raw_query else ""), 301)
-            elif not os.path.isfile(full):
+            elif rel.endswith("/") or not os.path.isfile(full):  # "x.txt/" would pass middleware on exactly "x.txt"
                 raise OSError
             return full
 
@@ -833,7 +835,8 @@ class Hayabusa:
                 _, full, sides = hit
             else:
                 rel = c.req.path[len(prefix) + 1:]
-                if "\\" in rel:  # a separator on Windows: /a\b would reach a/b past middleware scoped to /a/*
+                # a separator on Windows: /a\b would reach a/b past middleware scoped to /a/*; so would /x//a/b past /x/a/*
+                if "\\" in rel or "//" in c.req.path:
                     raise HTTPException(404)
                 try:
                     full = resolve(c, rel)
@@ -1445,6 +1448,7 @@ class Hayabusa:
                     return
                 pull(st)
         done = collections.deque()
+        woken = [False]  # a wake byte is on its way: set by the pool threads, cleared by the loop before it empties `done`
         wake_r, wake_w = socket.socketpair()
         wake_r.setblocking(False)
         wake_w.setblocking(False)
@@ -1515,7 +1519,9 @@ class Hayabusa:
             except BaseException as e:
                 res = (2, e)
             done.append((st, res))
-            if len(done) == 1:  # else an earlier result's wake is pending, and the loop takes every result it finds
+            # not `len(done) == 1`: two threads that append at once both see 2, and then nobody ever wakes the loop
+            if not woken[0]:  # else an earlier result's wake is pending, and the loop takes every result it finds
+                woken[0] = True
                 try:
                     wake_w.send(b"\0")
                 except OSError:  # buffer full: the loop is already due to wake
@@ -1645,6 +1651,7 @@ class Hayabusa:
                             pass
                     except OSError:
                         pass
+                    woken[0] = False  # after the bytes are read and before `done` is: a result added from here on wakes us again
                     while hub.outq:  # sends, publishes and subscriptions requested from other threads
                         fn, args = hub.outq.popleft()
                         try:

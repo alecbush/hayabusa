@@ -884,6 +884,34 @@ class Recovery(unittest.TestCase):
                 x.close()
             _kill(pid)
 
+    def test_results_added_at_the_same_moment_wake_the_loop(self):
+        port = PORT + 13
+
+        def target():
+            import collections
+            import threading
+
+            class SlowAppend(collections.deque):
+                def append(self, x):  # the pool threads pause between adding a result and deciding to wake the loop
+                    super().append(x)
+                    if threading.current_thread().name.startswith("hayabusa-"):
+                        time.sleep(0.05)
+            collections.deque = SlowAppend
+            serve(app, port=port, workers=1)
+        pid = _start(port, target)
+        socks = [socket.create_connection(("127.0.0.1", port)) for _ in range(8)]
+        try:
+            for _ in range(3):
+                for x in socks:
+                    x.settimeout(5)
+                    x.sendall(b"GET /tquick HTTP/1.1\r\nHost: x\r\n\r\n")
+                for x in socks:  # timed out: every result waited in the queue and the loop slept on
+                    self.assertEqual(status_of(x.recv(65536)), 200)
+        finally:
+            for x in socks:
+                x.close()
+            _kill(pid)
+
     def test_a_thread_that_cannot_start_caps_the_pool(self):
         port = PORT + 11
 

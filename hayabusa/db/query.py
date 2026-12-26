@@ -629,8 +629,11 @@ class Query(typing.Generic[T]):
     def _pk_subquery(self, comp):
         """SELECT pk FROM (SELECT t0.pk ... WHERE ...) sub -- the double wrap keeps MySQL happy"""
         meta = self.model._meta
-        inner = self._clone(_include=(), _order=() if self._limit is None and not self._offset else self._order) \
-            ._compile(comp, [comp.col(comp.base, meta.pk)])[0]
+        paged = self._limit is not None or self._offset
+        q = self._clone(_include=(), _order=self._order if paged else (), _distinct=self._distinct and paged)
+        inner = q._compile(comp, [comp.col(comp.base, meta.pk)])[0]
+        if not (q._distinct or q._group or q._having):  # shortcut: PostgreSQL cannot lock these; use a transaction with a lock there
+            inner += comp.dia.lock_rows
         return "SELECT %s FROM (%s) sub" % (comp.dia.quote(meta.pk.column), inner)
 
     def _update_values(self, values):

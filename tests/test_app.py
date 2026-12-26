@@ -213,6 +213,15 @@ class AppTests(unittest.TestCase):
         for bad in ("/static/sub\\a.txt", "/static/sub%5Ca.txt", "/static/sub%5ca.txt"):  # past /static/sub/* middleware
             self.assertEqual(self.app.request(bad)[0], 404, bad)
 
+    def test_static_middleware_cannot_be_passed_with_extra_slashes(self):
+        write(self.dir, "static/docs/private/x.txt", "SECRET")
+        for pat in ("/static/docs/private/*", "/static/app.css"):
+            self.app.use(pat, lambda c, next: c.text("denied", 401))
+        for path in ("/static/docs/private/x.txt", "/static/app.css"):
+            self.assertEqual(self.app.request(path)[0], 401, path)
+        for path in ("/static/docs//private/x.txt", "/static/docs/%2Fprivate/x.txt", "/static/app.css/", "/static/app.css%2F"):
+            self.assertEqual(self.app.request(path)[0], 404, path)
+
     def test_static_case_must_match_on_disk(self):
         """on a filesystem that ignores case, /static/SUB/a.txt would find sub/a.txt past /static/sub/* middleware"""
         import hayabusa.server as srv
@@ -484,7 +493,8 @@ class AppTests(unittest.TestCase):
         self.assertEqual((st, h["access-control-allow-origin"], h["access-control-allow-credentials"], h["vary"]),
                          (200, "https://a.example", "true", "Origin"))
         st, h, _ = self.app.request("/api/x", headers={"Origin": "https://evil.example"})
-        self.assertEqual((st, "access-control-allow-origin" in h), (200, False))
+        self.assertEqual((st, "access-control-allow-origin" in h, h["vary"]), (200, False, "Origin"))
+        self.assertEqual(self.app.request("/api/x")[1]["vary"], "Origin")  # a cache may keep this answer too
         st, h, b = self.app.request("/api/x", method="OPTIONS", headers={
             "Origin": "https://a.example", "Access-Control-Request-Method": "PUT",
             "Access-Control-Request-Headers": "x-token"})
@@ -570,6 +580,8 @@ class AppTests(unittest.TestCase):
         self.assertEqual(self.app.request("/me", headers={"Cookie": name + "=" + forged})[2], b"{}")
         self.assertEqual(self.app.request("/me", headers={"Cookie": name + "=garbage"})[2], b"{}")
         self.assertIn("Max-Age=0", self.app.request("/logout", headers={"Cookie": cookie})[1]["set-cookie"])
+        token = mw.sign(secret.encode(), {"uid": 7})  # a reset link, say: signed with the same secret, but no session
+        self.assertEqual(self.app.request("/me", headers={"Cookie": name + "=" + token})[2], b"{}")
         self.assertEqual(mw.unsign(secret.encode(), token), {"uid": 7})
         self.assertIsNone(mw.unsign(b"other" * 8, token))
         self.assertIsNone(mw.unsign(secret.encode(), token, max_age=-1))        # expired
@@ -601,6 +613,13 @@ class AppTests(unittest.TestCase):
         body = "".join('--X\r\nContent-Disposition: form-data; name="a"\r\n\r\n%s\r\n' % v for v in "12") + "--X--\r\n"
         _, _, b = self.app.request("/f", "POST", {"Content-Type": "multipart/form-data; boundary=X"}, body)
         self.assertEqual(json.loads(b), [{"a": "2"}, {"a": ["1", "2"]}])
+
+    def test_form_with_too_many_fields_is_refused(self):
+        self.app.post("/f", lambda c: c.json(len(c.req.parseBody(multi=True)["a"])))
+        post = lambda n: self.app.request("/f", "POST", {"Content-Type": "application/x-www-form-urlencoded"},  # noqa: E731
+                                          "&".join(["a=1"] * n))[::2]
+        self.assertEqual(post(10_000), (200, b"10000"))
+        self.assertEqual(post(10_001), (413, b"too many form fields"))
 
     def test_threaded_in_process(self):
         seen = []
@@ -1098,6 +1117,8 @@ class ScaffoldTests(unittest.TestCase):
         cli.new(root)
         for f in ("SKILL.md", "api-core.md", "api-db.md", "api-schema-templates-middleware.md"):  # the agent skill ships in the package and lands in every new project
             self.assertTrue(os.path.getsize(os.path.join(root, ".claude", "skills", "hayabusa", f)) > 1000, f)
+        with open(os.path.join(root, ".dockerignore")) as f:  # the Dockerfile runs COPY . .
+            self.assertLessEqual({"**/.env*", "**/app.db*", ".git"}, set(f.read().split()))
         code = ("import app, models; from hayabusa.db import migrate; migrate(models.db.models)\n"
                 "st, h, b = app.app.request('/notes', method='POST', body='text=hi+%3Cb%3E',"
                 " headers={'Content-Type': 'application/x-www-form-urlencoded'})\n"

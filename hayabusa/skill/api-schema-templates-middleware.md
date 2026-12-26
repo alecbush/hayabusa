@@ -53,7 +53,7 @@ schema.field(default=<missing>, *, min=None, max=None, min_length=None, max_leng
 | Argument | Meaning |
 |---|---|
 | `default` (positional or keyword) | value when the key is absent. Omitted: the field is required. Callable: called per instance. |
-| `min`, `max` | inclusive bounds, compared with `<` / `>`. For numbers, `Decimal`, dates, times. Error: `must be at least {min}` / `must be at most {max}`. |
+| `min`, `max` | inclusive bounds, compared with `<` / `>`. For numbers, `Decimal`, dates, times. Error: `must be at least {min}` / `must be at most {max}`. A datetime or time with a UTC offset against a bound without one, or the reverse: `must not have a UTC offset` / `must have a UTC offset`. |
 | `min_length`, `max_length` | inclusive bounds on `len()` of a string, list or dict. Error: `length must be at least {n}` / `length must be at most {n}`. |
 | `pattern` | regex string; the whole string must match (`re.fullmatch`). Error: `has the wrong format`. |
 | `message` | replaces the built-in message for a wrong type or a broken rule of this field. Does not replace `is required`, and does not replace the per-item errors of a list/dict/nested schema (those keep their own paths and messages). |
@@ -508,8 +508,9 @@ Per-visitor `dict` stored in a signed cookie (HMAC-SHA256, no server storage).
 Behaviour per request:
 - Before `next()`: reads the cookie, verifies it; a missing, tampered, expired or non-dict value gives `{}`. Sets `c.set("session", data)`.
 - Handlers read and write `c.get("session")` as a dict (in place; nested mutation is detected).
-- After `next()` returns: if the dict is empty and a cookie was sent, the cookie is deleted (`session=; Max-Age=0`). If its JSON differs from before, a new cookie is set: `session=<sign()>; Path=/; Max-Age=<max_age>; [Secure;] HttpOnly; SameSite=<same_site>`. Otherwise no `Set-Cookie`.
-- If the handler or a later middleware raises (including `HTTPException`), the session is not written: changes are lost.
+- After `next()` returns: if the dict is empty and a cookie was sent, the cookie is deleted (`session=; Max-Age=0`). If its JSON differs from before, a new cookie is set: `session=<token>; Path=/; Max-Age=<max_age>; [Secure;] HttpOnly; SameSite=<same_site>`. Otherwise no `Set-Cookie`.
+- If the handler or a later middleware raises (including `HTTPException`), changes made before that are still written.
+- The cookie is signed with a key derived from `secret` and the cookie name: a `sign(secret, ...)` token is not accepted as a session, and `unsign(secret, cookie)` returns `None`.
 - Data is JSON: values must be JSON-serializable (a `datetime` gives `TypeError`, a 500), tuples come back as lists, non-string keys as strings.
 - The visitor can read (base64 JSON) but not change it. Store ids and flags, never secrets. Keep it under ~3 KB.
 - No per-session revocation. To sign a user out everywhere, store a version number on the user and compare it on each request.
@@ -552,7 +553,7 @@ print(app.request("/logout", method="POST", headers={"Cookie": cookie})[1]["set-
 
 ### sign(secret, obj) / unsign(secret, token, max_age=None)
 
-Signed tokens for other uses (password reset links, email confirmation).
+Signed tokens for other uses (password reset links, email confirmation). Put the purpose in `obj` and check it: tokens signed with one secret are otherwise interchangeable.
 
 - `sign(secret, obj) -> str`: `"<base64url JSON>.<hex unix time>.<base64url HMAC-SHA256>"`. `obj` must be JSON-serializable. `secret` must be `bytes` (a `str` raises `TypeError: key: expected bytes or bytearray, but got 'str'`); no length check.
 - `unsign(secret, token, max_age=None) -> obj | None`: `None` if the signature is wrong, the token is malformed or not a string, or it is older than `max_age` seconds. Never raises for bad tokens.
@@ -577,8 +578,9 @@ print(mw.unsign(key, "garbage"))         # None
 | `max_age` | `Access-Control-Max-Age` seconds on preflight |
 
 Behaviour:
-- No `Origin` header, or origin not allowed: no CORS headers, `next()` runs normally (the request is not blocked server-side; the browser hides the response).
-- Allowed: `Access-Control-Allow-Origin` = `*` (for `origins="*"`) or the request origin plus `Vary: Origin`; plus `Access-Control-Allow-Credentials: true` if `credentials`. Set before `next()`, so error responses carry them too.
+- No `Origin` header, or origin not allowed: no `Access-Control-*` headers, `next()` runs normally (the request is not blocked server-side; the browser hides the response).
+- Allowed: `Access-Control-Allow-Origin` = `*` (for `origins="*"`) or the request origin; plus `Access-Control-Allow-Credentials: true` if `credentials`. Set before `next()`, so error responses carry them too.
+- With a list of origins every response, allowed or not, carries `Vary: Origin`.
 - Preflight (`OPTIONS` with `Access-Control-Request-Method`) from an allowed origin: answered by the middleware with `204`, empty body, plus `Allow-Methods`, `Allow-Headers`, `Max-Age`. The handler does not run; no route is needed.
 - CORS limits what pages can read. It does not stop the request. Protect state changes with `csrf()`.
 
@@ -636,7 +638,6 @@ print(app.request("/api/me")[0], app.request("/api/me", headers={"X-API-Key": "k
 
 - `cors(origins=...)` and `csrf(origins=...)` must be lists/tuples. A plain string is matched by substring (`"https://app" in "https://app.example.com"` is true), allowing unintended origins.
 - `origins=["*"]` is not a wildcard; it matches only the literal origin `*`.
-- Session changes are lost when the request ends in an exception, including `HTTPException` and `ValidationError`.
 - Session values must be JSON-serializable; tuples and non-str keys do not round-trip.
 - Session expiry is not sliding: it counts from the last change.
 - `sign`/`unsign` need a `bytes` secret, while `session` also accepts `str`.

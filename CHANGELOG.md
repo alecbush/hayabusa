@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **`session()` cookies are signed with a key of their own: everyone is signed out once.** A token made with `mw.sign(secret, {...})`, such as a password-reset link, was accepted as a session cookie when both used the same secret. `sign()` and `unsign()` are unchanged, so links already sent keep working, but `unsign(secret, session_cookie)` now returns `None`. During a rolling deploy, old and new servers do not accept each other's sessions.
+- **PostgreSQL: `delete()` on a model needs the `UPDATE` privilege as well as `DELETE`**, because it now locks the rows it picks (see below).
+- `c.req.parseBody()` answers 413 to a URL-encoded form of more than 10,000 fields. A 10 MB body of tiny fields held the worker for over a second and took 480 MB.
+
+### Fixed
+
+- **`@threaded` requests of a worker could all hang until it was restarted.** When two pool threads finished at the same moment, neither woke the event loop, and no later one did either. Inline handlers kept answering, so the watchdog did not see it.
+- **PostgreSQL: `update()` and `delete()` check their conditions again after waiting for another transaction.** `Product.where(Product.stock >= 1, id=pid).update(stock=Product.stock - 1)` could take the stock below zero when two requests ran it at once.
+- **Static files: extra slashes no longer pass middleware.** `/static/docs//private/x.txt` skipped middleware on `/static/docs/private/*`, and `/static/x.txt/` skipped middleware on exactly `/static/x.txt`. Both are 404 now.
+- **`hayabusa new` writes a `.dockerignore`.** The image held `.env`, the development database and `.git`. Projects made earlier need one too: see [Docker](docs/deployment.md#docker).
+- **A schema field with `min` or `max` answers 422** when a datetime or time has a UTC offset and the bound has none, or the reverse. It was a 500.
+- **`cors()` with a list of origins sends `Vary: Origin` on every response**, so a cache cannot give an answer without CORS headers to an allowed origin.
+
 ## 0.4.0
 
 ### Changed
