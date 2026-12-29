@@ -312,6 +312,41 @@ class Suite:
         self.assertEqual(titles(Book.where(Book.price * 2 > decimal.Decimal("50"))), ["Rust_book"])
 
     # -- schema ---------------------------------------------------------------------
+    def test_diff_checks_live_schema(self):
+        class Original(Model):
+            __table__ = "drift_sample"
+            label: str | None = col(max_length=12)
+            rank: int
+
+        class Desired(Model):
+            __table__ = "drift_sample"
+            label: str = col(max_length=30, unique=True)
+            rank: int = col(index=True)
+
+        db = self.db
+        drop_tables([Original], db)
+        try:
+            migrate([Original], db)
+            self.assertFalse(any(diff([Original], db).values()))
+            drift = diff([Desired], db)
+            changes = drift["changed_columns"]["drift_sample"]["label"]
+            self.assertEqual(changes["nullable"], (True, False))
+            self.assertIn("type", changes)
+            self.assertEqual(drift["missing_unique"], {"drift_sample": [("label",)]})
+            self.assertEqual(drift["missing_indexes"], {"drift_sample": ["rank"]})
+            drop_tables([Original], db)
+            migrate([Desired], db)
+            self.assertFalse(any(diff([Desired], db).values()))
+        finally:
+            drop_tables([Original], db)
+
+    def test_pool_stats(self):
+        with self.db.transaction():
+            stats = self.db.pool_stats()
+            self.assertGreaterEqual(stats["connections"], 1)
+            self.assertGreaterEqual(stats["busy"], 1)
+        self.assertEqual(self.db.pool_stats()["busy"], 0)
+
     def test_migrate_is_idempotent_and_additive(self):
         self.assertEqual(migrate(MODELS, self.db), [])
         migrate([Gadget], self.db)

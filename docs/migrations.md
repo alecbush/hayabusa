@@ -182,7 +182,7 @@ On PostgreSQL and SQLite each migration runs in one transaction, up or down: it 
 Before you run migrations:
 
 - `hayabusa migrate --sql`, or `dry_run=True` on `upgrade()` and `downgrade()`, returns the SQL without running it.
-- `hayabusa migrate check` reports model changes without a file, files not applied, and columns that differ between the models and the database (`diff(db.models)`).
+- `hayabusa migrate check` reports model changes without a file, files not applied, and live schema differences (`diff(db.models)`). These include missing tables, missing or extra columns, declared type, primary key membership, non-key nullability, required indexes, uniqueness and foreign key presence. `changed_columns` gives each difference as (actual, expected). A composite index can satisfy an index on its leading column. Extra indexes and constraints, defaults, triggers, foreign key targets and delete rules are outside this check.
 - Back up the database before a migration that drops or alters anything.
 
 When several servers start at once, run migrations from one place (a release step, or one designated server), not from every server.

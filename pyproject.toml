@@ -26,10 +26,10 @@ mysql = ["pymysql"]
 hayabusa = "hayabusa.cli:main"
 
 [tool.setuptools]
-packages = ["hayabusa", "hayabusa.db"]
+packages = ["hayabusa", "hayabusa.db", "hayabusa.skill"]
 
 [tool.setuptools.package-data]
-hayabusa = ["skill/*.md"]
+"hayabusa.skill" = ["*.md"]
 "hayabusa.db" = ["py.typed"]
 
 [tool.setuptools.dynamic]

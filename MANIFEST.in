@@ -1,0 +1,2 @@
+include tests/_child.py tests/pg_setup.sh tests/soak_threaded.py
+include examples/chat/app.py

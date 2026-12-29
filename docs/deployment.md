@@ -17,7 +17,7 @@
 - **Network boundary.** The Compose example publishes the app on loopback. Keep it private behind the TLS proxy. Verify HTTPS and certificate renewal at the public hostname.
 - **Browser sessions.** Enable `mw.secure_headers()` and `mw.csrf()` for cookie-based browser apps. Check an HTTPS sign-in response for `Secure`, `HttpOnly` and the intended `SameSite` policy. Signed cookie contents are readable by the client. Keep sensitive data on the server.
 - **Deployment secrets.** Supply the same randomly generated session secret to every replica through your deployment's secret store. For the chat example, set `CHAT_SECRET` and `CHAT_SECURE_COOKIE=1`. Replace demo accounts before exposing the app.
-- **Database.** The Compose example uses the Postgres bootstrap role for the demo. Use a dedicated application role in production and grant schema changes separately to the migration job. Confirm certificate verification for remote databases.
+- **Database.** The Compose example runs migrations separately and gives the web service a dedicated role with data access. Use a dedicated database for this demo. Confirm certificate verification for remote databases.
 - **Releases.** Check the GitHub `pypi` environment's permitted refs and reviewers. Confirm the corresponding PyPI trusted publisher settings for each package before releasing.
 
 ## Configuration
@@ -37,6 +37,8 @@ Arguments to `app.listen()` override the environment. All of them are optional.
 |---|---|---|
 | `port`, `host`, `workers` | see above | |
 | `threads` | 512 | most threads per worker for `@threaded` handlers and streams, started as needed; see [how many](concurrency.md#how-many-threads) |
+| `max_queue` | 512 | extra outstanding threaded requests per worker above the thread count, 0 for no extra slots |
+| `metrics_interval` | 0 | log worker metrics every N seconds, 0 disables handler timing and periodic logging |
 | `worker_timeout` | 30 s | replace a worker whose event loop has been stuck this long; 0 disables |
 | `request_timeout` | 30 s | time a client has to send a complete request |
 | `idle_timeout` | 15 s | time a keep-alive connection may sit idle |
@@ -51,7 +53,9 @@ Arguments to `app.listen()` override the environment. All of them are optional.
 
 Request limits are attributes of the app: `app.max_body` (10 MB), `app.max_header` (16 KB), `app.max_headers` (100).
 
-Size the container's memory for about `workers x (20 MB + 3 x max_buffered)` plus your own data.
+A worker admits up to `threads + max_queue` threaded requests, including running handlers. An excess request gets 503 immediately. A queued request also has a deadline of `request_timeout`. Stream generators share the pool and count separately from this admission limit. A disconnected handler keeps its slot and its body budget until the pool returns it. Set timeouts on outgoing calls.
+
+`max_buffered` covers uploads in progress and the bodies of admitted threaded requests. It is not a process memory limit. Account for threads, headers, application objects, streaming generators, database results and responses as well. Measure resident memory at your expected concurrency before setting container limits. Run `python tests/soak_threaded.py 480` on Linux with the wheel installed to check a single worker under sustained uploads, streams and health checks.
 
 ## Health checks
 
@@ -92,7 +96,7 @@ COPY --chown=app . .
 USER app
 EXPOSE 3000
 STOPSIGNAL SIGTERM
-HEALTHCHECK --interval=10s --timeout=2s CMD python -c "import urllib.request as u; u.urlopen('http://127.0.0.1:3000/healthz', timeout=2)"
+HEALTHCHECK --interval=10s --timeout=2s CMD python -c "import os, urllib.request as u; u.urlopen('http://127.0.0.1:%s/healthz' % os.getenv('PORT', '3000'), timeout=2).close()"
 CMD ["python", "app.py"]
 ```
 
@@ -104,7 +108,9 @@ Three details matter:
 - **A non-root user.**
 - **CPU limits are respected.** The default worker count follows the container's CPU quota, not the host's core count.
 
-`deploy/compose.yml` in this repository runs the example API with PostgreSQL.
+`deploy/compose.yml` runs the example API with PostgreSQL 16. Set two different secrets through the environment, `PGPASSWORD` for database administration and `APP_DB_PASSWORD` for the application. Then run `docker compose -f deploy/compose.yml up --build --wait`. The one-shot `migrate` service applies the schema, creates the `hayabusa_api` login if needed and grants access to the example tables and sequences. The application receives only its own password. Existing roles keep their passwords. Rotate those in PostgreSQL before updating the corresponding environment variable.
+
+Use `/healthz` for liveness and `/readyz` to check database access. Compose checks readiness. Keep the demo private. It has no authentication. Generated projects pin the version of Hayabusa used by `hayabusa new`. For an unpublished build, supply that wheel to your package index or Docker build.
 
 ## systemd
 
@@ -209,6 +215,16 @@ Everything goes to the standard streams, as container platforms expect: server e
 import logging
 logging.getLogger("hayabusa").setLevel(logging.WARNING)    # quieter
 ```
+
+## Worker and database metrics
+
+Set `app.listen(metrics_interval=30)` to emit a JSON object after `worker metrics` in the INFO log per worker. Aggregate by process ID and instance. Counters start over when a worker restarts.
+
+- `app.worker_stats()` returns a copy of the most recent one-second sample, or an empty dict before the first sample. It includes connections, WebSockets, started pool threads, approximate queue depth (including stream pulls), outstanding threaded requests, threaded body bytes, total buffered input and pending HTTP output. `overload_503_total` counts requests refused for upload budget, threaded capacity or queue timeout. It excludes 503 responses returned by application code.
+- With metrics enabled, `handlers_total`, `handler_5xx_total` and `handler_seconds_total` count completed handlers and middleware. Durations exclude queueing, streaming and network writes. Use proxy timings for end-to-end percentiles.
+- `db.pool_stats()` reports the per-process connection limit (0 means per-thread), open connections, busy holders and threads acquiring a connection. Sampling makes no database query.
+
+No metrics URL is registered. Keep diagnostics private. A single HTTP request samples only the worker that answered it.
 
 ## Scaling out
 

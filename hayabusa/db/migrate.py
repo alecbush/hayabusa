@@ -188,16 +188,100 @@ def drop_tables(models, db=None):
             db._execute("DROP TABLE %s" % db.dialect.quote(m._meta.table))
 
 
+# Return (column, declared type, nullable, primary key). Use each server's catalog
+# spelling and normalize the aliases produced by our dialects below.
+_COLUMNS = {
+    "sqlite": 'SELECT name, type, NOT "notnull", pk FROM pragma_table_info(?)',
+    "postgresql": """
+        SELECT a.attname, format_type(a.atttypid, a.atttypmod), NOT a.attnotnull,
+               EXISTS (SELECT FROM pg_constraint c WHERE c.conrelid = a.attrelid
+                       AND c.contype = 'p' AND a.attnum = ANY(c.conkey))
+        FROM pg_attribute a JOIN pg_class t ON a.attrelid = t.oid
+        JOIN pg_namespace n ON n.oid = t.relnamespace
+        WHERE n.nspname = current_schema() AND t.relname = $1 AND a.attnum > 0 AND NOT a.attisdropped""",
+    "mysql": """
+        SELECT column_name, column_type, is_nullable = 'YES', column_key = 'PRI'
+        FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = %s""",
+}
+
+# One ordered row per index key. Partial indexes do not cover all rows.
+_INDEXES = {
+    "sqlite": """
+        SELECT i.name, i."unique", k.name FROM pragma_index_list(?) i
+        JOIN pragma_index_info(i.name) k WHERE NOT i.partial ORDER BY i.name, k.seqno""",
+    "postgresql": """
+        SELECT i.indexrelid, i.indisunique, a.attname
+        FROM pg_index i JOIN pg_class t ON t.oid = i.indrelid
+        JOIN pg_namespace n ON n.oid = t.relnamespace
+        CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(num, pos)
+        LEFT JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.num
+        WHERE n.nspname = current_schema() AND t.relname = $1 AND i.indisvalid AND i.indpred IS NULL
+              AND k.pos <= i.indnkeyatts ORDER BY i.indexrelid, k.pos""",
+    "mysql": """
+        SELECT index_name, non_unique = 0, CASE WHEN sub_part IS NULL THEN column_name END
+        FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = %s
+        ORDER BY index_name, seq_in_index""",
+}
+
+
+def _type_name(dia, typ):
+    name = typ.upper().replace(", ", ",")
+    if dia.name == "postgresql":
+        return (name.replace("CHARACTER VARYING", "VARCHAR").replace("TIMESTAMP WITH TIME ZONE", "TIMESTAMPTZ")
+                .replace(" WITHOUT TIME ZONE", ""))
+    if dia.name == "mysql":
+        return re.sub(r"^(BIGINT|INT)\(\d+\)$", r"\1", name)
+    return name
+
+
+def _check_definitions(db, meta, columns, out):
+    dia = db.dialect
+    indexed = []
+    unique = [tuple(meta.by_name[n].column.lower() for n in group) for group in meta.unique_together]
+    for f in meta.fields:
+        name = f.column.lower()
+        if name not in columns:
+            continue
+        actual, nullable, pk = columns[name]
+        differences = {}
+        expected = dia.column_type(f)
+        if _type_name(dia, actual) != _type_name(dia, expected):
+            differences["type"] = (actual, expected)
+        if bool(pk) != bool(f.primary_key):
+            differences["primary_key"] = (bool(pk), bool(f.primary_key))
+        # SQLite reports even an INTEGER PRIMARY KEY as nullable.
+        if not f.primary_key and bool(nullable) != f.null:
+            differences["nullable"] = (bool(nullable), f.null)
+        if differences:
+            out.setdefault("changed_columns", {}).setdefault(meta.table, {})[f.column] = differences
+        if not f.primary_key:
+            if f.unique:
+                unique.append((name,))
+            elif f.index or isinstance(f, ForeignKey):
+                indexed.append(name)
+    if not (indexed or unique):
+        return
+    indexes = {}
+    for key, is_unique, column in db._execute(_INDEXES[dia.name], [meta.table]).rows:
+        indexes.setdefault((key, is_unique), []).append(column.lower() if column else None)
+    for name in indexed:
+        if not any(cols[0] == name for cols in indexes.values()):
+            out.setdefault("missing_indexes", {}).setdefault(meta.table, []).append(name)
+    for group in unique:
+        if not any(u and set(cols) == set(group) for (_, u), cols in indexes.items()):
+            out.setdefault("missing_unique", {}).setdefault(meta.table, []).append(group)
+
+
 def diff(models, db=None):
-    """compare models with the database -> {"missing_tables": [...], "missing_columns": {table: [...]},
-    "extra_columns": {table: [...]}}, plus "missing_foreign_keys": {table: [column, ...]} when a foreign key
-    column has no constraint (as on MySQL tables made by versions before 0.2.1). Only reported: nothing is changed."""
+    """Compare tables, columns, required indexes, uniqueness and foreign key presence.
+    changed_columns reports (actual, expected) pairs. Only report drift, never change data."""
     models = list(models)
     db = _db(db, models[0] if models else None)  # (else the database the models are bound to)
     out = {"missing_tables": [], "missing_columns": {}, "extra_columns": {}}
     for m in _ordered(_with_links(models)):
         meta = m._meta
-        have = {r[0].lower(): r[0] for r in db._execute(db.dialect.columns_sql(), [meta.table]).rows}
+        rows = db._execute(_COLUMNS[db.dialect.name], [meta.table]).rows
+        have = {r[0].lower(): r[0] for r in rows}
         if not have:
             out["missing_tables"].append(meta.table)
             continue
@@ -208,6 +292,7 @@ def diff(models, db=None):
             out["missing_columns"][meta.table] = missing
         if extra:
             out["extra_columns"][meta.table] = extra
+        _check_definitions(db, meta, {r[0].lower(): r[1:] for r in rows}, out)
         q = _FK_NAMES.get(db.dialect.name)
         for f in meta.fields:
             if isinstance(f, ForeignKey) and f.column.lower() in have and q:

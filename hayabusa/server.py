@@ -718,9 +718,10 @@ def threaded(fn):
 
 class _Job:
     """a @threaded request parked in st.stream until a pool thread runs it"""
-    __slots__ = ("app", "route", "method", "target", "ver", "close", "head", "body", "queued", "token")
+    __slots__ = ("app", "route", "method", "target", "ver", "close", "head", "body", "queued", "token", "expired")
 
     def __init__(self):
+        self.expired = False
         self.token = [None]  # whoever pops it answers the request: a pool thread, or the loop with a 503
 
     def claim(self):
@@ -736,6 +737,7 @@ class _Job:
         if time.monotonic() - self.queued > app._queue_timeout:
             # every pool thread was busy for so long that the client has given up: shed the request
             # instead of doing work nobody waits for (this is how an overloaded server recovers)
+            self.expired = True
             status, rbody, ctype, extra = 503, b"Service Unavailable", _TEXT, b"\r\nRetry-After: 5"
         else:
             status, rbody, ctype, extra = app._run(self.route, method, self.head, self.body)
@@ -777,6 +779,12 @@ class Hayabusa:
         self.access_log = False
         self._logbuf = []
         self._stop_flag = [False]
+        self._worker_stats = {}
+        self._metrics = None
+
+    def worker_stats(self):
+        """Latest per-worker snapshot, refreshed on the one-second sweep. Empty before the first sweep."""
+        return self._worker_stats.copy()
 
     @property
     def templates(self):
@@ -1119,6 +1127,9 @@ class Hayabusa:
 
     def _run(self, route, method, head, body):
         """run a _dispatch() result -> (status, body, ctype, extra header bytes)"""
+        metrics = self._metrics
+        if metrics is not None:
+            started = time.monotonic()
         fn, mws, path, query, params = route
         c = Context(Req(method.decode(), path, query, head, body, params), self)
         try:
@@ -1135,6 +1146,12 @@ class Hayabusa:
             except Exception:
                 log.exception("onError handler failed")
                 res = (500, b"Internal Server Error", _TEXT)
+        if metrics is not None:
+            elapsed = time.monotonic() - started
+            with self._metrics_lock:
+                metrics["handlers_total"] += 1
+                metrics["handler_seconds_total"] += elapsed
+                metrics["handler_5xx_total"] += int(res[0] >= 500)
         return res[0], res[1], res[2], b"".join(c._hdrs) if c._hdrs else b""
 
     def _respond(self, method, ver, close, status, rbody, ctype, extra):
@@ -1391,11 +1408,12 @@ class Hayabusa:
     def _loop(self, ls, idle_timeout=15.0, request_timeout=30.0, write_timeout=30.0,
               max_conn=None, grace=10.0, stop_event=None, access_log=False, threads=512,
               max_buffered=16 * 1024 * 1024, ws_ping=20.0, ws_max_pending=4 * 1024 * 1024, pubsub=None,
-              heartbeat=None, orphaned=None, accept_lock=None):
+              heartbeat=None, orphaned=None, accept_lock=None, max_queue=512, metrics_interval=0):
         """one worker: serve until told to stop, then drain in-flight requests (up to `grace` seconds).
         max_buffered caps the request-body bytes one worker holds at once (large bodies beyond it get 503),
         and the unsent response bytes (beyond it, readers stalled for a second are dropped, largest first);
-        peak memory per worker is about 3 x max_buffered plus ~20 MB, so size containers for that.
+        Threaded jobs retain their body budget until collected, even after a disconnect.
+        At most threads + max_queue threaded handlers may be outstanding per worker.
         @threaded handlers and stream generators run on a pool of `threads` threads, so code that waits
         there never blocks the loop. heartbeat = (shared array, index, worker_timeout): the loop stamps it
         every second so the master can replace a worker whose loop is stuck; shortly before that, the worker
@@ -1404,6 +1422,11 @@ class Hayabusa:
         self.access_log = access_log
         self._logbuf = []
         self._queue_timeout = request_timeout
+        self._metrics = None
+        if metrics_interval:
+            self._metrics_lock = threading.Lock()
+            self._metrics = dict(handlers_total=0, handler_seconds_total=0.0, handler_5xx_total=0)
+        next_report = time.monotonic() + metrics_interval
         dump_after = 0
         if heartbeat:
             heartbeat[0][heartbeat[1]] = time.monotonic()
@@ -1429,7 +1452,6 @@ class Hayabusa:
         # through a socketpair. A plain queue and threads: concurrent.futures costs several microseconds a job.
         import collections
         import queue
-        import threading
         if orphaned is not None:
             def orphan_guard():  # the loop drains on its own once orphaned; a stuck loop never looks, so end it here
                 while not orphaned():
@@ -1546,6 +1568,33 @@ class Hayabusa:
         # request bytes all connections hold now: kept as they change, and recounted exactly every second
         held = [0]
 
+        # Admission happens before sending earlier pipelined replies. Keep reservations
+        # separate from conns: a disconnected job can still be running or in work.
+        outstanding = job_bytes = rejected = 0
+
+        def overload():
+            nonlocal rejected
+            rejected += 1
+            return _error(503)
+
+        def admit(job):
+            nonlocal outstanding, job_bytes
+            n = len(job.body)
+            if outstanding >= threads + max_queue or (n and held[0] + n > max_buffered):
+                return False
+            outstanding += 1
+            job_bytes += n
+            held[0] += n
+            return True
+
+        def release(job):
+            nonlocal outstanding, job_bytes, rejected
+            rejected += job.expired
+            outstanding -= 1
+            job_bytes -= len(job.body)
+            held[0] -= len(job.body)
+            job.body = b""
+
         def cost(st):  # (decoded chunks of an unfinished chunked body are held too)
             return (st.size if st.parts else len(st.buf)) + (st.chunk[3] if st.chunk else 0)
 
@@ -1586,6 +1635,8 @@ class Hayabusa:
             if st.pulling:
                 st.dead = True  # generator is running on a thread; close it when its pull returns
             elif st.stream is not None:
+                if type(st.stream) is _Job:  # disconnected before an earlier reply finished writing
+                    release(st.stream)
                 _end_stream(st.stream)
                 st.stream = None
             try:
@@ -1662,6 +1713,8 @@ class Hayabusa:
                         st, (kind, val) = done.popleft()
                         busy -= 1
                         st.pulling = False
+                        if type(st.stream) is _Job:
+                            release(st.stream)
                         if st.dead:  # the client left while a thread was busy for it
                             _end_stream(val[1] if kind == 3 else st.stream if kind == 0 else None)
                             st.stream = None
@@ -1779,6 +1832,10 @@ class Hayabusa:
                         continue
                     if type(data) is tuple:  # the fast path ran the handler; the response is ours to send
                         st.pend, st.stream, st.chunked, st.close = data
+                        if type(st.stream) is _Job and not admit(st.stream):
+                            st.stream, st.close = None, True
+                            linger_close(st, overload())
+                            continue
                         st.last = now
                         if st.pend:
                             sel.modify(s, W, st)
@@ -1813,7 +1870,7 @@ class Hayabusa:
                         before = cost(st)
                         if st.size < st.need and st.size > self.max_header and held[0] > max_buffered:
                             st.close = True  # this worker holds too many request bodies: shed load, don't get OOM-killed
-                            linger_close(st, _error(503))
+                            linger_close(st, overload())
                             continue
                         if st.size < st.need:
                             continue
@@ -1833,6 +1890,9 @@ class Hayabusa:
                         pass
                     drop(st)
                     continue
+                if type(st.stream) is _Job and not admit(st.stream):
+                    st.stream, st.close, st.linger = None, True, True
+                    out += overload()
                 if st.ws_accept is not None:  # upgraded: send the 101, open the socket, read any early frames
                     st.ws = WebSocket(st, hub, st.ws_accept)
                     st.ws_accept = None
@@ -1845,12 +1905,12 @@ class Hayabusa:
                     continue
                 if st.need > 1024 * 1024 and sum(c.need for c in conns) > max_buffered:
                     st.close = True  # declared bodies would exceed this worker's memory budget: refuse before reading
-                    linger_close(st, out + _error(503))
+                    linger_close(st, out + overload())
                     continue
                 if (not st.close and st.stream is None and cost(st) > self.max_header
                         and held[0] > max_buffered):  # incomplete requests, chunked ones too, past the budget
                     st.close = True
-                    linger_close(st, out + _error(503))
+                    linger_close(st, out + overload())
                     continue
                 if out:
                     try:
@@ -1881,7 +1941,7 @@ class Hayabusa:
                 hub.dead.clear()
             if now >= next_sweep:
                 next_sweep = now + 1
-                held[0] = sum(cost(c) for c in conns)
+                held[0] = job_bytes + sum(cost(c) for c in conns)
                 for st in tuple(conns):
                     ws = st.ws
                     if ws is not None:
@@ -1911,7 +1971,7 @@ class Hayabusa:
                         if st.pulling and type(job) is _Job and now - job.queued > request_timeout and job.claim():
                             # every pool thread is busy (perhaps stuck): answer instead of letting the request wait
                             try:
-                                st.s.send(_error(503))
+                                st.s.send(overload())
                             except OSError:
                                 pass
                             drop(st)  # its queue entry is skipped when a thread reaches it
@@ -1937,6 +1997,17 @@ class Hayabusa:
                             break
                         unsent -= len(st.pend)
                         drop(st)
+                stats = dict(pid=os.getpid(), connections=len(conns), websockets=sum(c.ws is not None for c in conns),
+                             pool_threads=len(pool), pool_queue=work.qsize(), threaded_outstanding=outstanding,
+                             overload_503_total=rejected, threaded_body_bytes=job_bytes, buffered_bytes=held[0],
+                             pending_http_bytes=unsent)
+                if self._metrics is not None:
+                    with self._metrics_lock:
+                        stats.update(self._metrics)
+                    if now >= next_report:
+                        log.info("worker metrics %s", _jsonlib.dumps(stats))
+                        next_report = now + metrics_interval
+                self._worker_stats = stats
                 self._flush_log()
                 if heartbeat:
                     heartbeat[0][heartbeat[1]] = now
@@ -2595,7 +2666,9 @@ def serve(app, port=3000, host="0.0.0.0", workers=None, backlog=2048, worker_tim
     worker_timeout: a worker whose event loop has not turned for this many seconds (an inline handler
     that blocks or spins) is killed and replaced; 0 turns the watchdog off.
     opts: idle_timeout, request_timeout, write_timeout, max_conn, grace, access_log, threads,
-    max_buffered, ws_ping, ws_max_pending (see Hayabusa._loop)."""
+    max_buffered, max_queue, metrics_interval, ws_ping, ws_max_pending (see Hayabusa._loop)."""
+    if opts.get("threads", 512) < 1 or opts.get("max_queue", 512) < 0 or opts.get("metrics_interval", 0) < 0:
+        raise ValueError("threads must be positive and max_queue and metrics_interval nonnegative")
     workers = workers or int(os.environ.get("WEB_CONCURRENCY", 0)) or default_workers()
     os.environ["HAYABUSA_WORKERS"] = str(workers)  # each worker's Database takes its share of the connections
     fork = hasattr(os, "fork") and os.environ.get("HAYABUSA_SPAWN") != "1"

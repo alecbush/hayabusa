@@ -856,6 +856,69 @@ def _kill(pid):
 
 
 class Recovery(unittest.TestCase):
+    def test_threaded_admission_and_recovery(self):
+        import json
+        import threading
+        port = PORT + 14
+
+        def target():
+            a = Hayabusa()
+            ready = threading.Event()
+            a.get("/stats", lambda c: c.json(a.worker_stats()))
+
+            @a.get("/release")
+            def release(c):
+                ready.set()
+                return c.text("released")
+
+            @a.post("/work")
+            @threaded
+            def work(c):
+                ready.wait(15)
+                return c.text(str(len(c.req.body)))
+
+            serve(a, host="127.0.0.1", port=port, workers=1, threads=1, max_queue=1,
+                  max_buffered=8192, metrics_interval=1, idle_timeout=0.2)
+
+        def post(n):
+            return b"POST /work HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % n + b"a" * n
+
+        def wait_for(count, after=-1):
+            end = time.monotonic() + 5
+            while True:
+                reply = raw_request(b"GET /stats HTTP/1.1\r\nHost: x\r\n\r\n", port)
+                stats = json.loads(reply.split(b"\r\n\r\n")[1])
+                if stats.get("threaded_outstanding") == count and stats["handlers_total"] > after:
+                    return stats
+                self.assertLess(time.monotonic(), end, stats)
+                time.sleep(0.05)
+
+        pid = _start(port, target)
+        try:
+            import contextlib
+            with contextlib.ExitStack() as sockets:
+                first = sockets.enter_context(socket.create_connection(("127.0.0.1", port), 5))
+                first.sendall(post(6000))
+                self.assertEqual(wait_for(1)["threaded_body_bytes"], 6000)
+                self.assertEqual(status_of(raw_request(post(3000), port)), 503)  # body budget
+                second = sockets.enter_context(socket.create_connection(("127.0.0.1", port), 5))
+                second.sendall(post(1000))
+                stats = wait_for(2)
+                self.assertEqual(stats["threaded_body_bytes"], 7000)
+                self.assertGreater(stats["handlers_total"], 0)
+                self.assertEqual(status_of(raw_request(post(0), port)), 503)  # queue limit
+                first.close()  # the busy thread still holds its body after the socket is gone
+                stats = wait_for(2, stats["handlers_total"])
+                self.assertEqual(stats["threaded_body_bytes"], 7000)
+                raw_request(b"GET /release HTTP/1.1\r\nHost: x\r\n\r\n", port)
+                self.assertEqual(status_of(second.recv(1024)), 200)
+                stats = wait_for(0)
+                self.assertEqual(stats["overload_503_total"], 2)
+                self.assertEqual(stats["threaded_body_bytes"], 0)
+                self.assertEqual(status_of(raw_request(post(8192), port)), 200)
+        finally:
+            _kill(pid)
+
     def test_full_pool_answers_503(self):
         port = PORT + 5
         pid = _start(port, workers=1, threads=2, request_timeout=1)

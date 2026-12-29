@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.4.1rc1
+
+### Added
+
+- Workers limit outstanding threaded requests to `threads + max_queue` and count queued and running request bodies against `max_buffered`. Excess requests receive 503.
+- `app.worker_stats()`, `db.pool_stats()` and optional periodic worker metrics via `app.listen(metrics_interval=30)`.
+- `migrate check` compares live column types, non-key nullability, primary keys and required indexes and uniqueness on SQLite, PostgreSQL and MySQL.
+- The Compose example uses a separate migration job and application role. Set `APP_DB_PASSWORD` as well as `PGPASSWORD`. The API exposes `/healthz` and `/readyz`.
+- New projects pin Hayabusa and their Docker health check follows `PORT`.
 
 ### Changed
 

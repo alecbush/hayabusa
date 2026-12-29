@@ -183,6 +183,13 @@ class Database:
         if self._auto_max:  # made before serve() knew the worker count: this worker's share
             self._max = _default_max()
 
+    def pool_stats(self) -> dict[str, int]:
+        """Per-process connection counts. No database round trip, including before first use."""
+        with self._cv:
+            holders = self._held if self._max else self._all
+            return dict(limit=self._max, connections=sum(h.c is not None for h in holders),
+                        busy=sum(bool(h.busy) for h in holders), waiters=self._waiters)
+
     def _connect(self):
         if time.monotonic() < self._down_until:  # the server just refused or timed out: don't make
             raise Unavailable("database unavailable (recent connect failure)")  # every request wait for it

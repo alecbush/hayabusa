@@ -1119,6 +1119,8 @@ class ScaffoldTests(unittest.TestCase):
             self.assertTrue(os.path.getsize(os.path.join(root, ".claude", "skills", "hayabusa", f)) > 1000, f)
         with open(os.path.join(root, ".dockerignore")) as f:  # the Dockerfile runs COPY . .
             self.assertLessEqual({"**/.env*", "**/app.db*", ".git"}, set(f.read().split()))
+        self.assertEqual(Path(root, "requirements.txt").read_text().strip(), "hayabusa==" + cli.__version__)
+        self.assertIn("os.getenv('PORT'", Path(root, "Dockerfile").read_text())
         code = ("import app, models; from hayabusa.db import migrate; migrate(models.db.models)\n"
                 "st, h, b = app.app.request('/notes', method='POST', body='text=hi+%3Cb%3E',"
                 " headers={'Content-Type': 'application/x-www-form-urlencoded'})\n"
@@ -1149,6 +1151,16 @@ class ScaffoldTests(unittest.TestCase):
         self.assertIn("CREATE TABLE", run("migrate", "--sql"))
         self.assertIn("applied 0001_initial", run("migrate"))
         self.assertIn("up to date", run("migrate", "check"))
+        import sqlite3
+        db = sqlite3.connect(os.path.join(root, "app.db"))
+        try:
+            db.execute("ALTER TABLE notes RENAME TO original_notes")
+            db.execute("CREATE TABLE notes(id INTEGER PRIMARY KEY, text VARCHAR(500), created TEXT NOT NULL)")
+            self.assertIn("nullable", run("migrate", "check", code=1))
+            db.execute("DROP TABLE notes")
+            db.execute("ALTER TABLE original_notes RENAME TO notes")
+        finally:
+            db.close()
         with open(os.path.join(root, "models.py"), "w") as f:   # a lookup table, and notes that point at it
             f.write("from datetime import datetime\n\nfrom hayabusa.db import Database, Model, col\n\n"
                     "db = Database('sqlite:///app.db')\n\n\n"
