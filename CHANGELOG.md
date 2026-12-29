@@ -1,14 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.5.0rc1
 
-- MySQL shutdown error 1053 now raises `Unavailable` and discards the connection. The failed statement is never replayed.
-- `db.close_idle()` closes idle pooled connections across threads. Discarded connection holders also close their own sessions, preventing PostgreSQL cleanup warnings.
-
-## 0.4.1rc1
+This first release candidate includes the changes listed below for the 0.4.0 and 0.3.2 development builds. When upgrading from 0.3.1, review the session and PostgreSQL permission changes before deployment.
 
 ### Added
 
+- `db.close_idle()` closes idle pooled connections across threads. Discarded connection holders also close their own sessions, preventing PostgreSQL cleanup warnings.
 - Workers limit outstanding threaded requests to `threads + max_queue` and count queued and running request bodies against `max_buffered`. Excess requests receive 503.
 - `app.worker_stats()`, `db.pool_stats()` and optional periodic worker metrics via `app.listen(metrics_interval=30)`.
 - `migrate check` compares live column types, non-key nullability, primary keys and required indexes and uniqueness on SQLite, PostgreSQL and MySQL.
@@ -23,6 +21,7 @@
 
 ### Fixed
 
+- MySQL shutdown error 1053 now raises `Unavailable` and discards the connection. The failed statement is never replayed.
 - **`@threaded` requests of a worker could all hang until it was restarted.** When two pool threads finished at the same moment, neither woke the event loop, and no later one did either. Inline handlers kept answering, so the watchdog did not see it.
 - **PostgreSQL: `update()` and `delete()` check their conditions again after waiting for another transaction.** `Product.where(Product.stock >= 1, id=pid).update(stock=Product.stock - 1)` could take the stock below zero when two requests ran it at once.
 - **MySQL: `update()`, `delete()` and `save()` of the same row at the same time no longer deadlock.** Each took a shared lock on the row first and then waited for the other's. Updates that lock several rows in a different order can still deadlock.
