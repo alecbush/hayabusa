@@ -15,6 +15,6 @@ hayabusa.templates (HTML templates), hayabusa.middleware (CORS, sessions, CSRF, 
 from .server import (Context, Hayabusa, HTTPException, UploadFile, WebSocket, WSEvent, serve, threaded,
                      upgradeWebSocket)
 
-__version__ = "0.5.0rc1"
+__version__ = "0.5.0"
 __all__ = ["Hayabusa", "Context", "HTTPException", "UploadFile", "WebSocket", "WSEvent", "serve", "threaded",
            "upgradeWebSocket", "__version__"]

@@ -1,8 +1,8 @@
 # Changelog
 
-## 0.5.0rc1
+## 0.5.0
 
-This first release candidate includes the changes listed below for the 0.4.0 and 0.3.2 development builds. When upgrading from 0.3.1, review the session and PostgreSQL permission changes before deployment.
+This release includes the changes listed below for the 0.4.0 and 0.3.2 development builds. When upgrading from 0.3.1, review the session and PostgreSQL permission changes before deployment.
 
 ### Added
 
