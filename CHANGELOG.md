@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- MySQL shutdown error 1053 now raises `Unavailable` and discards the connection. The failed statement is never replayed.
+- `db.close_idle()` closes idle pooled connections across threads. Discarded connection holders also close their own sessions, preventing PostgreSQL cleanup warnings.
+
 ## 0.4.1rc1
 
 ### Added

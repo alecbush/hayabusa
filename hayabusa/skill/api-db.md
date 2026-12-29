@@ -234,6 +234,7 @@ rename(ann.id, "Ann")
 - **Broken connections:** a connection that has dropped is closed and replaced on the next query. The failing statement raises `Unavailable`. A statement is never retried. A connection idle for 30 s is pinged before use and replaced if dead.
 - **Fail fast:** after a connect attempt fails, every connect attempt for the next `FAIL_FAST_SECONDS` seconds (`2.0`) raises `Unavailable("database unavailable (recent connect failure)")` at once. The failed attempt itself raises `Unavailable("cannot connect to the database: ...")`; a missing driver stays an `ImportError`.
 - **`db.close()`** closes the calling thread's connection only. The next query in that thread opens a new connection.
+- **`db.close_idle()`** closes idle pooled connections across threads in this process. Active transactions and checked-out connections stay open. For deterministic cleanup, stop submitting work, join the threads, then call `db.close_idle()`. The pool remains reusable. With `max_connections=0`, use `db.close()` in each thread.
 
 ### Models
 

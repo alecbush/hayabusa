@@ -1379,6 +1379,7 @@ class ConnectionLimitTests(unittest.TestCase):
 
     def check_limit(self, url, sep):
         db = Database(url + sep + "max_connections=3&pool_timeout=60")  # a slow disk (Windows CI) must not turn waiting into failure
+        self.addCleanup(db.close_idle)
         db.sql("DROP TABLE IF EXISTS lim_t").run()
         db.sql("CREATE TABLE lim_t (n integer)").run()
         seen, most = set(), [0]
@@ -1410,6 +1411,45 @@ class ConnectionLimitTests(unittest.TestCase):
         pids = set()
         self.assertEqual(self.run_threads(db, 12, lambda i: pids.add(db.sql("SELECT pg_backend_pid()").scalar())), [])
         self.assertLessEqual(len(pids), 3)  # counted by the server
+
+    def test_close_idle_preserves_active_connections_and_allows_reuse(self):
+        import sqlite3
+        db = Database("sqlite:///:memory:?max_connections=2")
+        self.addCleanup(db.close_idle)
+        idle = []
+
+        def other(i):
+            with db.connection() as c:
+                idle.append(c)
+
+        with db.transaction():
+            self.assertEqual(self.run_threads(db, 1, other), [])
+            self.assertEqual(db.pool_stats()["connections"], 2)
+            db.close_idle()
+            db.close_idle()
+            self.assertEqual(db.pool_stats()["connections"], 1)
+            with self.assertRaises(sqlite3.ProgrammingError):
+                idle[0].execute("SELECT 1")
+            self.assertEqual(db.sql("SELECT 1").scalar(), 1)
+        db.close_idle()
+        self.assertEqual(db.pool_stats()["connections"], 0)
+        self.assertEqual(db.sql("SELECT 2").scalar(), 2)
+
+    @needs_pg
+    def test_retired_pool_closes_postgres_connections(self):
+        import gc
+        db = Database("postgresql://postgres@127.0.0.1:5433/postgres?max_connections=2")
+        connections = []
+
+        def capture(i):
+            with db.connection() as c:
+                connections.append(c)
+        self.assertEqual(self.run_threads(db, 2, capture), [])
+        self.assertEqual(len(connections), 2)
+        self.assertTrue(all(not c.closed for c in connections))
+        del db
+        gc.collect()
+        self.assertTrue(all(c.closed for c in connections))
 
     def test_no_connection_is_used_by_two_threads_at_once(self):
         # many more threads than connections, taking each other's over without a lock on the owner's side
@@ -1532,6 +1572,7 @@ class ConnectionLimitTests(unittest.TestCase):
         # per-request settings for row-level security: set_config(..., true) lasts until the transaction ends, and the
         # transaction keeps its connection, so 40 threads on 2 connections never see each other's value
         db = Database("postgresql://postgres@127.0.0.1:5433/postgres?max_connections=2&pool_timeout=60")
+        self.addCleanup(db.close_idle)
         wrong = []
 
         def fn(i):
@@ -1627,9 +1668,24 @@ class SQLiteHardeningTests(unittest.TestCase):
         from hayabusa.db.pool import _is_disconnect
         OperationalError = type("OperationalError", (Exception,), {})
         self.assertFalse(_is_disconnect(OperationalError(1292, "Truncated incorrect DOUBLE value: 'closed'")))
+        self.assertTrue(_is_disconnect(OperationalError(1053, "Server shutdown in progress")))
         self.assertTrue(_is_disconnect(OperationalError(2006, "MySQL server has gone away")))
         self.assertTrue(_is_disconnect(type("InterfaceError", (Exception,), {})(0, "")))
         self.assertTrue(_is_disconnect(OperationalError("server closed the connection unexpectedly")))
+
+    def test_mysql_shutdown_discards_connection_without_replaying_write(self):
+        from unittest.mock import Mock
+        OperationalError = type("OperationalError", (Exception,), {})
+        db = Database("mysql://localhost/test?max_connections=1")
+        broken = Mock(broken=False, closed=False, server_status=0)
+        execute = broken.cursor.return_value.execute
+        execute.side_effect = OperationalError(1053, "Server shutdown in progress")
+        db._open = Mock(return_value=broken)
+        with self.assertRaises(Unavailable):
+            db.sql("INSERT INTO orders VALUES (1)").run()
+        execute.assert_called_once()
+        broken.close.assert_called_once()
+        self.assertEqual(db.pool_stats()["connections"], 0)
 
     def test_read_then_write_transactions_wait_for_each_other(self):
         import threading
@@ -1807,6 +1863,10 @@ class SQLiteHardeningTests(unittest.TestCase):
 
             def __getattr__(self, name):
                 return getattr(self.real, name)
+
+            def close(self):
+                freed.append(os.getpid())
+                self.real.close()
 
             def __del__(self):
                 freed.append(os.getpid())

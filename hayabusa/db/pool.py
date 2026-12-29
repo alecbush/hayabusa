@@ -41,11 +41,21 @@ class _Held:
     """one thread's connection. busy counts the statements, transactions and pins using it right now.
     With max_connections, free holds one token while the connection is idle: the owner and a thread that
     would take it over both pop it (atomic), so the owner's common case needs no lock."""
-    __slots__ = ("c", "busy", "thread", "free", "used", "__weakref__")
+    __slots__ = ("c", "busy", "thread", "free", "used", "pid", "__weakref__")
 
     def __init__(self):
+        self.pid = os.getpid()
         self.c, self.busy, self.thread, self.free = None, 0, threading.current_thread(), []
         self.used = time.monotonic()  # when the connection was last opened or released
+
+    def __del__(self):
+        # Last resort when a pool or a thread-local holder is discarded. During
+        # fork, closing a parent's driver connection would terminate its session.
+        try:
+            if self.c is not None and self.pid == os.getpid():
+                self.c.close()
+        except Exception:
+            pass
 
 
 def _take(h):
@@ -370,6 +380,22 @@ class Database:
                     with contextlib.suppress(Exception):
                         _set_query_timeout(self.scheme, c, qt)
 
+    def close_idle(self) -> None:
+        """Close idle pooled connections across threads. Active borrowers keep their connections."""
+        idle = []
+        with self._cv:
+            for h in tuple(self._held):
+                # Claim the same token as a borrower, including the owner's lock-free path.
+                if _take(h):
+                    self._held.remove(h)
+                    if h.c is not None:
+                        idle.append(h.c)
+                        h.c = None
+            self._cv.notify_all()
+        for c in idle:
+            with contextlib.suppress(Exception):
+                c.close()
+
     def close(self) -> None:
         h = getattr(self._tl, "h", None)
         if h is not None and h.c is not None:
@@ -581,7 +607,8 @@ def _is_disconnect(e):
         return False
     code = e.args[0] if e.args else None
     if isinstance(code, int):  # MySQL drivers give the error number: the text may quote the app's own data ('closed')
-        return code in (0, 2006, 2013, 2055)  # 0: pymysql on a connection already closed; then gone away, lost (2)
+        # ER_SERVER_SHUTDOWN (1053) also invalidates the session. Discard it before the next checkout.
+        return code in (0, 1053, 2006, 2013, 2055)
     return any(w in str(e).lower() for w in ("lost connection", "gone away", "closed", "broken pipe", "not connected",
                                              "end-of-file"))
 
