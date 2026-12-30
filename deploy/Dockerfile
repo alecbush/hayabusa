@@ -1,7 +1,8 @@
 # The examples in a container. Build from the project root:
 #   docker build -f deploy/Dockerfile -t hayabusa .
-#   docker run -p 3000:3000 --cpus 1 -m 256m hayabusa                        (chat demo)
-#   docker run -p 3000:3000 -e APP=examples/api/app.py hayabusa              (any app file)
+# Keep these demos private. Chat uses demo accounts and the API has no authentication.
+#   docker run -p 127.0.0.1:3000:3000 --cpus 1 -m 256m hayabusa
+#   docker run -p 127.0.0.1:3000:3000 -e APP=examples/api/app.py hayabusa
 FROM python:3.13-slim
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 HOST=0.0.0.0 PORT=3000 APP=examples/chat/app.py
 WORKDIR /app

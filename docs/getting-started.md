@@ -47,6 +47,10 @@ cd mysite
 hayabusa dev         # one worker, debug on, restarts when a .py file changes
 ```
 
+Open `http://127.0.0.1:3000`. The development command sets `HOST=127.0.0.1` when `HOST` is missing or empty.
+An explicit `HOST` or `app.listen(host=...)` can make the server reachable from other machines.
+Keep it local because debug error pages include tracebacks. Running `python app.py` still defaults to `0.0.0.0`.
+
 `hayabusa new` creates this layout:
 
 ```

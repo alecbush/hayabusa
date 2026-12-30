@@ -2696,6 +2696,12 @@ def serve(app, port=3000, host="0.0.0.0", workers=None, backlog=2048, worker_tim
     log.info("listening on http://%s:%d with %d workers", host, port, workers)
     relay = None
     try:
+        if app.debug:
+            from ipaddress import ip_address
+            address = socks[0].getsockname()[0]
+            if not ip_address(address).is_loopback:
+                log.warning("debug server bound to %s: clients can see tracebacks. "
+                            "Use a loopback address or turn off debug mode.", address)
         _apply_selector_override()
         if workers > 1:
             seq = hasattr(socket, "SOCK_SEQPACKET") and os.name != "nt"  # reliable + keeps message boundaries

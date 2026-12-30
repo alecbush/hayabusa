@@ -800,7 +800,7 @@ if __name__ == "__main__":
 | Variable | Used by | Effect |
 |---|---|---|
 | `PORT` | `listen()` | Port when `port` is not given (default 3000). |
-| `HOST` | `listen()` | Bind address when `host` is not given (default `0.0.0.0`). |
+| `HOST` | `listen()` | Bind address when `host` is not given (default `0.0.0.0`). `hayabusa dev` sets a missing or empty `HOST` to `127.0.0.1`. |
 | `WEB_CONCURRENCY` | `listen()`, `serve()` | Worker count when `workers` is not given. `hayabusa dev` defaults it to 1. |
 | `HAYABUSA_DEBUG` | `Hayabusa()` | `1` sets `debug=True` when `debug` is not passed. Set by `hayabusa dev`. |
 | `HAYABUSA_SPAWN` | `serve()` | `1` uses spawned workers (Windows mode) on Linux/macOS, for testing. |

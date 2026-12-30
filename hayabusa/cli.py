@@ -1,7 +1,7 @@
 """hayabusa command line.
 
     hayabusa new mysite        create a project folder (app.py, models.py, templates/, static/, Dockerfile)
-    hayabusa dev [app.py]      run it for development: one worker, debug on, restart when a .py file changes
+    hayabusa dev [app.py]      debug on 127.0.0.1 by default, restart when a .py file changes
     hayabusa skill [folder]    install the AI agent skill and API reference in folder/.claude/skills/hayabusa
 
 Migration files (in the project folder: models.py with `db = Database(url)` and `db.bind(...)`):
@@ -143,7 +143,7 @@ def new(name):
         with open(path, "w", encoding="utf-8", newline="\n") as f:
             f.write(text.replace("{name}", title))
     skill(name, quiet=True)
-    print("created %s/\n\n  cd %s\n  hayabusa dev        # http://localhost:3000" % (name, name))
+    print("created %s/\n\n  cd %s\n  hayabusa dev        # default: http://127.0.0.1:3000" % (name, name))
 
 
 def skill(folder=".", quiet=False):
@@ -177,6 +177,7 @@ def dev(script):
     if not os.path.exists(script):
         sys.exit("hayabusa dev: %s not found (run it in the project folder, or pass the file)" % script)
     env = dict(os.environ, HAYABUSA_DEBUG="1")
+    env["HOST"] = env.get("HOST") or "127.0.0.1"
     env.setdefault("WEB_CONCURRENCY", "1")
     win = os.name == "nt"
     root = os.path.dirname(os.path.abspath(script))

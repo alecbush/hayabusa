@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `hayabusa dev` defaults to loopback when `HOST` is unset or empty. Debug servers warn when listening beyond loopback. The standalone Docker examples now publish only on loopback.
+- Both package workflows publish only from matching version tags using PyPI trusted publishing. Build and test jobs run without publishing privileges.
+
 ## 0.5.0
 
 This release includes the changes listed below for the 0.4.0 and 0.3.2 development builds. When upgrading from 0.3.1, review the session and PostgreSQL permission changes before deployment.

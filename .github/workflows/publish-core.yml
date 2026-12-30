@@ -2,7 +2,7 @@ name: Publish core
 on:
   push:
     tags: ["core-v*"]
-  workflow_dispatch:   # manual run publishes the version in core/Cargo.toml
+  workflow_dispatch:   # select a matching release tag to publish, a branch to test the build
 
 permissions:
   contents: read
@@ -37,8 +37,9 @@ jobs:
           python -c "import hayabusa_core as c; assert c.unmask(b'abcd', b'xyz!') and c.escape('<')=='&lt;'"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: wheel-${{ matrix.os }}-${{ matrix.python }}
+          name: core-wheel-${{ matrix.os }}-${{ matrix.python }}
           path: core/dist
+          if-no-files-found: error
 
   sdist:
     runs-on: ubuntu-latest
@@ -51,11 +52,13 @@ jobs:
           args: --out dist
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: sdist
+          name: core-sdist
           path: core/dist
+          if-no-files-found: error
 
   pypi:
     needs: [ci, wheels, sdist]
+    if: startsWith(github.ref, 'refs/tags/core-v')
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -63,8 +66,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
+          pattern: core-*
           path: dist
           merge-multiple: true
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
-        with:
-          password: ${{ secrets.PYPI_API_TOKEN }}   # empty: falls back to trusted publishing

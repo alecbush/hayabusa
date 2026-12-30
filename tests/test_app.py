@@ -1112,6 +1112,40 @@ class DatabaseForkTests(unittest.TestCase):
 
 
 class ScaffoldTests(unittest.TestCase):
+    def test_dev_host_defaults_and_overrides(self):
+        from unittest.mock import patch
+
+        for host in (None, "", "0.0.0.0", "::1"):
+            with self.subTest(host=host), patch.dict(os.environ), patch("signal.signal"), \
+                    patch("subprocess.Popen") as start, patch("time.sleep", side_effect=KeyboardInterrupt):
+                if host is None:
+                    os.environ.pop("HOST", None)
+                else:
+                    os.environ["HOST"] = host
+                cli.dev(__file__)
+                env = start.call_args.kwargs["env"]
+                self.assertEqual(env["HOST"], host or "127.0.0.1")
+                self.assertEqual(env["HAYABUSA_DEBUG"], "1")
+                self.assertEqual(os.environ.get("HOST"), host)
+
+    def test_debug_warning_uses_bound_address(self):
+        from unittest.mock import patch
+
+        with patch.dict(os.environ, HAYABUSA_SPAWN="1", PORT="3000"), patch("socket.socket") as sock, \
+                patch("hayabusa.server._serve_spawn"), patch("hayabusa.server.log.warning") as warn:
+            os.environ.pop("HOST", None)
+            for debug, host, bound, expected in ((True, "localhost", "127.0.0.1", False),
+                                                 (True, "::1", "::1", False),
+                                                 (True, "0.0.0.0", "0.0.0.0", True),
+                                                 (True, "::", "::", True),
+                                                 (False, None, "0.0.0.0", False)):
+                with self.subTest(debug=debug, host=host):
+                    warn.reset_mock()
+                    sock.return_value.getsockname.return_value = (bound, 3000)
+                    Hayabusa(debug=debug).listen(host=host, workers=1)
+                    sock.return_value.bind.assert_called_with((host or "0.0.0.0", 3000))
+                    self.assertEqual(warn.called, expected)
+
     def test_new_project_runs(self):
         root = os.path.join(tempfile.mkdtemp(), "mysite")
         cli.new(root)

@@ -18,7 +18,9 @@
 - **Browser sessions.** Enable `mw.secure_headers()` and `mw.csrf()` for cookie-based browser apps. Check an HTTPS sign-in response for `Secure`, `HttpOnly` and the intended `SameSite` policy. Signed cookie contents are readable by the client. Keep sensitive data on the server.
 - **Deployment secrets.** Supply the same randomly generated session secret to every replica through your deployment's secret store. For the chat example, set `CHAT_SECRET` and `CHAT_SECURE_COOKIE=1`. Replace demo accounts before exposing the app.
 - **Database.** The Compose example runs migrations separately and gives the web service a dedicated role with data access. Use a dedicated database for this demo. Confirm certificate verification for remote databases.
-- **Releases.** Check the GitHub `pypi` environment's permitted refs and reviewers. Confirm the corresponding PyPI trusted publisher settings for each package before releasing.
+- **Releases.** Protect release tags and restrict the GitHub `pypi` environment to approved release tags and reviewers. Both packages require PyPI trusted publishing. Register `publish.yml` for `hayabusa` and `publish-core.yml` for `hayabusa-core`, each with the `pypi` environment. Once verified, retire the old `PYPI_API_TOKEN` if it was used only for these workflows.
+
+Only the publish job can request an OIDC token. It downloads the build artifacts after CI and build checks succeed. A manual branch run tests the build without publishing. To publish, push or manually select a tag matching the package version (`vX.Y.Z` or `core-vX.Y.Z`).
 
 ## Configuration
 
@@ -82,6 +84,9 @@ Give your process manager a stop timeout longer than `grace` (for example `stop_
 For a deploy without dropped requests, start the new version, wait for its health check, switch the load balancer over, and then stop the old version. A rolling update in Kubernetes or a blue/green switch does exactly this.
 
 ## Docker
+
+For the repository demos, publish the port on the host's loopback interface with `docker run -p 127.0.0.1:3000:3000 hayabusa`.
+The container listens on all interfaces internally. Keep it on a trusted Docker network and leave the demos out of public proxy routes.
 
 `hayabusa new` writes this Dockerfile:
 

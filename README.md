@@ -275,7 +275,7 @@ pip install git+https://github.com/alecbush/hayabusa
 pip install "git+https://github.com/alecbush/hayabusa#subdirectory=core"   # optional Rust core; needs Rust
 hayabusa new mysite
 cd mysite
-hayabusa dev            # restarts on change; http://localhost:3000
+hayabusa dev            # restarts on change, defaults to http://127.0.0.1:3000
 ```
 
 ```
