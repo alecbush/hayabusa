@@ -63,7 +63,7 @@ mysite/
   static/
     style.css         served at /static/style.css
   Dockerfile
-  .dockerignore       keeps .env, app.db and .git out of the image
+  .dockerignore       lists files for Docker builds. Add new application packages here.
   requirements.txt
 ```
 

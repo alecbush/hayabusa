@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Demo and newly generated Docker images keep application code root-owned and limit build inputs. The default SQLite file inside both images moves from `/app/app.db` to `/var/lib/hayabusa/app.db`. Move existing data before switching images.
 - `hayabusa dev` defaults to loopback when `HOST` is unset or empty. Debug servers warn when listening beyond loopback. The standalone Docker examples now publish only on loopback.
 - Both package workflows publish only from matching version tags using PyPI trusted publishing. Build and test jobs run without publishing privileges.
 

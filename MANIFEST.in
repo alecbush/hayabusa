@@ -1,2 +1,3 @@
 include tests/_child.py tests/pg_setup.sh tests/soak_threaded.py
-include examples/chat/app.py
+include .dockerignore deploy/Dockerfile
+include examples/chat/app.py examples/api/app.py examples/api/bootstrap.py

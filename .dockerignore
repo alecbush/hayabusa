@@ -1,0 +1,12 @@
+# Only the package, its metadata and the demo entry points belong in the build.
+**
+!pyproject.toml
+!README.md
+!LICENSE
+!hayabusa/*.py
+!hayabusa/db/*.py
+!hayabusa/db/py.typed
+!hayabusa/skill/*.md
+!examples/api/app.py
+!examples/api/bootstrap.py
+!examples/chat/app.py

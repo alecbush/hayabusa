@@ -93,19 +93,27 @@ The container listens on all interfaces internally. Keep it on a trusted Docker 
 ```dockerfile
 FROM python:3.13-slim
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PORT=3000
+ENV DATABASE_URL=sqlite:////var/lib/hayabusa/app.db
 WORKDIR /app
-RUN useradd --system --uid 10001 app && chown app /app
+RUN useradd --system --uid 10001 app && install -d -o app -m 0700 /var/lib/hayabusa
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY --chown=app . .
+# .dockerignore selects the application files.
+COPY . .
+RUN chmod -R u=rwX,go=rX /app
 USER app
 EXPOSE 3000
 STOPSIGNAL SIGTERM
 HEALTHCHECK --interval=10s --timeout=2s CMD python -c "import os, urllib.request as u; u.urlopen('http://127.0.0.1:%s/healthz' % os.getenv('PORT', '3000'), timeout=2).close()"
+# exec form: python is PID 1 and gets SIGTERM itself, so in-flight requests drain on `docker stop`
 CMD ["python", "app.py"]
 ```
 
-Next to it is a `.dockerignore`. `COPY . .` takes the whole folder, so a project without that file puts `.env`, the development database and `.git` into the image. Add your own secret files to it.
+Keep the generated `.dockerignore` with the Dockerfile. It excludes everything by default and includes the application, models, requirements, Python migrations, templates and static files. Add rules for new modules or packages before the final exclusions. Keep credentials outside these directories, especially the public static folder. The repository demos use a separate allowlist at the repository root.
+
+Both images run as UID 10001. Root owns `/app`, including the source and static files. Store uploads and other mutable data outside that tree. The default SQLite database is `/var/lib/hayabusa/app.db` inside the container. Mount a named volume with `-v hayabusa-data:/var/lib/hayabusa` to retain data across container replacements. For a bind mount, make the directory writable by UID 10001 with mode `0700`. A runtime `DATABASE_URL` overrides this default, as in the PostgreSQL Compose example.
+
+When upgrading an existing container, stop writes and back up the SQLite database before removing the old container. Restore the backup from the old `/app/app.db` location into the new data volume and give UID 10001 ownership. Existing scaffold projects need to update both their Dockerfile and their `.dockerignore`. Outside Docker, the default remains `app.db` in the working directory.
 
 Three details matter:
 

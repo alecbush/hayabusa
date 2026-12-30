@@ -1146,13 +1146,30 @@ class ScaffoldTests(unittest.TestCase):
                     sock.return_value.bind.assert_called_with((host or "0.0.0.0", 3000))
                     self.assertEqual(warn.called, expected)
 
+    def test_container_filesystem(self):
+        repo = Path(__file__).resolve().parents[1]
+        for dockerfile, ignore in (
+            (cli.FILES["Dockerfile"], cli.FILES[".dockerignore"]),
+            ((repo / "deploy/Dockerfile").read_text(), (repo / ".dockerignore").read_text()),
+        ):
+            rules = [line for line in ignore.splitlines() if line and not line.startswith("#")]
+            self.assertEqual(rules[0], "**")
+            self.assertNotIn("COPY --chown=app", dockerfile)
+            self.assertNotIn("chown app /app", dockerfile)
+            self.assertIn("ENV DATABASE_URL=sqlite:////var/lib/hayabusa/app.db", dockerfile)
+            self.assertIn("install -d -o app -m 0700 /var/lib/hayabusa", dockerfile)
+            self.assertLess(dockerfile.rindex("COPY "), dockerfile.index("RUN chmod -R u=rwX,go=rX /app"))
+            self.assertLess(dockerfile.index("RUN chmod"), dockerfile.index("USER app"))
+
     def test_new_project_runs(self):
         root = os.path.join(tempfile.mkdtemp(), "mysite")
         cli.new(root)
         for f in ("SKILL.md", "api-core.md", "api-db.md", "api-schema-templates-middleware.md"):  # the agent skill ships in the package and lands in every new project
             self.assertTrue(os.path.getsize(os.path.join(root, ".claude", "skills", "hayabusa", f)) > 1000, f)
-        with open(os.path.join(root, ".dockerignore")) as f:  # the Dockerfile runs COPY . .
-            self.assertLessEqual({"**/.env*", "**/app.db*", ".git"}, set(f.read().split()))
+        rules = Path(root, ".dockerignore").read_text().splitlines()
+        self.assertLessEqual({"!app.py", "!models.py", "!requirements.txt", "!migrations/*.py"}, set(rules))
+        for pattern in ("**/.*", "**/*.db*", "**/*.sqlite*", "**/*.key", "**/*.pem", "**/__pycache__"):
+            self.assertGreater(rules.index(pattern), max(rules.index("!static/**"), rules.index("!templates/**")))
         self.assertEqual(Path(root, "requirements.txt").read_text().strip(), "hayabusa==" + cli.__version__)
         self.assertIn("os.getenv('PORT'", Path(root, "Dockerfile").read_text())
         code = ("import app, models; from hayabusa.db import migrate; migrate(models.db.models)\n"

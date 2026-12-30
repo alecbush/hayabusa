@@ -114,11 +114,14 @@ button { font: inherit; padding: .4rem 1rem; }
 ''',
     "Dockerfile": '''FROM python:3.13-slim
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PORT=3000
+ENV DATABASE_URL=sqlite:////var/lib/hayabusa/app.db
 WORKDIR /app
-RUN useradd --system --uid 10001 app && chown app /app
+RUN useradd --system --uid 10001 app && install -d -o app -m 0700 /var/lib/hayabusa
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY --chown=app . .
+# .dockerignore selects the application files.
+COPY . .
+RUN chmod -R u=rwX,go=rX /app
 USER app
 EXPOSE 3000
 STOPSIGNAL SIGTERM
@@ -128,8 +131,26 @@ CMD ["python", "app.py"]
 ''',
     "requirements.txt": f"hayabusa=={__version__}\n",
     ".gitignore": "__pycache__/\n*.pyc\n.env\napp.db*\n",
-    # the Dockerfile copies the folder: without this the image holds the secrets and the development database
-    ".dockerignore": "**/__pycache__\n**/*.pyc\n**/.env*\n**/app.db*\n.git\n.claude\n.venv\nvenv\n",
+    ".dockerignore": """# Add any extra application packages here.
+**
+!requirements.txt
+!app.py
+!models.py
+!migrations/*.py
+!templates/**
+!static/**
+
+# Keep local files out of included directories too.
+**/.*
+**/__pycache__
+**/*.pyc
+**/*.db*
+**/*.sqlite*
+**/*.key
+**/*.pem
+**/*.p12
+**/*.pfx
+""",
 }
 
 
